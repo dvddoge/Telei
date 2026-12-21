@@ -3,10 +3,13 @@
 #[path = "../../design/movimento/src/audio.rs"]
 mod audio;
 mod bridge;
+mod comms;
 mod demo;
+mod hub;
 mod illustration;
 mod model;
 mod motion;
+mod online;
 mod paint;
 mod shader;
 mod sky;
@@ -37,6 +40,7 @@ struct App {
     motion: motion::Motion,
     m: Model,
     bridge: bridge::Bridge,
+    online: online::Online,
     cmd: Option<Action>,
     sky: sky::Sky,
     art: Art,
@@ -88,6 +92,7 @@ impl App {
             motion: Default::default(),
             m,
             bridge,
+            online: Default::default(),
             sky,
             art,
             sound,
@@ -120,6 +125,15 @@ impl App {
             self.back = if old == Page::Watch { Page::Home } else { old }
         }
         self.bridge.dispatch(ctx, &mut self.m, a);
+        if let Some(invite) = self.online.join.take()
+            && self.m.panel == Some(Panel::Join)
+        {
+            self.m.field = invite;
+        }
+        if self.m.real && self.m.page == Page::Call {
+            self.m.page = Page::Home;
+            self.m.group = None;
+        }
         if self.m.page != old {
             self.motion.page_in(self.previous);
         }
@@ -183,6 +197,8 @@ impl App {
                 self.drawer = false
             } else if self.m.guest == Guest::Using {
                 self.dispatch(ctx, Action::Use)
+            } else if self.m.real && self.online.mic {
+                self.online.mic = false;
             } else if self.m.mic {
                 self.dispatch(ctx, Action::Mic)
             } else if self.full {
@@ -203,17 +219,25 @@ impl App {
             if key(Key::Home) {
                 self.dispatch(ctx, Action::Go(Page::Home))
             }
-            if key(Key::B) {
+            if key(Key::B) && !self.m.real {
                 self.toggle_side(ctx.content_rect().width())
             }
             if key(Key::Comma) {
                 self.dispatch(ctx, Action::Go(Page::Settings))
             }
             if key(Key::M) {
-                self.dispatch(ctx, Action::Mic)
+                if self.m.real {
+                    self.online.mic = false;
+                } else {
+                    self.dispatch(ctx, Action::Mic)
+                }
             }
             if key(Key::D) {
-                self.dispatch(ctx, Action::Mute)
+                if self.m.real {
+                    self.online.muted ^= true;
+                } else {
+                    self.dispatch(ctx, Action::Mute)
+                }
             }
         } else if self.m.page == Page::Call && !ctx.wants_keyboard_input() && self.m.connected() {
             if key(Key::Space) {
@@ -245,11 +269,15 @@ impl App {
             .map_or_else(|| self.begin.elapsed().as_secs_f64(), reel::Reel::time);
         self.m.step(now);
         self.bridge.poll(ctx, &mut self.m);
+        if self.m.real {
+            self.online.sync(&mut self.m, &mut self.bridge);
+        }
         if !self.m.paused && !self.m.reduced {
             self.clock += (now - self.previous).min(0.08) as f32;
         }
         self.previous = now;
-        let listening = self.m.connected() && self.m.voice.is_some() && !self.m.paused;
+        let listening =
+            !self.m.real && self.m.connected() && self.m.voice.is_some() && !self.m.paused;
         if self.m.mic && self.mic.is_none() {
             self.mic = Some(audio::Mic::open())
         }
@@ -344,7 +372,13 @@ impl eframe::App for App {
         }
         CentralPanel::default()
             .frame(Frame::NONE.fill(BG))
-            .show(ctx, |ui| self.shell(ui));
+            .show(ctx, |ui| {
+                if self.m.real {
+                    self.online_shell(ui);
+                } else {
+                    self.shell(ui);
+                }
+            });
         if let Some(panel) = self.m.panel {
             self.dialog(ctx, panel);
         }

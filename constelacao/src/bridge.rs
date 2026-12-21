@@ -57,6 +57,14 @@ pub struct Bridge {
 impl Bridge {
     pub fn configure(&mut self, m: &mut Model) {
         m.real = true;
+        m.people.truncate(1);
+        m.people[0].name = "Visitante".into();
+        m.groups.truncate(1);
+        m.groups[0].voice = vec!["Estúdio privado".into()];
+        m.messages.clear();
+        m.unread.clear();
+        m.pending.clear();
+        m.inbox = false;
         self.name = m.name(0).into();
         m.studio.tracks.truncate(2);
         self.sources = vec![Source::System, Source::Mic];
@@ -200,16 +208,20 @@ impl Bridge {
         }
     }
 
-    pub fn copy(&self, ctx: &Context, m: &mut Model) {
-        let Some(session) = &self.session else { return };
+    pub fn invitation(&self) -> Option<String> {
+        let session = self.session.as_ref()?;
         if session.role != Role::Host || session.live.done() {
-            return;
+            return None;
         }
         let invite = session.live.invite.lock().unwrap().clone();
-        if invite.is_empty() {
+        (!invite.is_empty()).then_some(invite)
+    }
+
+    pub fn copy(&self, ctx: &Context, m: &mut Model) {
+        let Some(invite) = self.invitation() else {
             m.notify("Preparando o convite…");
             return;
-        }
+        };
         ctx.copy_text(invite);
         m.notify("Convite copiado. Compartilhe em particular.");
     }
@@ -713,30 +725,31 @@ mod tests {
         until!(host.ready());
         host.dispatch(&ctx, &mut h, Action::Publish);
         assert_eq!(h.panel, Some(Panel::Invite));
-        let live = host.session.as_ref().unwrap().live.clone();
-        until!(!live.invite.lock().unwrap().is_empty());
-        viewer.dispatch(&ctx, &mut v, Action::Open(Panel::Join));
-        v.field = live.invite.lock().unwrap().clone();
-        viewer.dispatch(&ctx, &mut v, Action::Watch);
-        assert_eq!(v.page, Page::Watch);
-        until!(h.access[0] == Access::Pending);
-        assert!(!viewer.ready());
-        assert_eq!(host.viewers[0].fingerprint, viewer.code);
-        host.dispatch(&ctx, &mut h, Action::Admit(0));
-        until!(viewer.ready());
-        viewer.dispatch(&ctx, &mut v, Action::Ask);
-        until!(host.viewers[0].request);
-        host.dispatch(&ctx, &mut h, Action::Open(Panel::Access(0)));
-        host.dispatch(&ctx, &mut h, Action::Mouse);
-        host.dispatch(&ctx, &mut h, Action::Apply(0));
-        until!(v.guest == Guest::Granted);
-        assert!(viewer.grant.mouse && !viewer.grant.keys);
-        host.dispatch(&ctx, &mut h, Action::Revoke);
-        until!(v.guest == Guest::Idle);
-        viewer.dispatch(&ctx, &mut v, Action::ExitViewer);
-        until!(h.access[0] == Access::Outside);
-        host.dispatch(&ctx, &mut h, Action::Stop);
-        assert!(!host.active() && !viewer.active());
+        until!(host.invite_ready);
+        crate::hub::tests::during_call(host.invitation().unwrap(), |ticket| {
+            viewer.dispatch(&ctx, &mut v, Action::Open(Panel::Join));
+            v.field = ticket;
+            viewer.dispatch(&ctx, &mut v, Action::Watch);
+            assert_eq!(v.page, Page::Watch);
+            until!(h.access[0] == Access::Pending);
+            assert!(!viewer.ready());
+            assert_eq!(host.viewers[0].fingerprint, viewer.code);
+            host.dispatch(&ctx, &mut h, Action::Admit(0));
+            until!(viewer.ready());
+            viewer.dispatch(&ctx, &mut v, Action::Ask);
+            until!(host.viewers[0].request);
+            host.dispatch(&ctx, &mut h, Action::Open(Panel::Access(0)));
+            host.dispatch(&ctx, &mut h, Action::Mouse);
+            host.dispatch(&ctx, &mut h, Action::Apply(0));
+            until!(v.guest == Guest::Granted);
+            assert!(viewer.grant.mouse && !viewer.grant.keys);
+            host.dispatch(&ctx, &mut h, Action::Revoke);
+            until!(v.guest == Guest::Idle);
+            viewer.dispatch(&ctx, &mut v, Action::ExitViewer);
+            until!(h.access[0] == Access::Outside);
+            host.dispatch(&ctx, &mut h, Action::Stop);
+            assert!(!host.active() && !viewer.active());
+        });
     }
 
     #[test]

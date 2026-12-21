@@ -266,6 +266,9 @@ impl Model {
         &self.groups[key.0].voice[key.1]
     }
     pub fn members(&self) -> Vec<usize> {
+        if self.real {
+            return vec![0];
+        }
         match self.voice {
             None => vec![],
             Some((0, 0)) => vec![0, 1, 2, 3, 4, 5],
