@@ -164,7 +164,7 @@ O [servidor social](constelacao/src/hub.rs) aceita até 128 contas. O arquivo `%
 - [x] Definir metas locais provisórias com base nos resultados de vídeo sintético e testar a recusa do sétimo espectador.
 - [ ] Validar as metas em outros PCs, sessões longas, instabilidade de rede e troca de dispositivos físicos.
 
-O [relatório de desempenho](DESEMPENHO.md) traz as medições e como repeti-las. Com o anfitrião e todos os espectadores no mesmo PC, 720p30 sustentou 30 FPS para seis clientes na cena sintética. Em 1080p60 houve queda a partir de três clientes. O aplicativo usa o H.264 síncrono do Windows e PCM. O FFmpeg só é necessário para a comparação externa de codecs e a exportação da demonstração.
+O [relatório de desempenho](DESEMPENHO.md) traz as medições e como repeti-las. A versão 0.2.2 prioriza H.264 acelerado por hardware, com alternativa por software e áudio PCM. O teste em 1080p60 usa movimento contínuo, até seis espectadores locais e um limite opcional de banda por conexão. O FFmpeg só é necessário para a comparação externa de codecs e a exportação da demonstração.
 
 **Para concluir a fase**, os testes devem demonstrar que o aplicativo atende às metas definidas e se recupera de falhas sem restaurar permissões antigas.
 

@@ -14,7 +14,11 @@ O espectador reinicia a conexão após um timeout de QUIC, um reset de transport
 
 ## Taxa de vídeo e áudio
 
-O valor escolhido é o teto de vídeo por espectador. A sala usa um único codificador, por isso uma rota congestionada afeta a qualidade de todos. Atrasos na fila de quadros ou envios bloqueados por 300 ms em dois intervalos consecutivos de um segundo reduzem o alvo em 25%, arredondado para baixo, com piso de 1 Mb/s. Após oito intervalos estáveis, o alvo sobe um décimo do teto, arredondado para baixo, ou pelo menos 1 Mb/s. Uma troca de codificador começa com um quadro-chave. O teste de estabilidade do algoritmo simula 86.400 intervalos estáveis por configuração.
+A versão 0.2.2 usa o codificador H.264 por hardware do Windows quando o driver aceita NV12, baixa latência e um quadro inicial completo. A recepção tenta D3D11 e DXVA. Os dois lados têm alternativa por software. O Telei retira apenas o preenchimento final H.264 do tipo 12 e reaproveita os buffers de vídeo.
+
+Cada espectador tem uma conexão QUIC própria. O codificador é compartilhado. A transmissão mantém a resolução e a cadência escolhidas e adapta a compressão à rota mais lenta. Em Relay começa com até 4 Mb/s por espectador. O Telei mede a fila, o tempo de envio e o RTT a cada meio segundo. Sob congestionamento reduz a taxa até o piso de 1 Mb/s. Após 20 intervalos estáveis tenta subir por etapas até o valor escolhido. Um quadro-chave inicia cada mudança. Pedidos simultâneos são agrupados para evitar rajadas. A pausa entre quadros-chave em movimento é de até quatro segundos. Uma fonte estática pode enviar apenas um quadro por segundo.
+
+Em 1080p60 com o teto de 18 Mb/s e seis espectadores, o anfitrião pode precisar de 108 Mb/s de upload só para o vídeo, além de áudio e tráfego do protocolo. **Conexão** mostra a taxa de imagens decodificadas e o tráfego recebido, incluindo áudio. Compare com os FPS, o alvo e o codificador indicados no anfitrião. A banda disponível e o conteúdo limitam a nitidez em movimento.
 
 A estatística de vídeo do anfitrião mede a carga codificada antes do envio. Para o áudio do mixer, 48.000 amostras/s × 2 canais × 16 bits equivalem a 1,536 Mb/s por espectador com áudio ativo. Os números excluem os cabeçalhos de rede e retransmissões.
 
@@ -33,6 +37,38 @@ try {
 
 Cada quadro leva um número em blocos de luminância. O cronômetro começa antes da conversão para NV12 e termina quando o teste lê o quadro decodificado. Os percentis incluem todos os quadros observados, agrupados entre clientes. A taxa mínima é a do cliente com menos quadros observados. A medição inclui a espera pela leitura e pode perder quadros substituídos antes dela. Não inclui captura do desktop, pintura na tela, áudio ou uma rede física. A CPU corresponde ao processo inteiro, incluindo todos os decodificadores, sobre 12 processadores lógicos.
 
+### Teste de movimento em 1080p60 da versão 0.2.2
+
+O comando abaixo gera uma cena com textura e deslocamento horizontal contínuo. Usa 18 Mb/s como teto e mede um e seis clientes por 26 segundos em cada cenário. Os marcadores de quadro verificam a ordem. A amostra RGB de PSNR compara pixels conhecidos do primeiro cliente com a fonte a cada seis quadros, após dois segundos de aquecimento. Um valor maior indica menor erro nesta cena.
+
+```powershell
+$env:TELEI_CARGA_SEGUNDOS = '26'
+$env:TELEI_FOCO_60 = '1'
+$env:TELEI_CENA = '1'
+try {
+    cargo test --release --locked --lib viewer_capacity_and_latency -- --nocapture
+    $env:TELEI_TEST_RELAY_KBPS = '6200'
+    cargo test --release --locked --lib viewer_capacity_and_latency -- --nocapture
+} finally {
+    Remove-Item Env:TELEI_CARGA_SEGUNDOS, Env:TELEI_FOCO_60, Env:TELEI_CENA, Env:TELEI_TEST_RELAY_KBPS -ErrorAction SilentlyContinue
+}
+```
+
+A segunda execução limita a banda de vídeo por conexão a 6,2 Mb/s e ativa a política de início de Relay apenas no teste. Os dados continuam na mesma máquina. Latência geográfica, perda de pacotes e limites de um serviço de Relay externo não são simulados. Os valores são médias do cliente mais lento na sessão inteira e após os dois primeiros segundos. A coluna p95 inclui a sessão inteira.
+
+| Rota de teste | Espectadores | FPS na sessão | FPS após 2 s | p95 | PSNR RGB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Local sem limite artificial | 1 | 60,0 | 60,00 | 19,9 ms | 37,36 dB |
+| Local sem limite artificial | 6 | 58,2 | 58,36 | 27,6 ms | 37,35 dB |
+| Limite de 6,2 Mb/s | 1 | 59,3 | 59,33 | 75,3 ms | 34,66 dB |
+| Limite de 6,2 Mb/s | 6 | 58,8 | 59,10 | 82,8 ms | 34,64 dB |
+
+A rodada foi feita no Windows com Ryzen 5 5600G e GeForce RTX 4060. Cada combinação teve uma execução. A proximidade de PSNR entre um e seis clientes indica que o conteúdo decodificado nessa cena permaneceu semelhante na mesma condição de rede. O limite de 6,2 Mb/s aumentou a compressão e reduziu a fidelidade em relação ao teste sem limite artificial. Um computador executa todas as pontas do teste, portanto os resultados variam com a carga local.
+
+O teste `cargo test --release --locked --lib moving_window -- --ignored --nocapture` inclui a captura real do Windows. Ele abre exclusivamente uma janela de teste de 1920 × 1080 com uma barra em movimento, confere identificadores de quadro no vídeo decodificado e encerra a janela. Por padrão usa seis clientes. Para testar um só, defina `TELEI_VIEWERS=1`. Não captura o monitor nem grava mídia.
+
+## Referência anterior à versão 0.2.2
+
 Uma rodada local de cinco segundos por cenário, com uma barra em movimento sobre fundo liso, produziu os resultados abaixo. Conteúdo detalhado pode exigir muito mais banda.
 
 | Perfil | Pessoas | FPS enviados | FPS mínimo | Vídeo por pessoa | p50 | p95 | CPU |
@@ -49,7 +85,7 @@ Metas locais provisórias para a mesma cena e máquina, com margem para variaç�
 - Em 720p30 com até seis espectadores, manter pelo menos 28 FPS por cliente e p95 de até 50 ms.
 - Em 1080p60 com um espectador, manter pelo menos 55 FPS e p95 de até 100 ms. Com três ou seis, a rodada ficou abaixo dessa meta. Para testar em grupo, começar com 720p30.
 
-## Avaliação de codecs
+## Avaliação externa de codecs
 
 O teste `encoder_inventory` encontrou uma entrada NVIDIA, duas AMD para H.264 e nenhuma Opus no Media Foundation. Para testar a codificação e a decodificação fora do app, execute `.\constelacao\avaliar-codecs.ps1 -Segundos 5` com PowerShell 7 e FFmpeg no PATH. O [script](constelacao/avaliar-codecs.ps1) usa apenas fontes sintéticas, apaga os clipes temporários e grava `target/codecs.csv`. Um codec indisponível fica marcado como não verificado.
 
@@ -64,7 +100,7 @@ Na cena `testsrc2` em 1080p60, com alvo de 12 Mb/s, GOP de 60 quadros e sem quad
 
 O teste com libopus em estéreo a 48 kHz, pacotes de 20 ms e alvo constante de 96 kb/s gerou um arquivo de 97,3 kb/s com o contêiner Ogg. Uma segunda rodada com os mesmos tons sintéticos mediu 33,63 dB de relação sinal/distorção no primeiro canal. O PCM do mixer usa 1.536 kb/s antes dos cabeçalhos.
 
-O aplicativo continua usando H.264 síncrono do Windows e PCM. O teste externo não mede o custo de integrar MFTs assíncronos nem testa a recuperação de perdas de voz e música. Adotar Opus exige negociar o formato com os clientes atuais. Eles esperam pacotes de 964 bytes no mixer.
+O aplicativo tenta o H.264 por hardware com MFT assíncrono e mantém o áudio PCM. O teste externo não mede o custo de integrar MFTs assíncronos nem testa a recuperação de perdas de voz e música. Adotar Opus exige negociar o formato com os clientes atuais. Eles esperam pacotes de 964 bytes no mixer.
 
 ## Matriz física pendente
 

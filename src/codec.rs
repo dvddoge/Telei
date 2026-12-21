@@ -1,7 +1,8 @@
-//! Synchronous Media Foundation transforms. Each instance stays on its MTA worker.
+//! Windows Media Foundation transforms. Each instance stays on its MTA worker.
 use anyhow::{Context, Result, bail, ensure};
+use eframe::egui::{Color32, ColorImage};
 use serde::{Deserialize, Serialize};
-use std::mem::ManuallyDrop;
+use std::{mem::ManuallyDrop, sync::Arc};
 use windows::{
     Win32::{
         Media::MediaFoundation::*,
@@ -10,6 +11,8 @@ use windows::{
     core::{GUID, Interface},
 };
 use yuv::*;
+mod hardware;
+use hardware::Hardware;
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Format {
     pub w: u32,
@@ -53,12 +56,17 @@ impl Drop for Media {
 
 pub struct Codec {
     mft: IMFTransform,
+    hardware: Option<Hardware>,
+    dxva: Option<IMFDXGIDeviceManager>,
+    require_key: bool,
     fmt: Format,
     encode: bool,
     timestamp: i64,
     stride: u32,
     rows: u32,
     nv12: Vec<u8>,
+    output: Option<(u32, IMFSample)>,
+    images: Vec<Arc<ColorImage>>,
 }
 fn media_type(f: Format, subtype: GUID) -> Result<IMFMediaType> {
     unsafe {
@@ -103,14 +111,30 @@ impl Codec {
                 CLSID_MSH264DecoderMFT
             };
             let mft: IMFTransform = CoCreateInstance(&class, None, CLSCTX_INPROC_SERVER)?;
+            Self::configure(f, encode, mft, None)
+        }
+    }
+
+    fn configure(
+        f: Format,
+        encode: bool,
+        mft: IMFTransform,
+        hardware: Option<Hardware>,
+    ) -> Result<Self> {
+        unsafe {
             let mut this = Self {
                 mft,
+                hardware,
+                dxva: None,
+                require_key: false,
                 fmt: f,
                 encode,
                 timestamp: 0,
                 stride: f.w,
                 rows: f.h,
                 nv12: Vec::new(),
+                output: None,
+                images: Vec::new(),
             };
             let t = &this.mft;
             if let Ok(attrs) = t.GetAttributes() {
@@ -119,15 +143,33 @@ impl Codec {
             this.set(CODECAPI_AVLowLatencyMode, true.into());
             let compressed = media_type(f, MFVideoFormat_H264)?;
             if encode {
-                this.set(CODECAPI_AVEncCommonQualityVsSpeed, 20u32.into());
+                this.set(
+                    CODECAPI_AVEncCommonQualityVsSpeed,
+                    if this.hardware.is_some() {
+                        50u32
+                    } else {
+                        20u32
+                    }
+                    .into(),
+                );
+                if this.hardware.is_some() {
+                    this.set(
+                        CODECAPI_AVEncCommonRateControlMode,
+                        (eAVEncCommonRateControlMode_LowDelayVBR.0 as u32).into(),
+                    );
+                    this.set(CODECAPI_AVEncCommonBufferSize, (f.mbps * 16_000).into());
+                    this.set(CODECAPI_AVEncCommonMaxBitRate, (f.mbps * 1_000_000).into());
+                    this.set(CODECAPI_AVEncCommonMeanBitRate, (f.mbps * 1_000_000).into());
+                }
                 this.set(CODECAPI_AVEncCommonLowLatency, true.into());
-                this.set(CODECAPI_AVEncMPVGOPSize, f.fps.into());
+                this.set(CODECAPI_AVEncMPVGOPSize, (f.fps * 4).into());
                 this.set(CODECAPI_AVEncMPVDefaultBPictureCount, 0u32.into());
                 compressed.SetUINT32(&MF_MT_AVG_BITRATE, f.mbps * 1_000_000)?;
                 compressed.SetUINT32(&MF_MT_MPEG2_PROFILE, 77)?;
                 t.SetOutputType(0, &compressed, 0)?;
                 t.SetInputType(0, &media_type(f, MFVideoFormat_NV12)?, 0)?;
             } else {
+                this.set(CODECAPI_AVDecNumWorkerThreads, 2u32.into());
                 t.SetInputType(0, &compressed, 0)?;
                 this.decoder_type()?;
             }
@@ -172,18 +214,37 @@ impl Codec {
         bail!("O decodificador não oferece NV12")
     }
 
-    fn submit(&mut self, s: IMFSample) -> Result<Vec<Vec<u8>>> {
-        let mut result = Vec::new();
+    fn submit(
+        &mut self,
+        s: IMFSample,
+        present: bool,
+        mut emit: impl FnMut(&mut Self, &[u8]) -> Result<()>,
+    ) -> Result<()> {
         unsafe {
             let delta = 10_000_000 / self.fmt.fps as i64;
             s.SetSampleTime(self.timestamp)?;
             s.SetSampleDuration(delta)?;
             self.timestamp += delta;
+            if let Some(hw) = self.hardware.as_mut() {
+                hw.wait(true)?;
+            }
             self.mft.ProcessInput(0, &s, 0).context("Entrada H.264")?;
+            if let Some(hw) = self.hardware.as_mut() {
+                hw.wait(false)?;
+            }
             for _ in 0..16 {
                 let info = self.mft.GetOutputStreamInfo(0)?;
                 let dest = if info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 == 0 {
-                    Some(sample(info.cbSize.max(self.fmt.w * self.fmt.h * 2), None)?)
+                    // Synchronous MFT output belongs to the caller. Reuse its aligned
+                    // buffer once the previous output has been consumed and unlocked.
+                    let size = info.cbSize.max(self.fmt.w * self.fmt.h * 2);
+                    if self.output.as_ref().is_none_or(|(old, _)| *old != size) {
+                        self.output = Some((size, sample(size, None)?));
+                    }
+                    let scratch = &self.output.as_ref().unwrap().1;
+                    scratch.GetBufferByIndex(0)?.SetCurrentLength(0)?;
+                    scratch.DeleteAllItems()?;
+                    Some(scratch.clone())
                 } else {
                     None
                 };
@@ -200,25 +261,109 @@ impl Codec {
                 match status {
                     Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE && !self.encode => {
+                        self.output = None;
                         self.decoder_type()?;
                         continue;
                     }
                     other => other.context("Saída H.264")?,
                 }
                 let Some(s) = s else { break };
+                if !present {
+                    continue;
+                }
                 let buf = s.ConvertToContiguousBuffer()?;
+                // Lock the D3D surface read-only. A general Lock can copy back
+                // unchanged pixels on Unlock and serialise all six decoders.
+                if self.dxva.is_some()
+                    && let Ok(surface) = buf.cast::<IMF2DBuffer2>()
+                {
+                    let mut ptr = std::ptr::null_mut();
+                    let mut base = std::ptr::null_mut();
+                    let mut pitch = 0i32;
+                    let mut size = 0;
+                    if surface
+                        .Lock2DSize(
+                            MF2DBuffer_LockFlags_Read,
+                            &mut ptr,
+                            &mut pitch,
+                            &mut base,
+                            &mut size,
+                        )
+                        .is_ok()
+                    {
+                        let bytes = size as usize;
+                        let valid = ptr == base
+                            && !base.is_null()
+                            && pitch >= self.fmt.w as i32
+                            && pitch <= 16384
+                            && bytes >= pitch as usize * self.rows as usize * 3 / 2;
+                        if valid {
+                            let stride = self.stride;
+                            self.stride = pitch as u32;
+                            let result = emit(self, std::slice::from_raw_parts(base, bytes));
+                            self.stride = stride;
+                            surface.Unlock2D()?;
+                            result?;
+                            continue;
+                        }
+                        surface.Unlock2D()?;
+                    }
+                }
                 let mut p = std::ptr::null_mut();
                 let mut len = 0;
                 buf.Lock(&mut p, None, Some(&mut len))?;
-                if len > 0 {
-                    result.push(std::slice::from_raw_parts(p, len as usize).to_vec());
-                }
+                // Only borrow the MF memory until Unlock. Never copy a full NV12
+                // frame into an intermediate vector just to read it back.
+                let result = if len > 0 {
+                    emit(self, std::slice::from_raw_parts(p, len as usize))
+                } else {
+                    Ok(())
+                };
                 buf.Unlock()?;
+                result?;
+                if self.hardware.is_some() {
+                    break;
+                }
             }
         }
-        Ok(result)
+        Ok(())
     }
+    pub(crate) fn set_rate(&mut self, mbps: u32) -> Result<()> {
+        let format = Format { mbps, ..self.fmt };
+        format.validate()?;
+        // Some MFTs acknowledge MeanBitRate while continuing to send the old
+        // rate. Start a new GOP with a fresh output type instead.
+        *self = if self.using_gpu() {
+            Self::encoder(format)?
+        } else {
+            Self::new(format, true)?
+        };
+        Ok(())
+    }
+
     pub fn compress(&mut self, bgra: &[u8], force: bool) -> Result<Vec<Vec<u8>>> {
+        let first = self.timestamp == 0;
+        let output = self.encode_frame(bgra, force);
+        if self.hardware.is_some()
+            && output.as_ref().map_or(true, |batch| {
+                batch.is_empty()
+                    || (first
+                        && !batch
+                            .iter()
+                            .any(|data| is_idr(data) && has_nal(data, 7) && has_nal(data, 8)))
+            })
+        {
+            #[cfg(test)]
+            eprintln!(
+                "GPU indisponível, alternando para CPU: {:?}",
+                output.as_ref().err()
+            );
+            *self = Self::new(self.fmt, true)?;
+            return self.encode_frame(bgra, true);
+        }
+        output
+    }
+    fn encode_frame(&mut self, bgra: &[u8], force: bool) -> Result<Vec<Vec<u8>>> {
         let Format { w, h, .. } = self.fmt;
         // One contiguous allocation per encoder. Keep the planes in the
         // layout Media Foundation expects instead of concatenating each frame.
@@ -244,15 +389,44 @@ impl Codec {
         if force {
             self.set(CODECAPI_AVEncVideoForceKeyFrame, 1u32.into());
         }
-        self.submit(sample(len, Some(&self.nv12))?)
+        let input = sample(len, Some(&self.nv12))?;
+        let mut encoded = Vec::new();
+        self.submit(input, true, |_, bytes| {
+            encoded.push(without_padding(bytes).to_vec());
+            Ok(())
+        })?;
+        Ok(encoded)
     }
     pub fn decompress(&mut self, data: &[u8]) -> Result<Option<Vec<u8>>> {
-        let Some(frame) = self
-            .submit(sample(data.len().try_into()?, Some(data))?)?
-            .pop()
-        else {
+        Ok(self
+            .decode(data, true)?
+            .map(|image| image.as_raw().to_vec()))
+    }
+    pub(crate) fn decode(&mut self, data: &[u8], present: bool) -> Result<Option<Arc<ColorImage>>> {
+        if self.require_key && !is_idr(data) {
             return Ok(None);
-        };
+        }
+        self.require_key = false;
+        let mut image = None;
+        let result = self.submit(
+            sample(data.len().try_into()?, Some(data))?,
+            present,
+            |decoder, bytes| {
+                image = Some(decoder.convert(bytes)?);
+                Ok(())
+            },
+        );
+        if result.is_err() && self.dxva.is_some() {
+            #[cfg(test)]
+            eprintln!("DXVA fallback: {result:?}");
+            *self = Self::new(self.fmt, false)?;
+            self.require_key = true;
+            return self.decode(data, present);
+        }
+        result?;
+        Ok(image)
+    }
+    fn convert(&mut self, frame: &[u8]) -> Result<Arc<ColorImage>> {
         let Format { w, h, .. } = self.fmt;
         let offset = (self.stride * self.rows) as usize;
         ensure!(offset < frame.len(), "Quadro NV12 incompleto");
@@ -265,21 +439,54 @@ impl Codec {
             y_plane,
             uv_plane,
         };
-        let mut rgba = vec![0; (w * h * 4) as usize];
+        // Decode into the texture upload itself. The renderer may still own
+        // older frames. Never mutate an image until our Arc is unique.
+        let slot = self
+            .images
+            .iter_mut()
+            .position(|img| Arc::get_mut(img).is_some());
+        let mut rgba = match slot {
+            Some(i) => self.images.swap_remove(i),
+            None => Arc::new(ColorImage::filled([w as usize, h as usize], Color32::BLACK)),
+        };
         yuv_nv12_to_rgba(
             &nv,
-            &mut rgba,
+            Arc::get_mut(&mut rgba).unwrap().as_raw_mut(),
             w * 4,
             YuvRange::Limited,
             YuvStandardMatrix::Bt709,
             YuvConversionMode::Balanced,
         )?;
-        Ok(Some(rgba))
+        if self.images.len() < 3 {
+            self.images.push(rgba.clone());
+        }
+        Ok(rgba)
     }
 }
+// Some Windows drivers pad each access unit to the configured constant rate.
+// Remove only a final Annex B filler_data NAL (0x0c FF* 80). All picture,
+// parameter-set, and metadata bytes remain as encoded.
+fn without_padding(bytes: &[u8]) -> &[u8] {
+    // Drivers differ on whether they include the optional trailing stop byte.
+    let body = bytes.strip_suffix(&[0x80]).unwrap_or(bytes);
+    if body.len() == bytes.len() && !body.ends_with(&[255]) {
+        return bytes;
+    }
+    let Some(pos) = body.iter().rposition(|&b| b != 0xff) else {
+        return bytes;
+    };
+    let Some(prefix) = body[..=pos].strip_suffix(&[0, 0, 1, 12]) else {
+        return bytes;
+    };
+    let clean = prefix.strip_suffix(&[0]).unwrap_or(prefix);
+    if clean.is_empty() { bytes } else { clean }
+}
 pub fn is_idr(data: &[u8]) -> bool {
+    has_nal(data, 5)
+}
+fn has_nal(data: &[u8], kind: u8) -> bool {
     data.windows(4)
-        .any(|s| s[0..3] == [0, 0, 1] && s[3] & 31 == 5)
+        .any(|s| s[0..3] == [0, 0, 1] && s[3] & 31 == kind)
 }
 
 #[cfg(test)]
@@ -333,6 +540,79 @@ mod tests {
                 CoTaskMemFree(Some(list.cast()));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn trim_only_filler_data() {
+        let frame = [0, 0, 1, 0x65, 42, 128];
+        for extra in [
+            &[0, 0, 1, 12, 255, 255, 128][..],
+            &[0, 0, 0, 1, 12, 128],
+            &[0, 0, 1, 12, 255, 255],
+        ] {
+            assert_eq!(without_padding(&[&frame[..], extra].concat()), frame);
+        }
+        for extra in [
+            &[0, 0, 1, 6, 255, 128][..],
+            &[0, 0, 1, 12, 0, 128],
+            &[0, 0, 1, 12, 255, 1],
+        ] {
+            let whole = [&frame[..], extra].concat();
+            assert_eq!(without_padding(&whole), whole);
+        }
+    }
+
+    #[test]
+    fn live_encoder_decodes_after_join_and_rate_change() -> Result<()> {
+        let _media = Media::start()?;
+        let f = Format {
+            w: 1280,
+            h: 720,
+            fps: 60,
+            mbps: 12,
+        };
+        let mut enc = Codec::encoder(f)?;
+        let mut dec = Codec::decoder(f)?;
+        let pixels = [35, 65, 210, 255].repeat((f.w * f.h) as usize);
+        let mut decoded = 0;
+        let mut keyframes = 0;
+        let mut early = None;
+        for i in 0..48 {
+            if i == 27 {
+                enc.set_rate(4)?;
+            }
+            for data in enc.compress(&pixels, i == 10)? {
+                if i < 10 {
+                    continue;
+                }
+                if is_idr(&data) {
+                    keyframes += 1;
+                    assert!(
+                        has_nal(&data, 7) && has_nal(&data, 8),
+                        "Keyframe sem parâmetros"
+                    );
+                }
+                if keyframes == 0 {
+                    continue;
+                }
+                if let Some(image) = dec.decode(&data, true)? {
+                    let color = image[(f.w as usize / 2, f.h as usize / 2)];
+                    assert!(
+                        (color.r() as i32 - 210).abs() < 9 && color.b() < 45,
+                        "{color:?}"
+                    );
+                    decoded += 1;
+                    if early.is_none() {
+                        early = Some(image);
+                    }
+                }
+            }
+        }
+        assert!(
+            keyframes >= 2 && decoded >= 31,
+            "{keyframes} IDR, {decoded} imagens"
+        );
         Ok(())
     }
 

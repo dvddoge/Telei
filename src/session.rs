@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, Ordering::*},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::*},
     },
     thread,
     time::{Duration, Instant},
@@ -171,12 +171,13 @@ pub struct Live {
     pub invite: Mutex<String>,
     pub room: Mutex<Room>,
     pub tracks: Mutex<Vec<Track>>,
-    pub frame: Mutex<Option<egui::ColorImage>>,
+    pub frame: Mutex<Option<Arc<egui::ColorImage>>>,
     pub stats: Mutex<String>,
     pub sound: broadcast::Sender<Bytes>,
     pub video: broadcast::Sender<(bool, Bytes)>,
     pub refresh: AtomicBool,
     pub(crate) congested: AtomicBool,
+    pub(crate) rate_hint: AtomicU32,
     pub audio: Mutex<audio::Buffer>,
     pub volume: AtomicU8,
     pub commands: mpsc::Sender<Command>,
@@ -204,8 +205,9 @@ impl Live {
                 stats: Default::default(),
                 refresh: true.into(),
                 congested: false.into(),
+                rate_hint: u32::MAX.into(),
                 sound: broadcast::channel(10).0,
-                video: broadcast::channel(5).0,
+                video: broadcast::channel(18).0,
                 audio: Default::default(),
                 volume: 100.into(),
                 commands,
@@ -239,10 +241,13 @@ impl Live {
         self.ctx.request_repaint();
     }
     pub fn show(&self, w: u32, h: u32, rgba: &[u8]) {
-        *self.frame.lock().unwrap() = Some(egui::ColorImage::from_rgba_premultiplied(
+        self.present(Arc::new(egui::ColorImage::from_rgba_premultiplied(
             [w as usize, h as usize],
             rgba,
-        ));
+        )));
+    }
+    pub(crate) fn present(&self, image: Arc<egui::ColorImage>) {
+        *self.frame.lock().unwrap() = Some(image);
         self.ctx.request_repaint();
     }
     pub fn send(&self, command: Command) {
@@ -307,61 +312,93 @@ impl Live {
         Ok(live)
     }
 }
-// All viewers share an encoder. Downshift on sustained backpressure from any
-// route, and probe upward slowly after eight stable one-second intervals.
-struct Bitrate {
+// One encoder per source. A short feedback interval bounds the time spent
+// above the bottleneck. Recover in small steps after the queues have drained.
+pub(crate) struct Bitrate {
     ceiling: u32,
-    target: u32,
-    stable: u8,
-    slow: u8,
+    pub(crate) target: u32,
+    stable: u32,
+    last_change: Instant,
+    tick: Instant,
 }
 impl Bitrate {
-    fn new(ceiling: u32) -> Self {
+    pub(crate) fn new(ceiling: u32) -> Self {
         Self {
             ceiling,
             target: ceiling,
             stable: 0,
-            slow: 0,
+            last_change: Instant::now(),
+            tick: Instant::now(),
         }
     }
-
-    fn sample(&mut self, congested: bool) -> bool {
+    pub(crate) fn open(&mut self, l: &Live, format: Format) -> Result<Codec> {
+        self.target = l.rate_hint.swap(u32::MAX, Relaxed).clamp(1, self.ceiling);
+        self.tick = Instant::now();
+        self.last_change = self.tick;
+        self.stable = 0;
+        Codec::encoder(Format {
+            mbps: self.target,
+            ..format
+        })
+    }
+    fn sample(&mut self, congested: bool, hint: u32) -> bool {
         let before = self.target;
-        if congested {
+        if congested || hint < before {
             self.stable = 0;
-            self.slow += 1;
-            if self.slow == 2 {
-                self.slow = 0;
-                self.target = (self.target * 3 / 4).max(1);
-            }
+            let cap = if congested {
+                (before * 3 / 4).max(1)
+            } else {
+                before
+            };
+            self.target = hint.clamp(1, cap);
         } else {
-            self.slow = 0;
             self.stable += 1;
-            if self.stable == 8 {
+            if self.stable == 20 {
+                self.target = (before + (before / 5).max(1)).min(self.ceiling);
                 self.stable = 0;
-                self.target = (self.target + (self.ceiling / 10).max(1)).min(self.ceiling);
             }
         }
         self.target != before
     }
+    pub(crate) fn adjust(&mut self, l: &Live, enc: &mut Codec) -> Result<()> {
+        if self.tick.elapsed() < Duration::from_millis(500)
+            && l.rate_hint.load(Relaxed) >= self.target
+        {
+            return Ok(());
+        }
+        self.tick = Instant::now();
+        let slow = l.congested.swap(false, Relaxed);
+        let hint = l.rate_hint.swap(u32::MAX, Relaxed);
+        // Ignore pressure from the previous configuration while the first
+        // large keyframe is in flight. Multiple viewers share that keyframe.
+        if self.last_change.elapsed() < Duration::from_millis(900) && hint >= self.target {
+            return Ok(());
+        }
+        if self.sample(slow, hint) {
+            self.last_change = Instant::now();
+            enc.set_rate(self.target)
+                .context("Ajuste de bitrate H.264")?;
+            l.refresh.store(true, Release);
+        }
+        Ok(())
+    }
 }
-
 #[test]
 fn bitrate_bounds_and_recovery_over_a_long_session() {
     for limit in [1, 4, 18, 50, 60] {
         let mut rate = Bitrate::new(limit);
-        assert!(!rate.sample(true));
-        assert!(!rate.sample(false));
+        assert_eq!(rate.sample(false, 4), limit > 4);
+        assert!(!rate.sample(false, u32::MAX));
         for _ in 0..60 {
-            rate.sample(true);
+            rate.sample(true, u32::MAX);
         }
         assert_eq!(rate.target, 1);
-        for _ in 0..7 {
-            assert!(!rate.sample(false));
+        for _ in 0..19 {
+            assert!(!rate.sample(false, u32::MAX));
         }
-        assert_eq!(rate.sample(false), limit > 1);
+        assert_eq!(rate.sample(false, u32::MAX), limit > 1);
         for _ in 0..86_400 {
-            rate.sample(false);
+            rate.sample(false, u32::MAX);
         }
         assert_eq!(rate.target, limit);
     }
@@ -383,13 +420,15 @@ fn produce(l: &Live, screen: Target, f: Format) -> Result<()> {
     f.validate()?;
     let mut cap = Capture::new(screen.clone()).context("Captura do Windows")?;
     let mut encoder = None;
+    let mut promoted = false;
     let mut rate = Bitrate::new(f.mbps);
     let mut frame = Vec::new();
     let (w, h) = (f.w, f.h);
     let mut last = Instant::now();
     let mut refreshed = false;
     let mut last_view = last - Duration::from_secs(1);
-    let mut last_key = last;
+    let mut last_key = last - Duration::from_secs(4);
+    let mut last_sent = last;
     let mut stats = last;
     let mut frames = 0;
     let mut bytes = 0;
@@ -397,13 +436,23 @@ fn produce(l: &Live, screen: Target, f: Format) -> Result<()> {
     let mut due = Instant::now();
     while !l.done() {
         let preview = !l.published.load(Acquire);
-        if !preview && encoder.is_none() {
-            encoder = Some(Codec::new(f, true).context("Codificador H.264 do Windows")?);
+        if !preview && !promoted {
+            promoted = true;
             frame.clear();
             last = Instant::now();
             refreshed = false;
         }
         let watching = l.video.receiver_count() > 0;
+        if watching && promoted {
+            if let Some(enc) = encoder.as_mut() {
+                rate.adjust(l, enc)?;
+            } else {
+                encoder = Some(rate.open(l, f).context("Codificador H.264 do Windows")?);
+            }
+        } else if !watching && encoder.is_some() {
+            encoder = None;
+            l.congested.store(false, Relaxed);
+        }
         let had_frame = !frame.is_empty();
         let new = cap.read(w, h, &mut frame)?;
         if had_frame && frame.is_empty() {
@@ -426,7 +475,9 @@ fn produce(l: &Live, screen: Target, f: Format) -> Result<()> {
         if !frame.is_empty()
             && (new
                 || (watching
-                    && (l.refresh.load(Relaxed) || last_key.elapsed() >= Duration::from_secs(1))))
+                    && ((l.refresh.load(Relaxed)
+                        && last_key.elapsed() >= Duration::from_millis(250))
+                        || last_sent.elapsed() >= Duration::from_secs(1))))
         {
             if last_view.elapsed() >= Duration::from_millis(if preview { 33 } else { 100 }) {
                 let step = (w / 680).max(1) as usize;
@@ -441,13 +492,17 @@ fn produce(l: &Live, screen: Target, f: Format) -> Result<()> {
                 last_view = Instant::now();
             }
             if watching && let Some(enc) = encoder.as_mut() {
-                let force =
-                    l.refresh.swap(false, AcqRel) || last_key.elapsed() >= Duration::from_secs(1);
+                // Simultaneous viewers and slow links must not trigger a storm
+                // of large IDR frames on the shared encoder.
+                let force = (last_key.elapsed() >= Duration::from_millis(250)
+                    && l.refresh.swap(false, AcqRel))
+                    || last_key.elapsed() >= Duration::from_secs(4);
                 for data in enc.compress(&frame, force)? {
                     let idr = codec::is_idr(&data);
                     if idr {
                         last_key = Instant::now();
                     }
+                    last_sent = Instant::now();
                     bytes += data.len();
                     frames += 1;
                     let _ = l.video.send((idr, Bytes::from(data)));
@@ -457,23 +512,17 @@ fn produce(l: &Live, screen: Target, f: Format) -> Result<()> {
         if stats.elapsed() >= Duration::from_secs(1) {
             screen.check()?;
             let seconds = stats.elapsed().as_secs_f32();
-            let congested = l.congested.swap(false, Relaxed);
-            if watching && rate.sample(congested) {
-                // A new transform guarantees the requested rate even when the
-                // driver lacks live reconfiguration. Restart on a fresh GOP.
-                let format = Format {
-                    mbps: rate.target,
-                    ..f
-                };
-                encoder = Some(Codec::new(format, true).context("Ajuste de bitrate H.264")?);
-                l.refresh.store(true, Release);
-            }
             *l.stats.lock().unwrap() = if watching {
                 format!(
-                    "{:.0} fps   ·   {:.1} Mb/s   ·   alvo {} Mb/s",
+                    "{:.0} fps   ·   {:.1} Mb/s   ·   alvo {} Mb/s   ·   {}",
                     frames as f32 / seconds,
                     bytes as f32 * 8e-6 / seconds,
-                    rate.target
+                    rate.target,
+                    if encoder.as_ref().is_some_and(Codec::using_gpu) {
+                        "GPU"
+                    } else {
+                        "CPU"
+                    }
                 )
             } else {
                 String::new()
@@ -482,14 +531,20 @@ fn produce(l: &Live, screen: Target, f: Format) -> Result<()> {
             bytes = 0;
             stats = Instant::now();
         }
+        // Poll just past a missing refresh instead of losing another full
+        // 16.7 ms interval when WGC and the encoder drift out of phase.
+        if watching && !new && last.elapsed() < Duration::from_millis(65) && due <= Instant::now() {
+            thread::sleep(Duration::from_millis(1));
+            continue;
+        }
         due += if watching {
             period
         } else {
             Duration::from_millis(33)
         };
-        if due < Instant::now() {
-            due = Instant::now();
-        }
+        // Compensate for timing jitter of up to a single capture period.
+        // Do not repay older scheduling debt with a burst of stale frames.
+        due = due.max(Instant::now() - period);
         thread::sleep(due.saturating_duration_since(Instant::now()));
     }
     Ok(())

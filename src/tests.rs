@@ -7,6 +7,7 @@ use super::{
 };
 use eframe::egui;
 mod load;
+mod motion;
 use std::{
     thread,
     time::{Duration, Instant},

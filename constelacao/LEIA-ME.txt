@@ -43,6 +43,14 @@ Compartilhar uma tela
    F8 revoga o controle remoto. Para continuar falando sem enviar a
    tela, encerre apenas a transmissão.
 
+Para assistir em 60 FPS
+
+Atualize os dois PCs. Quem transmite escolhe 60 FPS em Qualidade.
+Em Conexão, confira a rota, os FPS e o tráfego recebido. Uma imagem
+parada pode chegar a 1 FPS. Em movimento, a taxa depende da captura,
+da conexão e do computador. O Telei ajusta a compressão de acordo com
+a banda. Cada espectador consome uma parte do upload do anfitrião.
+
 A edição configurada usa o Supabase para a conta Telei. O nome,
 personagem e presença fazem parte do perfil público. A voz e o vídeo
 usam conexões entre participantes e podem usar um retransmissor.

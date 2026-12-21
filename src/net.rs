@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, TransportAddr,
-    endpoint::{Connection, ConnectionError, RecvStream, SendStream, presets},
+    endpoint::{Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream, presets},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -143,11 +143,18 @@ async fn read<T: DeserializeOwned>(r: &mut RecvStream) -> Result<T> {
     Ok(postcard::from_bytes(&data)?)
 }
 async fn endpoint(server: bool) -> Result<Endpoint> {
-    let builder = Endpoint::builder(presets::Minimal).relay_mode(if crate::LOCAL_TEST {
-        RelayMode::Disabled
-    } else {
-        RelayMode::Default
-    });
+    // Do not let a slow relay buffer seconds of reliable video in QUIC
+    // before the sender sees pressure. Control uses a higher priority.
+    let transport = QuicTransportConfig::builder()
+        .send_window(640 * 1024)
+        .build();
+    let builder = Endpoint::builder(presets::Minimal)
+        .transport_config(transport)
+        .relay_mode(if crate::LOCAL_TEST {
+            RelayMode::Disabled
+        } else {
+            RelayMode::Default
+        });
     Ok(if server {
         builder.alpns(vec![ALPN.to_vec()])
     } else {
@@ -232,6 +239,7 @@ async fn serve(
             },
         )?;
     }
+    tx.set_priority(10)?;
     write(&mut tx, &Access::Pending).await?;
     tokio::select! {
         r=permission.changed()=>r?,
@@ -306,8 +314,15 @@ async fn serve(
     tokio::select! {r=update=>r,r=inputs=>r,r=datagrams=>r,r=monitor=>r,r=send_video(c,l)=>r}
 }
 
+mod pacing;
+use pacing::PathBudget;
+
 // Each GOP is independent. Reset an obsolete stream instead of replaying a backlog.
 async fn send_video(c: &Connection, l: &Live) -> Result<()> {
+    let mut path = PathBudget::new(c);
+    if path.relay {
+        l.rate_hint.fetch_min(4, Relaxed);
+    }
     let mut frames = l.video.subscribe();
     let mut current: Option<SendStream> = None;
     l.refresh.store(true, Release);
@@ -332,11 +347,16 @@ async fn send_video(c: &Connection, l: &Live) -> Result<()> {
         }
         let Some(s) = current.as_mut() else { continue };
         ensure!(data.len() <= VIDEO_LIMIT);
-        let sent = timeout(Duration::from_millis(300), async {
-            s.write_all(&(data.len() as u32).to_be_bytes()).await?;
-            s.write_all(&data).await
+        let len = data.len();
+        let start = Instant::now();
+        let sent = timeout(Duration::from_millis(if idr { 900 } else { 300 }), async {
+            #[cfg(test)]
+            path.shape(len).await;
+            let header = bytes::Bytes::copy_from_slice(&(len as u32).to_be_bytes());
+            s.write_all_chunks(&mut [header, data]).await
         })
         .await;
+        path.record(c, l, len, start.elapsed());
         match sent {
             Ok(done) => done?,
             Err(_) => {
@@ -472,16 +492,22 @@ async fn watch_guest(
     tokio::select! {r=updates=>r,r=control=>r,r=receive=>r,r=stats=>r,r=receive_video(c,l,f)=>r}
 }
 async fn receive_video(c: &Connection, l: &Arc<Live>, f: Format) -> Result<()> {
-    let (send, mut recv) = mpsc::channel::<Vec<u8>>(3);
+    let (send, mut recv) = mpsc::channel::<Vec<u8>>(6);
     // Per-connection channel. A decoder finishing after a disconnect cannot
     // replace a new session's frame or stop the next connection.
-    let (output, mut decoded) = mpsc::channel::<Result<Vec<u8>>>(1);
+    let (output, mut decoded) = mpsc::channel::<Result<Arc<eframe::egui::ColorImage>>>(1);
     spawn_media(move || {
         let run = || -> Result<()> {
             let _media = Media::start()?;
-            let mut dec = Codec::new(f, false)?;
+            let mut dec = Codec::decoder(f)?;
+            let mut skipped = 0;
             while let Some(bytes) = recv.blocking_recv() {
-                if let Some(rgba) = dec.decompress(&bytes)?
+                // Preserve predictive references, but avoid converting frames
+                // that are already obsolete when the GPU is catching up.
+                // Never starve display or its timeout watchdog on a slow CPU.
+                let present = recv.len() < 5 || skipped >= 2;
+                skipped = if present { 0 } else { skipped + 1 };
+                if let Some(rgba) = dec.decode(&bytes, present)?
                     && output.blocking_send(Ok(rgba)).is_err()
                 {
                     break;
@@ -497,17 +523,22 @@ async fn receive_video(c: &Connection, l: &Arc<Live>, f: Format) -> Result<()> {
     let display = async {
         let mut epoch = Instant::now();
         let mut count = 0;
+        let mut received = c.stats().udp_rx.bytes;
         while !l.done() {
-            // Even static sources send a keyframe every second.
+            // Even static sources send a frame every second.
             let rgba = timeout(Duration::from_secs(10), decoded.recv())
                 .await
                 .context("Sem vídeo do anfitrião")?
                 .context("Decodificador encerrado")??;
-            l.show(f.w, f.h, &rgba);
+            l.present(rgba);
             count += 1;
             if epoch.elapsed() >= Duration::from_secs(1) {
+                let now = c.stats().udp_rx.bytes;
+                let mbps =
+                    now.saturating_sub(received) as f32 * 8e-6 / epoch.elapsed().as_secs_f32();
+                received = now;
                 *l.stats.lock().unwrap() = format!(
-                    "{} × {}   ·   {:.0} fps",
+                    "{} × {}   ·   {:.0} fps   ·   {mbps:.1} Mb/s recebidos",
                     f.w,
                     f.h,
                     count as f32 / epoch.elapsed().as_secs_f32()

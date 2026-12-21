@@ -375,6 +375,7 @@ impl Capture {
             .CreateCaptureSession(item)
             .context("Sessão de captura")?;
         session.SetIsCursorCaptureEnabled(true)?;
+        let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 0 });
         session.StartCapture().context("Início da captura")?;
         Ok((pool, session))
     }
