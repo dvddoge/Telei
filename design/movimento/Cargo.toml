@@ -1,0 +1,22 @@
+[package]
+name = "constelacao"
+edition = "2024"
+version = "0.1.0"
+publish = false
+default-run = "constelacao"
+
+[dependencies]
+anyhow = "1"
+wgpu = {version="27",default-features=false,features=["std","parking_lot","wgsl","dx12","vulkan"]}
+winit = "0.30"
+russl = "0.4"
+bytemuck = "1"
+pollster = "0.4"
+png = "0.17"
+wasapi = "0.28"
+windows = { version = "0.62", features=["Foundation","Storage_Streams","Media_Core","Media_SpeechSynthesis","Win32_System_WinRT","Win32_System_Com"] }
+
+[profile.release]
+strip=true
+[profile.release.package."*"]
+opt-level = 2

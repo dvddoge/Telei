@@ -1,0 +1,6 @@
+target/
+*.log
+qa/
+*.tmp
+/Constelacao.exe
+/Constelacao.mp4

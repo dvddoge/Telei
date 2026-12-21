@@ -1,0 +1,324 @@
+use crate::{
+    audio::{self, Track},
+    capture::{self, Capture, Display},
+    codec::{self, Codec, Format, Media},
+    control::{self, Action, Device, Grant},
+    net,
+};
+use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
+use eframe::egui;
+use serde::{Deserialize, Serialize};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, Ordering::*},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tokio::sync::{broadcast, mpsc, watch};
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Access {
+    Pending,
+    Allowed(Grant),
+    Denied,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Command {
+    Request,
+    Input(u64, Action),
+}
+pub struct Peer {
+    pub id: u64,
+    pub name: String,
+    pub fingerprint: String,
+    pub access: watch::Sender<Access>,
+    pub request: bool,
+    pub link: String,
+}
+impl Peer {
+    pub fn status(&self) -> Access {
+        *self.access.borrow()
+    }
+    pub fn rights(&self) -> Grant {
+        match self.status() {
+            Access::Allowed(g) => g,
+            _ => Grant::default(),
+        }
+    }
+}
+#[derive(Default)]
+pub struct Room {
+    pub peers: Vec<Peer>,
+    pub device: Device,
+    epoch: u64,
+}
+impl Room {
+    pub fn controller(&self) -> Option<u64> {
+        self.peers.iter().find(|p| p.rights().any()).map(|p| p.id)
+    }
+    pub fn decide(&mut self, id: u64, access: Access) {
+        if self.controller().is_some_and(|p| p != id) && access != Access::Denied {
+            return;
+        }
+        let Some(p) = self.peers.iter_mut().find(|p| p.id == id) else {
+            return;
+        };
+        if p.status() == Access::Denied {
+            return;
+        }
+        if p.rights().any() {
+            self.device.release();
+        }
+        self.epoch += 1;
+        let next = if let Access::Allowed(mut grant) = access {
+            if p.status() == Access::Pending && grant.any() {
+                return;
+            }
+            grant.epoch = self.epoch;
+            Access::Allowed(grant)
+        } else {
+            access
+        };
+        p.request = false;
+        p.access.send_replace(next);
+    }
+    pub fn remove(&mut self, id: u64) {
+        if self.controller() == Some(id) {
+            self.device.release();
+        }
+        self.peers.retain(|p| p.id != id);
+    }
+    pub fn revoke(&mut self) -> bool {
+        if let Some(id) = self.controller() {
+            self.decide(id, Access::Allowed(Grant::default()));
+            true
+        } else {
+            false
+        }
+    }
+    pub fn command(&mut self, id: u64, display: Display, cmd: Command) {
+        let Some(p) = self.peers.iter_mut().find(|p| p.id == id) else {
+            return;
+        };
+        if let Access::Allowed(g) = p.status() {
+            match cmd {
+                Command::Request => p.request = true,
+                Command::Input(epoch, event) if g.any() => {
+                    self.device.apply(display, g, epoch, event)
+                }
+                _ => (),
+            }
+        }
+    }
+}
+pub struct Live {
+    stop: AtomicBool,
+    pub failure: Mutex<Option<String>>,
+    pub notice: Mutex<Option<String>>,
+    pub invite: Mutex<String>,
+    pub room: Mutex<Room>,
+    pub tracks: Mutex<Vec<Track>>,
+    pub frame: Mutex<Option<egui::ColorImage>>,
+    pub stats: Mutex<String>,
+    pub sound: broadcast::Sender<Bytes>,
+    pub video: broadcast::Sender<(bool, Bytes)>,
+    pub refresh: AtomicBool,
+    pub audio: Mutex<audio::Buffer>,
+    pub volume: AtomicU8,
+    pub commands: mpsc::Sender<Command>,
+    pub status: Mutex<Access>,
+    pub link: Mutex<String>,
+    pub since: Instant,
+    pub fingerprint: Mutex<String>,
+    ctx: egui::Context,
+}
+impl Live {
+    pub fn new(ctx: &egui::Context, tracks: Vec<Track>) -> (Arc<Self>, mpsc::Receiver<Command>) {
+        let (commands, rx) = mpsc::channel(128);
+        (
+            Arc::new(Self {
+                ctx: ctx.clone(),
+                stop: false.into(),
+                failure: Default::default(),
+                notice: Default::default(),
+                invite: Default::default(),
+                room: Default::default(),
+                tracks: Mutex::new(tracks),
+                frame: Default::default(),
+                stats: Default::default(),
+                refresh: true.into(),
+                sound: broadcast::channel(10).0,
+                video: broadcast::channel(5).0,
+                audio: Default::default(),
+                volume: 100.into(),
+                commands,
+                status: Mutex::new(Access::Pending),
+                link: Mutex::new("Conectando…".into()),
+                since: Instant::now(),
+                fingerprint: Default::default(),
+            }),
+            rx,
+        )
+    }
+    pub fn done(&self) -> bool {
+        self.stop.load(Acquire)
+    }
+    pub fn end(&self) {
+        self.stop.store(true, Release);
+        let mut room = self.room.lock().unwrap();
+        room.revoke();
+        room.peers.clear();
+        self.ctx.request_repaint();
+    }
+    pub fn fail(&self, err: impl ToString) {
+        if !self.done() {
+            self.failure.lock().unwrap().replace(err.to_string());
+            self.end();
+        }
+    }
+    pub fn warn(&self, msg: String) {
+        *self.notice.lock().unwrap() = Some(msg);
+        self.ctx.request_repaint();
+    }
+    pub fn show(&self, w: u32, h: u32, rgba: &[u8]) {
+        *self.frame.lock().unwrap() = Some(egui::ColorImage::from_rgba_premultiplied(
+            [w as usize, h as usize],
+            rgba,
+        ));
+        self.ctx.request_repaint();
+    }
+    pub fn send(&self, command: Command) {
+        if self.commands.try_send(command).is_err() {
+            self.fail("Canal de controle congestionado. A sessão foi encerrada por segurança.");
+        }
+    }
+    pub fn host(
+        ctx: &egui::Context,
+        screen: Display,
+        f: Format,
+        tracks: Vec<Track>,
+        preview: bool,
+    ) -> Arc<Self> {
+        let (live, _) = Self::new(ctx, tracks);
+        let l = live.clone();
+        thread::spawn(move || {
+            if let Err(e) = produce(&l, screen, f, preview) {
+                l.fail(format!("Falha no vídeo · {e:#}"));
+            }
+        });
+        if !preview {
+            let l = live.clone();
+            thread::spawn(move || audio::mixer(l));
+            net::run(live.clone(), net::Role::Host(screen, f));
+            let l = live.clone();
+            thread::spawn(move || {
+                while !l.done() {
+                    if control::emergency() && l.room.lock().unwrap().revoke() {
+                        l.warn("Controle remoto revogado por F8.".into());
+                    }
+                    thread::sleep(Duration::from_millis(12));
+                }
+            });
+        }
+        live
+    }
+    pub fn join(ctx: &egui::Context, ticket: &str, name: String) -> Result<Arc<Self>> {
+        let ticket = net::Ticket::read(ticket)?;
+        let (live, rx) = Self::new(ctx, vec![]);
+        net::run(live.clone(), net::Role::Guest(ticket, name, rx));
+        Ok(live)
+    }
+}
+fn produce(l: &Live, screen: Display, f: Format, preview: bool) -> Result<()> {
+    let _media = Media::start()?;
+    f.validate()?;
+    let cap = Capture::new(screen).context("Captura do Windows")?;
+    let mut encoder = if preview {
+        None
+    } else {
+        Some(Codec::new(f, true).context("Codificador H.264 do Windows")?)
+    };
+    let mut frame = Vec::new();
+    let (w, h) = (f.w, f.h);
+    let mut last = Instant::now();
+    let mut last_view = last - Duration::from_secs(1);
+    let mut last_key = last;
+    let mut stats = last;
+    let mut frames = 0;
+    let mut bytes = 0;
+    let period = Duration::from_secs_f64(1. / f.fps as f64);
+    let mut due = Instant::now();
+    while !l.done() {
+        let watching = l.video.receiver_count() > 0;
+        let new = cap.read(w, h, &mut frame)?;
+        if new {
+            last = Instant::now();
+        }
+        ensure!(
+            last.elapsed() < Duration::from_secs(10),
+            "Sem novos quadros do monitor"
+        );
+        if !frame.is_empty()
+            && (new
+                || (watching
+                    && (l.refresh.load(Relaxed) || last_key.elapsed() >= Duration::from_secs(1))))
+        {
+            if last_view.elapsed() >= Duration::from_millis(if preview { 33 } else { 100 }) {
+                let step = (w / 680).max(1) as usize;
+                let (pw, ph) = (w as usize / step, h as usize / step);
+                let mut rgba = Vec::with_capacity(pw * ph * 4);
+                for row in frame.chunks_exact(w as usize * 4).step_by(step).take(ph) {
+                    for p in row.chunks_exact(4).step_by(step).take(pw) {
+                        rgba.extend([p[2], p[1], p[0], 255]);
+                    }
+                }
+                l.show(pw as u32, ph as u32, &rgba);
+                last_view = Instant::now();
+            }
+            if watching && let Some(enc) = encoder.as_mut() {
+                let force =
+                    l.refresh.swap(false, AcqRel) || last_key.elapsed() >= Duration::from_secs(1);
+                for data in enc.compress(&frame, force)? {
+                    let idr = codec::is_idr(&data);
+                    if idr {
+                        last_key = Instant::now();
+                    }
+                    bytes += data.len();
+                    frames += 1;
+                    let _ = l.video.send((idr, Bytes::from(data)));
+                }
+            }
+        }
+        if stats.elapsed() >= Duration::from_secs(1) {
+            ensure!(
+                capture::displays().contains(&screen),
+                "Monitor desconectado ou alterado"
+            );
+            let seconds = stats.elapsed().as_secs_f32();
+            *l.stats.lock().unwrap() = if watching {
+                format!(
+                    "{:.0} fps   ·   {:.1} Mb/s",
+                    frames as f32 / seconds,
+                    bytes as f32 * 8e-6 / seconds
+                )
+            } else {
+                String::new()
+            };
+            frames = 0;
+            bytes = 0;
+            stats = Instant::now();
+        }
+        due += if watching {
+            period
+        } else {
+            Duration::from_millis(33)
+        };
+        if due < Instant::now() {
+            due = Instant::now();
+        }
+        thread::sleep(due.saturating_duration_since(Instant::now()));
+    }
+    Ok(())
+}
