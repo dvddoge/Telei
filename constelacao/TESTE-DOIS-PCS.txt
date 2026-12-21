@@ -68,7 +68,45 @@ Se houver falha
 - Confira se as redes permitem o aplicativo. Não desative o firewall.
   Redes de convidados podem isolar dispositivos. Teste outra rede autorizada.
 - Se houver travamentos, use 720p e 30 fps. Compare a rota e o RTT.
-- A chamada social continua simulada. O mixer envia som do PC A para o PC B.
+- O mixer envia som do PC A para o PC B. Desligue a chamada de voz para
+  testar essa direção de áudio isoladamente.
+
+Matriz de validação
+-------------------
+Repita o roteiro para cada combinação abaixo. Na inversão de papéis, troque
+as referências a A e B nas instruções. Mantenha o mesmo nome para cada PC
+ao registrar o anfitrião. Faça três leituras após 30 s, 1 min e 5 min.
+
+Rede           Anfitrião       Janela       Monitor
+LAN            A               [ ]          [ ]
+LAN            B               [ ]          [ ]
+Internet       A               [ ]          [ ]
+Internet       B               [ ]          [ ]
+
+Use conteúdo em movimento e som de teste. Anote o que foi observado mesmo
+se a conexão falhar. Após uma correção, repita a combinação afetada e aumente
+o número da rodada. Não marque como aprovado o que não pôde testar.
+
+Registro opcional por PowerShell
+--------------------------------
+No PC espectador, abra o PowerShell na pasta extraída. Substitua os valores
+ilustrativos pelas leituras de Conexão. O script acrescenta uma linha em
+resultados.csv e identifica o executável da pasta por SHA-256.
+
+.\registrar-teste.ps1 -Rede LAN -Anfitriao A -Fonte Janela -Rota Direta -RttMs 12 -Fps 29 -Imagem Boa -Audio Bom -Falha Nenhuma -Rodada 1 -AmostraSegundos 5
+
+Se não houver conexão, omita as medidas e use, por exemplo, -Rota ND
+-Imagem ND -Audio ND -Falha Conexao -Espectadores 0. ND indica indisponível.
+Para outros perfis, ajuste -Resolucao 1080 -LimiteFps 60 -LimiteMbps 12.
+Informe -Kbps apenas quando medir a taxa efetiva. Para -LatenciaVideoMs,
+filme um cronômetro de teste e a reprodução lado a lado no mesmo quadro
+e subtraia os valores mostrados. Não registre pessoas ou conteúdo privado.
+
+-AmostraSegundos mede CPU média do Telei em relação aos processadores lógicos
+locais. Ao fim da amostra registra memória residente e a maior utilização
+de um motor de GPU do processo, se disponível. Use só uma instância local.
+Sem a opção, não há coleta de recursos. Campo vazio indica dado ausente.
+Caso não possa executar scripts ou gravar nesta pasta, use o formulário.
 
 Anote os resultados sem nomes, endereços de rede ou convites
 ----------------------------------------------------------
