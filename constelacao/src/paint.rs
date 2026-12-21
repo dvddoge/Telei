@@ -472,7 +472,7 @@ pub fn input(
         if focus { IRIS } else { rgb(0x423b58) },
     );
     let inner = b.shrink2(vec2(14., (b.height() - 22.) / 2.));
-    ui.put(
+    ui.place(
         inner,
         TextEdit::singleline(value)
             .id(key)

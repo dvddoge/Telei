@@ -265,9 +265,7 @@ impl Studio {
                 Access::Pending => {
                     para(ui, "Quer assistir à sua tela.");
                     ui.horizontal(|ui| {
-                        if room.controller().is_none()
-                            && ui.button(RichText::new("Aceitar").color(MINT)).clicked()
-                        {
+                        if ui.button(RichText::new("Aceitar").color(MINT)).clicked() {
                             decision = Some((id, Access::Allowed(Grant::default())));
                         }
                         if ui.button("Recusar").clicked() {

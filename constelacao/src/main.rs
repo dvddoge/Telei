@@ -46,8 +46,7 @@ struct App {
     cmd: Option<Action>,
     sky: sky::Sky,
     art: Art,
-    sound: audio::Sound,
-    dialogue: Arc<audio::Dialogue>,
+    demo_audio: Option<(audio::Sound, Arc<audio::Dialogue>)>,
     levels: audio::Voices,
     mic: Option<audio::Mic>,
     begin: Instant,
@@ -92,8 +91,10 @@ impl App {
             ctx.style_mut(|s| s.animation_time = 0.);
         }
         let art = Art::load(ctx);
-        let dialogue = Arc::new(audio::Dialogue::new());
-        let sound = audio::Sound::start(dialogue.clone(), true);
+        let demo_audio = (!m.real && !std::env::args().any(|s| s == "--qa-conta")).then(|| {
+            let dialogue = Arc::new(audio::Dialogue::new());
+            (audio::Sound::start(dialogue.clone(), true), dialogue)
+        });
         Self {
             motion: Default::default(),
             m,
@@ -102,8 +103,7 @@ impl App {
             online: Default::default(),
             sky,
             art,
-            sound,
-            dialogue,
+            demo_audio,
             levels: Default::default(),
             mic: None,
             begin: Instant::now(),
@@ -131,16 +131,11 @@ impl App {
         {
             self.back = if old == Page::Watch { Page::Home } else { old }
         }
+        if self.m.real && self.online_action(ctx, &a) {
+            ctx.request_repaint();
+            return;
+        }
         self.bridge.dispatch(ctx, &mut self.m, a);
-        if let Some(invite) = self.online.join.take()
-            && self.m.panel == Some(Panel::Join)
-        {
-            self.m.field = invite;
-        }
-        if self.m.real && self.m.page == Page::Call {
-            self.m.page = Page::Home;
-            self.m.group = None;
-        }
         if self.m.page != old {
             self.motion.page_in(self.previous);
         }
@@ -222,11 +217,15 @@ impl App {
         if self.m.panel.is_some() || (self.m.real && self.m.guest == Guest::Using) {
             return;
         }
+        if self.m.real && !self.online.signed_in() {
+            return;
+        }
         if ctx.input(|i| i.modifiers.command) {
             if key(Key::Home) {
+                self.online.close_room();
                 self.dispatch(ctx, Action::Go(Page::Home))
             }
-            if key(Key::B) && !self.m.real {
+            if key(Key::B) && !(self.m.real && self.m.page == Page::Watch) {
                 self.toggle_side(ctx.content_rect().width())
             }
             if key(Key::Comma) {
@@ -247,7 +246,7 @@ impl App {
                 }
             }
         } else if self.m.page == Page::Call && !ctx.wants_keyboard_input() && self.m.connected() {
-            if key(Key::Space) {
+            if key(Key::Space) && !self.m.real {
                 self.dispatch(ctx, Action::Pause)
             }
             for (i, k) in [
@@ -257,6 +256,8 @@ impl App {
                 Key::Num4,
                 Key::Num5,
                 Key::Num6,
+                Key::Num7,
+                Key::Num8,
             ]
             .into_iter()
             .enumerate()
@@ -277,7 +278,12 @@ impl App {
         self.m.step(now);
         self.bridge.poll(ctx, &mut self.m);
         if self.m.real {
+            let page = self.m.page;
             self.online.sync(&mut self.m, &mut self.bridge);
+            if self.m.page != page {
+                self.motion.page_in(now);
+                self.drawer = false;
+            }
         }
         if let Some(local) = &mut self.local {
             local.update(&mut self.m, !self.bridge.failure.is_empty());
@@ -297,44 +303,53 @@ impl App {
             self.m
                 .notify("Microfone indisponível. Confira a entrada no Windows.");
         }
-        let s = &self.sound.state;
-        s.pause.store(!listening, Release);
+        if let Some((sound, dialogue)) = &self.demo_audio {
+            let s = &sound.state;
+            s.pause.store(!listening, Release);
 
-        s.local.store(self.m.mic, Release);
-        let sample = if self.reel.is_some() || s.failed.load(Acquire) {
-            (now * audio::RATE as f64) as usize
-        } else {
-            s.sample.load(Acquire)
-        };
-        self.levels = if !listening {
-            Default::default()
-        } else if let Some(mic) = &self.mic {
-            let mut local = audio::Voices::default();
-            local[0] = mic.level();
-            local
-        } else {
-            self.dialogue.levels(sample)
-        };
-        let members = self.m.members();
-        let other_room = self
-            .levels
-            .iter()
-            .enumerate()
-            .any(|(i, v)| v[1] > 0.01 && !members.contains(&i));
-        s.mute
-            .store(self.m.muted || other_room || self.bridge.active(), Release);
-        for (i, v) in self.levels.iter_mut().enumerate() {
-            if !members.contains(&i) {
-                *v = [0.; 4]
+            s.local.store(self.m.mic, Release);
+            let sample = if self.reel.is_some() || s.failed.load(Acquire) {
+                (now * audio::RATE as f64) as usize
+            } else {
+                s.sample.load(Acquire)
+            };
+            self.levels = if !listening {
+                Default::default()
+            } else if let Some(mic) = &self.mic {
+                let mut local = audio::Voices::default();
+                local[0] = mic.level();
+                local
+            } else {
+                dialogue.levels(sample)
+            };
+            let members = self.m.members();
+            let other_room = self
+                .levels
+                .iter()
+                .enumerate()
+                .any(|(i, v)| v[1] > 0.01 && !members.contains(&i));
+            s.mute
+                .store(self.m.muted || other_room || self.bridge.active(), Release);
+            for (i, v) in self.levels.iter_mut().enumerate() {
+                if !members.contains(&i) {
+                    *v = [0.; 4]
+                }
             }
-        }
-        if self.m.reduced {
-            for v in &mut self.levels {
-                *v = [0., if v[1] > 0.54 { 1. } else { 0. }, 0., 0.]
+            if self.m.reduced {
+                for v in &mut self.levels {
+                    *v = [0., if v[1] > 0.54 { 1. } else { 0. }, 0., 0.]
+                }
             }
         }
         self.sky.frame(self.clock);
-        let moving = !self.m.reduced && !self.m.paused;
+        // Give the animated artwork the display cadence in the foreground.
+        // Incoming video has its own repaint signal.
+        let moving = !self.m.reduced
+            && !self.m.paused
+            && (!self.m.real
+                || self.m.panel.is_some()
+                || !self.online.signed_in()
+                || matches!(self.m.page, Page::Call | Page::Home | Page::Friends));
         let animating = !self.m.reduced
             && (self.motion.page_offset(now) > 0.01 || self.motion.sheet_offset(now) > 0.01);
         if (moving || animating) && ctx.input(|i| i.focused) {
@@ -369,6 +384,11 @@ impl eframe::App for App {
         if let Some(local) = &mut self.local {
             local.finish(&self.m);
         }
+        if self.m.real {
+            self.bridge.end_channel(&mut self.m);
+            self.online = Default::default();
+            telei::session::drain_workers(Duration::from_secs(4));
+        }
     }
     fn raw_input_hook(&mut self, _: &Context, raw: &mut RawInput) {
         if let Some(rev) = &self.review {
@@ -388,14 +408,19 @@ impl eframe::App for App {
         CentralPanel::default()
             .frame(Frame::NONE.fill(BG))
             .show(ctx, |ui| {
-                if self.m.real {
-                    self.online_shell(ui);
+                if self.m.real && !self.online.signed_in() {
+                    self.access_page(ui);
+                } else if self.m.real && self.m.page == Page::Watch {
+                    self.online_watch(ui);
                 } else {
                     self.shell(ui);
                 }
             });
         if let Some(panel) = self.m.panel {
             self.dialog(ctx, panel);
+        }
+        if let Some(key) = self.online.watch_request.take() {
+            self.bridge.request(ctx, &mut self.m, key);
         }
         if let Some(a) = self.cmd.take() {
             self.dispatch(ctx, a)
@@ -407,7 +432,7 @@ impl eframe::App for App {
     }
 }
 fn main() -> eframe::Result<()> {
-    let review = std::env::args().any(|s| s == "--qa" || s == "--fluxos");
+    let review = std::env::args().any(|s| s == "--qa" || s == "--fluxos" || s == "--qa-conta");
     let viewport = ViewportBuilder::default()
         .with_title(
             if review || std::env::args().any(|s| s == "--demo" || s == "--filme") {

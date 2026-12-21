@@ -21,7 +21,8 @@ $exe = Join-Path $target 'release\telei-constelacao.exe'
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash
 $null = New-Item -ItemType Directory -Force -Path $dist
 $zip = Join-Path $dist ("Telei-Windows-x64-" + $hash.Substring(0, 12) + ".zip")
-$files = @($exe, $guide, $logger)
+$runtime = & "$PSScriptRoot\runtime.ps1"
+$files = @($exe, $runtime, $guide, $logger)
 Compress-Archive -LiteralPath $files -DestinationPath $zip -Force
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem

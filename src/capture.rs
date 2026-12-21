@@ -98,11 +98,6 @@ impl Window {
                 .CreateForWindow(HWND(self.handle as _))
                 .context("O Windows não permite capturar esta janela")?
         };
-        let closed = self.closed.clone();
-        item.Closed(&windows::Foundation::TypedEventHandler::new(move |_, _| {
-            closed.store(true, Ordering::Release);
-            Ok(())
-        }))?;
         self.check()?;
         Ok(item)
     }
@@ -256,9 +251,10 @@ fn dimensions(w: u32, h: u32, limit: u32) -> (u32, u32) {
 }
 
 pub struct Capture {
-    _item: GraphicsCaptureItem,
     session: GraphicsCaptureSession,
     pool: Direct3D11CaptureFramePool,
+    item: GraphicsCaptureItem,
+    closed_token: Option<i64>,
     staging: ID3D11Texture2D,
     ctx: ID3D11DeviceContext,
     target: Target,
@@ -268,6 +264,9 @@ pub struct Capture {
 }
 impl Drop for Capture {
     fn drop(&mut self) {
+        if let Some(token) = self.closed_token.take() {
+            let _ = self.item.RemoveClosed(token);
+        }
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
@@ -297,6 +296,17 @@ impl Capture {
                 Target::Monitor(d) => factory.CreateForMonitor(HMONITOR(d.handle as _))?,
                 Target::Window(w) => w.bind(&factory)?,
             };
+            let closed_token = if let Target::Window(w) = &target {
+                let closed = w.closed.clone();
+                Some(
+                    item.Closed(&windows::Foundation::TypedEventHandler::new(move |_, _| {
+                        closed.store(true, Ordering::Release);
+                        Ok(())
+                    }))?,
+                )
+            } else {
+                None
+            };
             let size = item.Size().context("Tamanho da fonte")?;
             let native = (size.Width as u32, size.Height as u32);
             ensure!(
@@ -309,20 +319,11 @@ impl Capture {
                     "A resolução do monitor mudou"
                 );
             }
-            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-                &runtime,
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                2,
-                size,
-            )?;
-            let session = pool
-                .CreateCaptureSession(&item)
-                .context("Sessão de captura")?;
-            session.SetIsCursorCaptureEnabled(true)?;
             let staging = Self::staging_texture(&dev, native)?;
-            session.StartCapture().context("Início da captura")?;
+            let (pool, session) = Self::start(&runtime, &item)?;
             Ok(Self {
-                _item: item,
+                item,
+                closed_token,
                 target,
                 runtime,
                 device: dev,
@@ -358,6 +359,39 @@ impl Capture {
             )?;
         }
         texture.context("Falha ao preparar a captura")
+    }
+
+    fn start(
+        runtime: &IDirect3DDevice,
+        item: &GraphicsCaptureItem,
+    ) -> Result<(Direct3D11CaptureFramePool, GraphicsCaptureSession)> {
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            runtime,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            2,
+            item.Size()?,
+        )?;
+        let session = pool
+            .CreateCaptureSession(item)
+            .context("Sessão de captura")?;
+        session.SetIsCursorCaptureEnabled(true)?;
+        session.StartCapture().context("Início da captura")?;
+        Ok((pool, session))
+    }
+
+    /// Windows may only deliver a frame when content changes. Ask the same
+    /// capture item for a fresh initial frame, never rebind a recycled HWND.
+    pub(crate) fn refresh(&mut self) -> Result<()> {
+        self.target.check()?;
+        // Close the old pool before starting a new one. Overlapping sessions
+        // on a single item can race the Windows Closed callback.
+        self.session.Close()?;
+        self.pool.Close()?;
+        self.target.check()?;
+        let (pool, session) = Self::start(&self.runtime, &self.item)?;
+        self.pool = pool;
+        self.session = session;
+        Ok(())
     }
 
     pub fn read(&mut self, width: u32, height: u32, buf: &mut Vec<u8>) -> Result<bool> {

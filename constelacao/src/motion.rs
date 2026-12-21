@@ -3,7 +3,7 @@ use eframe::egui::{Pos2, Rect};
 
 #[derive(Default)]
 pub struct Motion {
-    tiles: [Option<Flight>; 6],
+    tiles: [Option<Flight>; 8],
     page: Entrance,
     sheet: Entrance,
     friend: Entrance,
@@ -46,7 +46,7 @@ impl Flight {
 impl Motion {
     pub fn page_in(&mut self, t: f64) {
         self.page.begin(t);
-        self.tiles = [None; 6];
+        self.tiles = [None; 8];
     }
     pub fn friend_in(&mut self, t: f64) {
         self.friend.begin(t)

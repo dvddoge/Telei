@@ -6,6 +6,7 @@ use super::{
     session::*,
 };
 use eframe::egui;
+mod load;
 use std::{
     thread,
     time::{Duration, Instant},
@@ -108,6 +109,7 @@ fn loopback() {
     );
     until(|| guest.audio.lock().unwrap().received(), &[&host, &guest]);
     assert!(host.notice.lock().unwrap().is_none());
+    decide(grant);
     let guest2 = join();
     until(
         || host.room.lock().unwrap().peers.len() == 2,
@@ -123,7 +125,12 @@ fn loopback() {
         &[&host, &guest, &guest2],
     );
     assert_eq!(host.video.receiver_count(), 2);
-    decide(grant);
+    host.room
+        .lock()
+        .unwrap()
+        .decide(second, Access::Allowed(grant));
+    assert_eq!(host.room.lock().unwrap().controller(), Some(id));
+    assert!(!host.room.lock().unwrap().peers[1].rights().any());
     guest.end();
     until(
         || host.room.lock().unwrap().controller().is_none(),

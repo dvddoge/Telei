@@ -18,14 +18,53 @@ O valor escolhido é o teto de vídeo por espectador. A sala usa um único codif
 
 A estatística de vídeo do anfitrião mede a carga codificada antes do envio. Para o áudio do mixer, 48.000 amostras/s × 2 canais × 16 bits equivalem a 1,536 Mb/s por espectador com áudio ativo. Os números excluem os cabeçalhos de rede e retransmissões.
 
+## Carga local e metas de regressão
+
+O [teste de carga](src/tests/load.rs) usa um codificador H.264, conexões Iroh sem relay e um decodificador por espectador. Sem variável de ambiente, ele admite seis espectadores, recusa o sétimo e exige que cada espectador autorizado receba vídeo sem controle. Para medir os seis cenários, escolha uma duração entre 1 e 3.600 segundos **por cenário**.
+
+```powershell
+$env:TELEI_CARGA_SEGUNDOS = '5'
+try {
+    cargo test --release --locked --lib viewer_capacity_and_latency -- --nocapture
+} finally {
+    Remove-Item Env:TELEI_CARGA_SEGUNDOS
+}
+```
+
+Cada quadro leva um número em blocos de luminância. O cronômetro começa antes da conversão para NV12 e termina quando o teste lê o quadro decodificado. Os percentis incluem todos os quadros observados, agrupados entre clientes. A taxa mínima é a do cliente com menos quadros observados. A medição inclui a espera pela leitura e pode perder quadros substituídos antes dela. Não inclui captura do desktop, pintura na tela, áudio ou uma rede física. A CPU corresponde ao processo inteiro, incluindo todos os decodificadores, sobre 12 processadores lógicos.
+
+Uma rodada local de cinco segundos por cenário, com uma barra em movimento sobre fundo liso, produziu os resultados abaixo. Conteúdo detalhado pode exigir muito mais banda.
+
+| Perfil | Pessoas | FPS enviados | FPS mínimo | Vídeo por pessoa | p50 | p95 | CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 720p30 | 1 | 30,0 | 30,0 | 0,12 Mb/s | 8,9 ms | 16,1 ms | 4,3% |
+| 720p30 | 3 | 30,0 | 30,0 | 0,12 Mb/s | 11,5 ms | 16,6 ms | 11,2% |
+| 720p30 | 6 | 30,0 | 30,0 | 0,12 Mb/s | 17,8 ms | 23,1 ms | 22,9% |
+| 1080p60 | 1 | 59,1 | 58,5 | 0,44 Mb/s | 22,9 ms | 63,6 ms | 20,2% |
+| 1080p60 | 3 | 46,2 | 37,5 | 0,33 Mb/s | 219,7 ms | 352,1 ms | 43,7% |
+| 1080p60 | 6 | 30,7 | 23,3 | 0,25 Mb/s | 111,7 ms | 789,0 ms | 48,0% |
+
+Metas locais provisórias para a mesma cena e máquina, com margem para variação entre rodadas
+
+- Em 720p30 com até seis espectadores, manter pelo menos 28 FPS por cliente e p95 de até 50 ms.
+- Em 1080p60 com um espectador, manter pelo menos 55 FPS e p95 de até 100 ms. Com três ou seis, a rodada ficou abaixo dessa meta. Para testar em grupo, começar com 720p30.
+
 ## Avaliação de codecs
 
-O teste `encoder_inventory` enumera os codificadores H.264 por hardware e Opus anunciados pelo Media Foundation. Execute o mesmo teste em PCs com GPUs diferentes. A presença de um componente no inventário precisa ser confirmada com uma sessão real de codificação. O Telei segue usando o transformador H.264 síncrono do Windows e PCM estéreo.
+O teste `encoder_inventory` encontrou uma entrada NVIDIA, duas AMD para H.264 e nenhuma Opus no Media Foundation. Para testar a codificação e a decodificação fora do app, execute `.\constelacao\avaliar-codecs.ps1 -Segundos 5` com PowerShell 7 e FFmpeg no PATH. O [script](constelacao/avaliar-codecs.ps1) usa apenas fontes sintéticas, apaga os clipes temporários e grava `target/codecs.csv`. Um codec indisponível fica marcado como não verificado.
 
-Na máquina de desenvolvimento, a enumeração retornou duas entradas com o nome `AMDh264Encoder` e nenhuma entrada para Opus. O número de entradas não indica a quantidade de GPUs físicas disponíveis. A medição não cobriu a velocidade ou a qualidade desses codificadores.
+Na cena `testsrc2` em 1080p60, com alvo de 12 Mb/s, GOP de 60 quadros e sem quadros B, a rodada sem compilação simultânea registrou os seguintes valores. A velocidade inclui abertura do processo, geração, codificação e gravação do arquivo, e varia com a carga do PC. As taxas efetivas diferem entre codificadores.
 
-- Para avaliar NVENC, AMF e Quick Sync, use a mesma cena em movimento a 1080p60 em cada máquina. Compare o codificador atual com um MFT de hardware, incluindo a cópia de superfícies, a conversão para NV12 e o custo de forçar um quadro-chave. A integração requer um caminho que aceite MFTs assíncronos, com retorno ao atual se a inicialização falhar.
-- Para avaliar Opus, use voz e música em amostras sintéticas de 20 ms. Um alvo de 96 kb/s reduziria a carga de áudio em 93,75% em comparação com PCM, antes de cabeçalhos. Meça qualidade, latência adicional e falhas com perdas. Os clientes atuais recebem pacotes PCM de 964 bytes. Mudar o formato requer negociação de codec ou nova versão do protocolo.
+| Codificador no FFmpeg | Velocidade relativa ao tempo real | Taxa com contêiner | PSNR médio |
+| --- | ---: | ---: | ---: |
+| Media Foundation sem exigir hardware | 2,54× | 13,23 Mb/s | 41,66 dB |
+| AMD AMF | 2,39× | 11,59 Mb/s | 43,00 dB |
+| NVIDIA NVENC | 2,67× | 13,13 Mb/s | 45,24 dB |
+| Intel Quick Sync | Falha ao iniciar a sessão MFX | — | — |
+
+O teste com libopus em estéreo a 48 kHz, pacotes de 20 ms e alvo constante de 96 kb/s gerou um arquivo de 97,3 kb/s com o contêiner Ogg. Uma segunda rodada com os mesmos tons sintéticos mediu 33,63 dB de relação sinal/distorção no primeiro canal. O PCM do mixer usa 1.536 kb/s antes dos cabeçalhos.
+
+O aplicativo continua usando H.264 síncrono do Windows e PCM. O teste externo não mede o custo de integrar MFTs assíncronos nem testa a recuperação de perdas de voz e música. Adotar Opus exige negociar o formato com os clientes atuais. Eles esperam pacotes de 964 bytes no mixer.
 
 ## Matriz física pendente
 

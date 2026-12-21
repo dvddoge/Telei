@@ -82,6 +82,7 @@ fn window_broadcast() {
     let (mut host, mut viewer) = (Bridge::default(), Bridge::default());
     let (mut h, mut v) = (Model::demo(), Model::demo());
     host.configure(&mut h);
+    h.voice = Some((0, 0));
     viewer.configure(&mut v);
     macro_rules! wait_for {
         ($cond:expr) => {{
@@ -128,55 +129,71 @@ fn window_broadcast() {
     assert!(Arc::ptr_eq(&preview, &live));
     assert!(!live.publish());
     wait_for!(!live.invite.lock().unwrap().is_empty());
-    viewer.dispatch(&ctx, &mut v, Action::Open(Panel::Join));
-    v.field = live.invite.lock().unwrap().clone();
-    viewer.dispatch(&ctx, &mut v, Action::Watch);
-    wait_for!({
-        host.poll(&ctx, &mut h);
-        h.access[0] == Access::Pending
-    });
-    host.dispatch(&ctx, &mut h, Action::Admit(0));
-    wait_for!({
-        viewer.poll(&ctx, &mut v);
-        viewer.ready()
-    });
-    assert!(viewer.view_only);
-    viewer.dispatch(&ctx, &mut v, Action::Ask);
-    assert_eq!(v.guest, Guest::Idle);
-    host.dispatch(&ctx, &mut h, Action::Open(Panel::Access(0)));
-    assert_ne!(h.panel, Some(Panel::Access(0)));
-    let id = host.viewers[0].id;
-    {
-        let mut room = live.room.lock().unwrap();
-        room.decide(
-            id,
-            Permission::Allowed(Grant {
-                keys: true,
-                mouse: true,
-                epoch: 0,
-            }),
-        );
-    }
-    let status = live.room.lock().unwrap().peers[0].status();
-    assert_eq!(status, Permission::ViewOnly);
-    let guest = viewer.session.as_ref().unwrap().live.clone();
-    let matches_frame = |bars: bool| {
-        let Some(frame) = guest.frame.lock().unwrap().take() else {
-            return false;
+    assert_eq!(h.panel, None);
+    assert_eq!(h.page, Page::Call);
+    v.voice = Some((0, 0));
+    crate::hub::tests::during_call(host.invitation().unwrap(), |route| {
+        viewer.request(&ctx, &mut v, route);
+        assert_eq!(v.page, Page::Watch);
+        wait_for!({
+            host.poll(&ctx, &mut h);
+            h.access[0] == Access::Pending
+        });
+        host.dispatch(&ctx, &mut h, Action::Admit(0));
+        wait_for!({
+            host.poll(&ctx, &mut h);
+            viewer.poll(&ctx, &mut v);
+            viewer.ready()
+        });
+        assert!(viewer.view_only);
+        viewer.dispatch(&ctx, &mut v, Action::Ask);
+        assert_eq!(v.guest, Guest::Idle);
+        host.dispatch(&ctx, &mut h, Action::Open(Panel::Access(0)));
+        assert_ne!(h.panel, Some(Panel::Access(0)));
+        let id = host.viewers[0].id;
+        {
+            let mut room = live.room.lock().unwrap();
+            room.decide(
+                id,
+                Permission::Allowed(Grant {
+                    keys: true,
+                    mouse: true,
+                    epoch: 0,
+                }),
+            );
+        }
+        let status = live.room.lock().unwrap().peers[0].status();
+        assert_eq!(status, Permission::ViewOnly);
+        let guest = viewer.session.as_ref().unwrap().live.clone();
+        let matches_frame = |bars: bool| {
+            let Some(frame) = guest.frame.lock().unwrap().take() else {
+                return false;
+            };
+            let [w, h] = frame.size;
+            let edge = frame[(w / 8, h / 2)].r();
+            frame[(w / 2, h / 2)].r() > 220 && if bars { edge < 32 } else { edge > 220 }
         };
-        let [w, h] = frame.size;
-        let edge = frame[(w / 8, h / 2)].r();
-        frame[(w / 2, h / 2)].r() > 220 && if bars { edge < 32 } else { edge > 220 }
-    };
-    wait_for!(matches_frame(false));
-    child.stdin.as_mut().unwrap().write_all(b"r").unwrap();
-    wait_for!(matches_frame(true));
-    child.stdin.take();
-    assert!(child.wait().unwrap().success());
-    wait_for!(live.done());
-    host.poll(&ctx, &mut h);
-    assert!(h.live.is_none() && !host.ready());
-    host.dispatch(&ctx, &mut h, Action::Open(Panel::Source));
-    assert!(host.format(&h.studio).is_none());
-    viewer.dispatch(&ctx, &mut v, Action::ExitViewer);
+        wait_for!(matches_frame(false));
+        // The static fixture produces no repaint events. Keep receiving IDRs
+        // past the old ten-second timeout before triggering a resize.
+        let quiet = Instant::now();
+        while quiet.elapsed() < Duration::from_secs(11) {
+            assert!(!live.done() && !guest.done());
+            thread::sleep(Duration::from_millis(100));
+        }
+        guest.frame.lock().unwrap().take();
+        wait_for!(matches_frame(false));
+        child.stdin.as_mut().unwrap().write_all(b"r").unwrap();
+        wait_for!(matches_frame(true));
+        child.stdin.take();
+        assert!(child.wait().unwrap().success());
+        wait_for!(live.done());
+        host.poll(&ctx, &mut h);
+        assert!(h.live.is_none() && !host.ready());
+        host.dispatch(&ctx, &mut h, Action::Open(Panel::Source));
+        assert!(host.format(&h.studio).is_none());
+        viewer.dispatch(&ctx, &mut v, Action::ExitViewer);
+        assert_eq!(v.page, Page::Call);
+    });
+    assert!(telei::session::drain_workers(Duration::from_secs(5)));
 }

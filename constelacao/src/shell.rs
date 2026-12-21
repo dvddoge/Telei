@@ -10,10 +10,18 @@ impl App {
         }
     }
     fn title(&self) -> (&'static str, String) {
+        if self.m.real
+            && self.m.page == Page::Call
+            && let Some(title) = self.online.room_title()
+        {
+            return title;
+        }
         match self.m.page {
             Page::Home => (ic::HOUSE, "Início".into()),
             Page::Friends => (ic::USERS, "Amigos".into()),
+            Page::Invites if self.m.real => (ic::USER_PLUS, "Pedidos de amizade".into()),
             Page::Invites => (ic::ENVELOPE_SIMPLE, "Convites".into()),
+            Page::Explore if self.m.real => (ic::COMPASS, "Servidores".into()),
             Page::Explore => (ic::COMPASS, "Comunidades".into()),
             Page::Call => (
                 ic::SPEAKER_HIGH,
@@ -88,6 +96,7 @@ impl App {
             let g = p.layout_job(job);
             p.galley(pos2(73., top * 0.5 - g.size().y * 0.5 - 2.), g, FG);
             if logo.on_hover_text("Início  ·  Ctrl+Home").clicked() {
+                self.online.close_room();
                 self.act(Action::Go(Page::Home));
             }
         }
@@ -106,7 +115,7 @@ impl App {
             p.vline(side, top..=h, Stroke::new(1.0f32, LINE));
         }
         let mut bounds = r(side, top, w - side, h - top);
-        if !full && self.m.voice.is_some() && self.m.page != Page::Call {
+        if !self.m.real && !full && self.m.voice.is_some() && self.m.page != Page::Call {
             self.connection(ui, r(side, top + 1., w - side, 46.), true);
             bounds.min.y += 47.;
         }
@@ -124,7 +133,11 @@ impl App {
                 .max_rect(bounds),
         );
         area.set_clip_rect(bounds);
-        if matches!(self.m.page, Page::Call | Page::Watch) && !self.m.connected() {
+        if self.m.real && self.m.page == Page::Call && self.online.in_call() {
+            self.call(&mut area, bounds);
+        } else if self.m.real {
+            self.online_body(&mut area, bounds);
+        } else if matches!(self.m.page, Page::Call | Page::Watch) && !self.m.connected() {
             self.connection_state(&mut area, bounds)
         } else {
             match self.m.page {
@@ -191,7 +204,30 @@ impl App {
             self.fullscreen(ui.ctx())
         }
         right -= 46.;
-        if call {
+        if call && self.m.real {
+            if tool(
+                ui,
+                center(right - 19., y, 38., 38.),
+                "Voltar à grade",
+                ic::SQUARES_FOUR,
+                IRIS,
+            ) {
+                self.act(Action::Grid);
+            }
+            right -= 46.;
+            if w > 580. {
+                if tool(
+                    ui,
+                    center(right - 19., y, 38., 38.),
+                    "Abrir servidor",
+                    ic::PLANET,
+                    SOFT,
+                ) {
+                    self.open_active_server();
+                }
+                right -= 46.;
+            }
+        } else if call {
             if tool(
                 ui,
                 center(right - 19., y, 38., 38.),
@@ -245,16 +281,32 @@ impl App {
             }
             right -= 46.;
         }
-        if matches!(
-            self.m.page,
-            Page::Call | Page::Home | Page::Chat(_) | Page::Friends
-        ) {
-            let bw = if w < 620. { 42. } else { 126. };
+        if (!self.m.real
+            && matches!(
+                self.m.page,
+                Page::Call | Page::Home | Page::Chat(_) | Page::Friends
+            ))
+            || (self.m.real
+                && self.online.can_invite(self.m.page)
+                && (self.m.live.is_none() || w > 790.))
+        {
+            let label = if self.m.real {
+                "Convidar ao servidor"
+            } else {
+                "Convidar"
+            };
+            let bw = if w < 620. {
+                42.
+            } else if self.m.real {
+                201.
+            } else {
+                126.
+            };
             if if bw < 50. {
                 tool(
                     ui,
                     r(right - bw, y - 19., bw, 38.),
-                    "Convidar",
+                    label,
                     ic::USER_PLUS,
                     IRIS,
                 )
@@ -264,7 +316,7 @@ impl App {
                     r(right - bw, y - 19., bw, 38.),
                     "invite",
                     ic::USER_PLUS,
-                    "Convidar",
+                    label,
                     Quiet,
                 )
             } {
@@ -272,7 +324,7 @@ impl App {
             }
             right -= bw + 15.;
         }
-        if call && w > 835. {
+        if call && !self.m.real && w > 835. {
             let sound = hit(
                 ui,
                 r(right - 150., y - 19., 150., 38.),
@@ -303,6 +355,51 @@ impl App {
                 self.act(Action::Mute)
             }
             right -= 159.;
+        } else if self.m.real && self.m.live.is_some() {
+            let pending = self
+                .m
+                .access
+                .iter()
+                .filter(|a| **a == Access::Pending)
+                .count();
+            let title = if pending == 0 {
+                "Ao vivo".into()
+            } else {
+                if pending == 1 {
+                    "1 pedido".into()
+                } else {
+                    format!("{pending} pedidos")
+                }
+            };
+            if btn(
+                ui,
+                r(right - 125., y - 19., 125., 38.),
+                "pending",
+                ic::USERS,
+                &title,
+                Selected,
+            ) {
+                if call {
+                    self.act(Action::Open(Panel::Controls));
+                } else {
+                    self.return_to_call();
+                }
+            }
+            right -= 134.;
+        } else if self.m.real {
+            if self.online.in_call() && !call {
+                if btn(
+                    ui,
+                    r(right - 131., y - 19., 131., 38.),
+                    "back-voice",
+                    ic::SPEAKER_HIGH,
+                    "Na chamada",
+                    Selected,
+                ) {
+                    self.return_to_call();
+                }
+                right -= 142.;
+            }
         } else {
             tag(
                 &p,
@@ -343,7 +440,11 @@ impl App {
         p.rect_filled(b, 0, BG);
         let step = if small { 52. } else { 63. };
         let size = if small { 41. } else { 46. };
-        let home = self.m.group.is_none();
+        let home = if self.m.real {
+            self.m.page == Page::Home
+        } else {
+            self.m.group.is_none()
+        };
         let top = b.top() + if small { 31. } else { 44. };
         let res = hit(ui, center(x, top, size, size), "rail-home", "Início");
         let hot = hover(&res);
@@ -359,11 +460,16 @@ impl App {
         if home {
             p.rect_filled(r(b.left(), top - 16., 4., 32.), 2, IRIS);
         }
-        if self.m.inbox || !self.m.pending.is_empty() {
+        if self.m.inbox || !self.m.pending.is_empty() || self.online.has_requests() {
             p.circle_filled(a.right_bottom() - vec2(3., 3.), 5., ROSE);
         }
         if res.on_hover_text("Início e amigos").clicked() {
+            self.online.close_room();
             self.act(Action::Go(Page::Home))
+        }
+        if self.m.real {
+            self.online_rail(ui, b, top, step, size);
+            return;
         }
         let count = self.m.groups.iter().filter(|v| v.member).count();
         let base = top + step * 0.5 + 6.;
@@ -380,61 +486,19 @@ impl App {
                     continue;
                 }
                 let sel = self.m.group == Some(i);
-                let res = hit(ui, center(x, y, size, size), ("group", i), &g.name);
-                let t = hover(&res);
-                let a = res.rect.expand(t * 1.4);
-                let rad = if sel { 15 } else { 19 };
-                let (fill, col, glyph) = match i {
-                    0 => (rgb(0x7343eb), FG, ic::PLANET),
-                    1 => (rgb(0x261d44), IRIS, ic::GHOST),
-                    2 => (rgb(0x4d2c50), rgb(0xffd49a), ic::MOUNTAINS),
-                    3 => (rgb(0x143133), MINT, ic::TRIANGLE),
-                    4 => (rgb(0x40243f), rgb(0xff9ccc), ic::FLOWER),
-                    5 => (rgb(0x202440), rgb(0x90acff), ic::GAME_CONTROLLER),
-                    _ => (rgb(0x302449), COLORS[g.world], ic::SPARKLE),
-                };
-                if i == 0 {
-                    gradient(
-                        &p.with_clip_rect(view),
-                        a,
-                        rad as f32,
-                        rgb(0x9968ff),
-                        rgb(0x5925d1),
-                        false,
-                    )
-                }
-                if i == 2 {
-                    gradient(
-                        ui.painter(),
-                        a,
-                        rad as f32,
-                        rgb(0x4c3875),
-                        rgb(0xff986b),
-                        false,
-                    )
-                }
-                let q = ui.painter();
-                card(
-                    q,
-                    a,
-                    rad,
-                    if i == 0 || i == 2 {
-                        CLEAR
-                    } else {
-                        mix(fill, col, t * 0.12)
-                    },
-                    alpha(col, 0.2 + t * 0.35),
+                let res = group_button(
+                    ui,
+                    b.left(),
+                    x,
+                    y,
+                    size,
+                    i,
+                    i as u64,
+                    &g.name,
+                    g.world,
+                    sel,
+                    self.m.unread.contains(&Thread::Channel((i, 0))),
                 );
-                emblem(q, x, y, size / 46., i, glyph, col, t);
-                if i == 0 {
-                    solid(q, x - 11., y - 11., ic::SPARKLE, 8., FG);
-                }
-                if sel {
-                    q.rect_filled(r(b.left(), y - 17., 4., 34.), 2, IRIS);
-                }
-                if self.m.unread.contains(&Thread::Channel((i, 0))) && !sel {
-                    q.circle_filled(pos2(b.left() + 1., y), 4., FG);
-                }
                 if res.on_hover_text(&g.name).clicked() {
                     self.cmd = Some(Action::Go(if self.m.voice.is_some_and(|k| k.0 == i) {
                         Page::Call
@@ -556,6 +620,10 @@ impl App {
         let (x, y, w, h) = (b.left(), b.top(), b.width(), b.height());
         p.rect_filled(b, 0, SIDE);
         p.vline(x, y..=b.bottom(), Stroke::new(1.0f32, LINE));
+        if self.m.real {
+            self.online_channels(ui, b);
+            return;
+        }
         let short = h < 680.;
         let footer = if short { 63. } else { 78. };
         let voice = if self.m.voice.is_some() {
@@ -952,7 +1020,7 @@ impl App {
         });
     }
 }
-fn nav(
+pub(crate) fn nav(
     ui: &mut Ui,
     b: Rect,
     id: impl std::hash::Hash,
@@ -1052,4 +1120,75 @@ fn emblem(p: &Painter, x: f32, y: f32, k: f32, i: usize, glyph: &str, col: Color
         }
         _ => solid(p, x, y, glyph, 30. * k, col),
     }
+}
+
+pub(crate) fn group_button(
+    ui: &mut Ui,
+    left: f32,
+    x: f32,
+    y: f32,
+    size: f32,
+    i: usize,
+    id: u64,
+    name: &str,
+    world: usize,
+    sel: bool,
+    unread: bool,
+) -> Response {
+    let res = hit(ui, center(x, y, size, size), ("group", id), name);
+    let t = hover(&res);
+    let a = res.rect.expand(t * 1.4);
+    let rad = if sel { 15 } else { 19 };
+    let (fill, col, glyph) = match i {
+        0 => (rgb(0x7343eb), FG, ic::PLANET),
+        1 => (rgb(0x261d44), IRIS, ic::GHOST),
+        2 => (rgb(0x4d2c50), rgb(0xffd49a), ic::MOUNTAINS),
+        3 => (rgb(0x143133), MINT, ic::TRIANGLE),
+        4 => (rgb(0x40243f), rgb(0xff9ccc), ic::FLOWER),
+        5 => (rgb(0x202440), rgb(0x90acff), ic::GAME_CONTROLLER),
+        _ => (rgb(0x302449), COLORS[world], ic::SPARKLE),
+    };
+    if i == 0 {
+        gradient(
+            ui.painter(),
+            a,
+            rad as f32,
+            rgb(0x9968ff),
+            rgb(0x5925d1),
+            false,
+        )
+    }
+    if i == 2 {
+        gradient(
+            ui.painter(),
+            a,
+            rad as f32,
+            rgb(0x4c3875),
+            rgb(0xff986b),
+            false,
+        )
+    }
+    let q = ui.painter();
+    card(
+        q,
+        a,
+        rad,
+        if i == 0 || i == 2 {
+            CLEAR
+        } else {
+            mix(fill, col, t * 0.12)
+        },
+        alpha(col, 0.2 + t * 0.35),
+    );
+    emblem(q, x, y, size / 46., i, glyph, col, t);
+    if i == 0 {
+        solid(q, x - 11., y - 11., ic::SPARKLE, 8., FG);
+    }
+    if sel {
+        q.rect_filled(r(left, y - 17., 4., 34.), 2, IRIS);
+    }
+    if unread && !sel {
+        q.circle_filled(pos2(left + 1., y), 4., FG);
+    }
+    res
 }

@@ -1,4 +1,7 @@
 use super::*;
+mod hosted;
+pub use hosted::LoginAction;
+mod mesh;
 use iroh::endpoint::Connection;
 use std::{
     path::PathBuf,
@@ -11,6 +14,7 @@ use tokio::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
+    ConfirmEmail,
     Connecting,
     Online,
     Retrying,
@@ -21,15 +25,19 @@ type AudioFrame = (u64, Vec<u8>);
 
 #[derive(Clone)]
 pub struct Voice {
+    pub stage: comms::stage::Stage,
     link: Arc<Mutex<Option<Connection>>>,
+    peers: mesh::Links,
     received: Arc<Mutex<mpsc::Receiver<AudioFrame>>>,
 }
 
 impl Voice {
     pub fn send(&self, bytes: Vec<u8>) {
-        if (1..=VOICE).contains(&bytes.len())
-            && let Some(c) = self.link.lock().unwrap().as_ref()
-        {
+        if !(1..=VOICE).contains(&bytes.len()) {
+            return;
+        }
+        self.peers.send(&bytes);
+        if let Some(c) = self.link.lock().unwrap().as_ref() {
             let _ = c.send_datagram(bytes.into());
         }
     }
@@ -37,10 +45,18 @@ impl Voice {
     pub fn recv(&self) -> Option<AudioFrame> {
         self.received.lock().unwrap().try_recv().ok()
     }
+
+    pub fn discard_pending(&self) {
+        let mut queue = self.received.lock().unwrap();
+        for _ in 0..queue.len() {
+            let _ = queue.try_recv();
+        }
+    }
 }
 
 pub struct Client {
     commands: mpsc::Sender<Command>,
+    directory: Option<watch::Sender<String>>,
     status: watch::Receiver<Status>,
     errors: mpsc::Receiver<String>,
     view: Arc<Mutex<Option<View>>>,
@@ -81,7 +97,9 @@ impl Client {
         let (stop, cancel) = oneshot::channel();
         let (frames, received) = mpsc::channel(32);
         let audio = Voice {
+            stage: Default::default(),
             link: Arc::default(),
+            peers: Default::default(),
             received: Arc::new(Mutex::new(received)),
         };
         let view = Arc::default();
@@ -98,7 +116,7 @@ impl Client {
             },
         };
         let rt = runtime()?;
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("telei-conta".into())
             .spawn(move || {
                 let _guard = guard;
@@ -117,12 +135,14 @@ impl Client {
                 }
                 session.status.send_replace(Status::Closed);
             })?;
+        telei::session::track_worker(worker);
         Ok(Self {
             commands,
             status,
             errors,
             audio,
             view,
+            directory: None,
             _stop: stop,
         })
     }
@@ -239,6 +259,7 @@ impl Session {
                 let frame = c.read_datagram().await?;
                 ensure!((9..=VOICE + 8).contains(&frame.len()));
                 let sender = u64::from_be_bytes(frame[..8].try_into()?);
+                self.audio.stage.observe(sender, &frame[8..]);
                 let _ = self.frames.try_send((sender, frame[8..].to_vec()));
             }
             #[allow(unreachable_code)]

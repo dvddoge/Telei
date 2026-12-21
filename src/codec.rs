@@ -58,6 +58,7 @@ pub struct Codec {
     timestamp: i64,
     stride: u32,
     rows: u32,
+    nv12: Vec<u8>,
 }
 fn media_type(f: Format, subtype: GUID) -> Result<IMFMediaType> {
     unsafe {
@@ -109,6 +110,7 @@ impl Codec {
                 timestamp: 0,
                 stride: f.w,
                 rows: f.h,
+                nv12: Vec::new(),
             };
             let t = &this.mft;
             if let Ok(attrs) = t.GetAttributes() {
@@ -170,10 +172,9 @@ impl Codec {
         bail!("O decodificador não oferece NV12")
     }
 
-    fn submit(&mut self, data: &[u8]) -> Result<Vec<Vec<u8>>> {
+    fn submit(&mut self, s: IMFSample) -> Result<Vec<Vec<u8>>> {
         let mut result = Vec::new();
         unsafe {
-            let s = sample(data.len().try_into()?, Some(data))?;
             let delta = 10_000_000 / self.fmt.fps as i64;
             s.SetSampleTime(self.timestamp)?;
             s.SetSampleDuration(delta)?;
@@ -219,7 +220,19 @@ impl Codec {
     }
     pub fn compress(&mut self, bgra: &[u8], force: bool) -> Result<Vec<Vec<u8>>> {
         let Format { w, h, .. } = self.fmt;
-        let mut nv = YuvBiPlanarImageMut::alloc(w, h, YuvChromaSubsampling::Yuv420);
+        // One contiguous allocation per encoder. Keep the planes in the
+        // layout Media Foundation expects instead of concatenating each frame.
+        let len = w * h * 3 / 2;
+        self.nv12.resize(len as usize, 0);
+        let (y, uv) = self.nv12.split_at_mut((w * h) as usize);
+        let mut nv = YuvBiPlanarImageMut {
+            y_plane: BufferStoreMut::Borrowed(y),
+            uv_plane: BufferStoreMut::Borrowed(uv),
+            y_stride: w,
+            uv_stride: w,
+            width: w,
+            height: h,
+        };
         bgra_to_yuv_nv12(
             &mut nv,
             bgra,
@@ -228,15 +241,16 @@ impl Codec {
             YuvStandardMatrix::Bt709,
             YuvConversionMode::Balanced,
         )?;
-        let nv = nv.to_fixed();
-        let bytes = [nv.y_plane, nv.uv_plane].concat();
         if force {
             self.set(CODECAPI_AVEncVideoForceKeyFrame, 1u32.into());
         }
-        self.submit(&bytes)
+        self.submit(sample(len, Some(&self.nv12))?)
     }
     pub fn decompress(&mut self, data: &[u8]) -> Result<Option<Vec<u8>>> {
-        let Some(frame) = self.submit(data)?.pop() else {
+        let Some(frame) = self
+            .submit(sample(data.len().try_into()?, Some(data))?)?
+            .pop()
+        else {
             return Ok(None);
         };
         let Format { w, h, .. } = self.fmt;

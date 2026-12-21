@@ -14,7 +14,6 @@ use iroh::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     sync::{Arc, atomic::Ordering::*},
-    thread,
     time::{Duration, Instant},
 };
 use tokio::{
@@ -68,7 +67,7 @@ pub enum Role {
     Guest(Ticket, String, mpsc::Receiver<Command>),
 }
 pub fn run(l: Arc<Live>, role: Role) {
-    thread::spawn(move || {
+    spawn_media(move || {
         let res = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(3)
             .enable_all()
@@ -240,9 +239,18 @@ async fn serve(
         _=c.closed()=>bail!("Saiu")
     };
     let state = *permission.borrow_and_update();
-    ensure!(matches!(state, Access::Allowed(_) | Access::ViewOnly));
-    write(&mut tx, &state).await?;
+    // A fast grant can replace the approval before the watch receiver wakes.
+    // Keep the handshake view-only and send control as a separate update.
+    let approval = match state {
+        Access::Allowed(g) if g.any() => Access::Allowed(Grant::default()),
+        Access::Allowed(_) | Access::ViewOnly => state,
+        _ => bail!("Entrada recusada"),
+    };
+    write(&mut tx, &approval).await?;
     write(&mut tx, &f).await?;
+    if approval != state {
+        write(&mut tx, &state).await?;
+    }
     let update = async {
         loop {
             permission.changed().await?;
@@ -426,7 +434,7 @@ async fn watch_guest(
     if !crate::LOCAL_TEST && !*playing {
         *playing = true;
         let play = l.clone();
-        thread::spawn(move || {
+        spawn_media(move || {
             if let Err(e) = audio::play(play.clone()) {
                 play.warn(format!("Saída de áudio indisponível · {e}"));
             }
@@ -468,7 +476,7 @@ async fn receive_video(c: &Connection, l: &Arc<Live>, f: Format) -> Result<()> {
     // Per-connection channel. A decoder finishing after a disconnect cannot
     // replace a new session's frame or stop the next connection.
     let (output, mut decoded) = mpsc::channel::<Result<Vec<u8>>>(1);
-    thread::spawn(move || {
+    spawn_media(move || {
         let run = || -> Result<()> {
             let _media = Media::start()?;
             let mut dec = Codec::new(f, false)?;

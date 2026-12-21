@@ -8,32 +8,30 @@ O segundo PC não precisa de Rust. Use Windows com DirectX 12 ou Vulkan, driver
 gráfico atualizado e os componentes de mídia do Windows. Comece na mesma rede.
 Depois repita em redes diferentes para verificar o caminho pela internet.
 
-Se o Windows indicar que falta VCRUNTIME140.dll, instale o Redistribuível
-do Microsoft Visual C++ v14 para x64 pelo site oficial da Microsoft.
-https://learn.microsoft.com/pt-br/cpp/windows/latest-supported-vc-redist?view=msvc-170
+Mantenha a biblioteca vcruntime140.dll do ZIP na mesma pasta que o executável.
 
 Use uma janela de teste sem dados pessoais, por exemplo, o Bloco de Notas.
-Feche notificações privadas. O convite é temporário e contém endereços de
-rede. Envie-o por um canal privado. Não o inclua no relatório.
+Feche notificações privadas. Entre com contas diferentes. Em Amigos,
+procure a outra pessoa e envie um pedido. Aceite em Pedidos no PC B.
+No PC A, crie um servidor e use Convidar ao servidor. O servidor deve
+aparecer no PC B. Nos dois PCs, entre no mesmo canal de voz.
 
 PC A | Anfitrião
 -----------------
 1. Abra o Bloco de Notas e digite uma frase de teste. Deixe a janela aberta.
-2. Na tela inicial do Telei, clique em Convidar e depois em Transmitir tela.
+2. No canal de voz, clique em Transmitir tela.
 3. Em Fonte, selecione a linha marcada como Janela com o título do Bloco
    de Notas. Clique em Atualizar se a janela foi aberta depois do estúdio.
 4. Comece em 720p, 30 fps e 4 Mb/s. Deixe todas as faixas de áudio desligadas.
 5. Em Ver prévia, confirme que aparece apenas a janela escolhida.
-   Clique em Iniciar transmissão, aguarde o botão Copiar convite e envie o
-   código completo, incluindo telei1-, à pessoa no PC B. Se aparecer Rede
-   local e o PC B estiver em outra rede, aguarde Internet e copie de novo.
+   Clique em Iniciar transmissão e aguarde o pedido da pessoa no PC B.
 6. Abra Ver espectadores. Compare por voz o código de identificação do PC B
    antes de aceitar. Sem aprovação a pessoa não recebe áudio nem vídeo.
 
 PC B | Espectador
 ------------------
-1. Na tela inicial, clique em Usar convite. Informe seu nome, cole o código
-   e clique em Entrar na sala. Informe ao anfitrião o código curto exibido.
+1. No cartão de quem transmite, clique em Assistir. Informe ao anfitrião
+   o código curto exibido.
 2. Após o aceite, confira se vê o texto e a indicação Somente visualização.
    Use o ícone Conexão no topo para ver a rota, o RTT e as medidas do vídeo.
    Direta e Relay são rotas possíveis. O RTT mede a ida e a volta dos dados
@@ -43,6 +41,7 @@ Verificações em conjunto
 -------------------------
 [ ] No PC A, digite mais texto, mova a janela e cubra parte dela com uma
     segunda janela sem dados privados. O PC B só deve ver a fonte escolhida.
+[ ] Deixe a janela parada por 15 segundos. A transmissão deve continuar.
 [ ] Mude a janela de horizontal para vertical. O vídeo deve manter a
     proporção. Faixas pretas são esperadas. O tamanho de saída fica fixo.
 [ ] Em modo janela, o PC B não pode pedir controle de mouse ou teclado.
@@ -51,25 +50,36 @@ Verificações em conjunto
     transmite o som de todos os aplicativos. O áudio por aplicativo depende
     da versão do Windows. Use fones para testar o microfone.
 [ ] Feche ou minimize a janela no PC A. A transmissão deve encerrar sem
-    passar para o monitor inteiro. Restaure a janela e crie outro convite.
+    passar para o monitor inteiro. Restaure a janela e inicie outra transmissão.
 [ ] Repita com um monitor inteiro somente se todo o conteúdo puder ser
     compartilhado. Controle remoto é opcional e dá acesso ao PC. Com alguém
     de confiança, teste Pedir controle, autorização exclusiva do mouse,
     pausa com Esc no PC B e revogação com F8 no PC A.
 [ ] Pare a transmissão e confirme a desconexão. Para testar outra rede ou
-    inverter os papéis, inicie uma nova sessão e use o novo convite.
+    inverter os papéis, inicie uma nova sessão.
 
 Se houver falha
 ---------------
-- Use a mesma versão nos dois computadores. Os códigos TELEI-DEMO não servem.
+- Use a mesma versão nos dois computadores.
 - Restaure a janela, clique em Atualizar e refaça a prévia. Janelas
   protegidas, ocultas e algumas ferramentas do sistema podem ser incompatíveis.
-- Se o convite expirar, copie o convite atual e confirme a solicitação.
+- Confira se os dois participantes estão no mesmo canal de voz.
 - Confira se as redes permitem o aplicativo. Não desative o firewall.
   Redes de convidados podem isolar dispositivos. Teste outra rede autorizada.
 - Se houver travamentos, use 720p e 30 fps. Compare a rota e o RTT.
-- O mixer envia som do PC A para o PC B. Desligue a chamada de voz para
+- O mixer envia som do PC A para o PC B. Silencie o microfone da chamada para
   testar essa direção de áudio isoladamente.
+
+Conta e voz
+-----------
+[ ] Edite nome, avatar e descrição e confira a presença nos dois PCs.
+[ ] Use fones e confirme que o microfone começa desligado. Ligue um por
+    vez e verifique o som nas duas direções.
+[ ] Encerre somente a transmissão. Confirme que a chamada continua.
+[ ] Remova um participante de um canal com três pessoas e confira se
+    apenas os membros restantes continuam ouvindo e vendo a tela.
+[ ] Teste a perda do fone e do microfone separadamente. Confira as opções
+    de áudio antes de reativar e verifique que o vídeo continua.
 
 Matriz de validação
 -------------------

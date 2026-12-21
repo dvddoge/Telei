@@ -52,6 +52,30 @@ const FRAMES: &[(&str, u32, u32)] = &[
     ("atalhos", 980, 720),
     ("mix", 1100, 720),
     ("online", 1280, 820),
+    ("login", 1320, 820),
+    ("cadastro", 1320, 820),
+    ("confirmacao", 1320, 820),
+    ("login-menor", 720, 620),
+    ("login-limite", 870, 600),
+    ("login-erro", 560, 520),
+    ("login-privado", 1320, 820),
+    ("cadastro-menor", 560, 520),
+    ("conta-inicio", 1320, 820),
+    ("conta-vazia", 1040, 740),
+    ("conta-amigos", 1320, 820),
+    ("conta-amigos-media", 1040, 740),
+    ("conta-amigos-pequena", 560, 520),
+    ("conta-pedidos", 1000, 700),
+    ("conta-busca", 1150, 740),
+    ("conta-servidores", 1320, 820),
+    ("conta-servidor", 1160, 740),
+    ("conta-convite", 1120, 710),
+    ("conta-voz", 1440, 900),
+    ("conta-oito", 560, 520),
+    ("conta-ao-vivo", 1320, 820),
+    ("conta-ajustes", 1100, 780),
+    ("conta-solo", 1320, 820),
+    ("conta-aguardando", 1050, 700),
 ];
 pub struct Review {
     step: usize,
@@ -63,7 +87,11 @@ impl Review {
     pub fn new(ctx: &Context) -> Self {
         ctx.set_pixels_per_point(1.);
         Self {
-            step: 0,
+            step: if std::env::args().any(|s| s == "--qa-conta") {
+                FRAMES.iter().position(|frame| frame.0 == "login").unwrap()
+            } else {
+                0
+            },
             count: 0,
             started: Instant::now(),
             flow: std::env::args().any(|s| s == "--fluxos"),
@@ -157,6 +185,16 @@ impl Review {
                 "microfone" => m.act(Open(Panel::Mic)),
                 "atalhos" => m.act(Open(Panel::Help)),
                 "mix" => m.act(Open(Panel::MixSettings)),
+                s if s.starts_with("login")
+                    || s.starts_with("cadastro")
+                    || s == "confirmacao"
+                    || s.starts_with("conta-") =>
+                {
+                    app.bridge.configure(m);
+                    m.act(Go(Page::Home));
+                    app.online = Default::default();
+                    app.online.preview(s, m, &mut app.bridge);
+                }
                 "online" => {
                     m.act(Go(Page::Friends));
                     app.friend_tab = 1;

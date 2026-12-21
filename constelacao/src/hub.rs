@@ -5,7 +5,7 @@ mod server;
 mod state;
 mod storage;
 
-pub use client::{Client, Status, Voice};
+pub use client::{Client, LoginAction, Status, Voice};
 pub use server::Server;
 
 use crate::comms;
@@ -39,6 +39,21 @@ pub struct User {
     pub avatar: usize,
     pub status: String,
     pub presence: Presence,
+}
+
+pub(crate) fn validate_profile(name: &str, status: &str, avatar: usize) -> Result<()> {
+    let name = name.trim();
+    ensure!(
+        !name.is_empty()
+            && name.chars().count() <= 24
+            && name.chars().all(|c| c.is_alphanumeric() || " ._-".contains(c)),
+        "Use de 1 a 24 letras, números, espaços, pontos, traços ou sublinhados"
+    );
+    ensure!(
+        avatar < 6 && status.chars().count() <= 96 && !status.chars().any(char::is_control),
+        "Perfil inválido"
+    );
+    Ok(())
 }
 
 #[derive(Clone, Serialize, Deserialize)]

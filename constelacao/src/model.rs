@@ -267,7 +267,7 @@ impl Model {
     }
     pub fn members(&self) -> Vec<usize> {
         if self.real {
-            return vec![0];
+            return (0..self.people.len()).collect();
         }
         match self.voice {
             None => vec![],
@@ -360,7 +360,9 @@ impl Model {
         self.clear_access();
         self.access = [Access::Outside; 6];
         self.live = None;
-        self.studio.tracks[1].on = false;
+        for track in &mut self.studio.tracks {
+            track.on = false;
+        }
     }
     fn leave(&mut self) {
         self.stop();
@@ -387,6 +389,7 @@ impl Model {
     pub fn act(&mut self, a: Action) {
         use Action::*;
         match a {
+            Watch | Open(Panel::Join) | Go(Page::Chat(_)) if self.real => {}
             Go(p) => self.go(p),
             Open(p) => self.show(p),
             Close => {
@@ -608,7 +611,6 @@ impl Model {
                     "Nenhuma permissão ativa"
                 })
             }
-            Watch if self.real => self.show(Panel::Join),
             Watch => {
                 if self.panel == Some(Panel::Join)
                     && self.field.trim().eq_ignore_ascii_case(ROOM_CODE)
@@ -631,6 +633,7 @@ impl Model {
                 self.guest = Guest::Idle;
                 self.connection = Connection::Opening(self.time + 1.1);
             }
+            ExitViewer if self.real && self.voice.is_some() => self.go(Page::Call),
             ExitViewer => self.go(Page::Home),
             Ask if self.page == Page::Watch && self.connected() => {
                 self.guest = Guest::Asked(self.time + 1.55)

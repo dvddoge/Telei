@@ -91,7 +91,13 @@ fn open(direction: Direction) -> Result<AudioClient> {
     Ok(client)
 }
 
-fn capture(bus: hub::Voice, token: u64, sequence: Arc<AtomicU32>, stop: &AtomicBool) -> Result<()> {
+fn capture(
+    bus: hub::Voice,
+    me: u64,
+    token: u64,
+    sequence: Arc<AtomicU32>,
+    stop: &AtomicBool,
+) -> Result<()> {
     let client = open(Direction::Capture)?;
     let event = client.set_get_eventhandle()?;
     let reader = client.get_audiocaptureclient()?;
@@ -117,6 +123,7 @@ fn capture(bus: hub::Voice, token: u64, sequence: Arc<AtomicU32>, stop: &AtomicB
                 packet.extend(token.to_le_bytes());
                 packet.extend(sequence.fetch_add(1, Relaxed).to_le_bytes());
                 packet.extend(samples.drain(..2 * SAMPLES));
+                bus.stage.observe(me, &packet);
                 bus.send(packet);
             }
         }
@@ -180,7 +187,7 @@ impl Device {
         let stop = Arc::new(AtomicBool::new(false));
         let (errors, failure) = mpsc::channel();
         let signal = stop.clone();
-        thread::spawn(move || {
+        let worker = thread::spawn(move || {
             let result = initialize_mta()
                 .ok()
                 .map_err(anyhow::Error::from)
@@ -196,6 +203,7 @@ impl Device {
                 ));
             }
         });
+        telei::session::track_worker(worker);
         Self { stop, failure }
     }
 }
@@ -249,28 +257,68 @@ impl Voice {
             let bus = client.audio();
             let seq = self.sequence.clone();
             self.mic = Some(Device::start("Microfone", move |stop| {
-                capture(bus, token, seq, stop)
+                capture(bus, me, token, seq, stop)
             }));
         }
         if !sound_on {
             self.output = None;
         } else if self.output.is_none() {
             let bus = client.audio();
+            // Never play buffered speech from before unmuting or switching calls.
+            bus.discard_pending();
             let speakers = self.speakers.clone();
             self.output = Some(Device::start("Saída de áudio", move |stop| {
                 render(bus, speakers, stop)
             }));
         }
-        [self.mic.as_ref(), self.output.as_ref()]
-            .into_iter()
-            .flatten()
-            .find_map(|d| d.failure.try_recv().ok())
+        self.device_error()
+    }
+
+    fn device_error(&mut self) -> Option<String> {
+        let mut errors = Vec::new();
+        for device in [&mut self.mic, &mut self.output] {
+            if let Some(error) = device.as_ref().and_then(|d| d.failure.try_recv().ok()) {
+                *device = None;
+                errors.push(error);
+            }
+        }
+        if errors.is_empty() {
+            return None;
+        }
+        // A caller unable to hear feedback should not keep transmitting.
+        self.mic = None;
+        Some(errors.join(" "))
+    }
+
+    pub fn listening(&self) -> bool {
+        self.output.is_some()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_output_stops_capture_and_can_be_reopened() {
+        let (lost, failure) = mpsc::channel();
+        let mut voice = Voice {
+            mic: Some(Device {
+                stop: Default::default(),
+                failure: mpsc::channel().1,
+            }),
+            output: Some(Device {
+                stop: Default::default(),
+                failure,
+            }),
+            ..Default::default()
+        };
+        let stop = voice.mic.as_ref().unwrap().stop.clone();
+        lost.send("Saída desconectada".into()).unwrap();
+        assert!(voice.device_error().is_some());
+        assert!(stop.load(Acquire) && !voice.listening());
+        assert!(voice.device_error().is_none());
+    }
 
     #[test]
     fn jitter_mixes_separate_speakers_and_drops_stale_packets() {

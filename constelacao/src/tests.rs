@@ -9,7 +9,7 @@ fn live_sessions_never_invent_viewers_or_grant_by_timeout() {
     assert_eq!(m.access, [Access::Outside; 6]);
     m.act(Stop);
     m.act(Watch);
-    assert_eq!(m.panel, Some(Panel::Join));
+    assert_eq!(m.panel, None);
     m.act(Go(Page::Watch));
     m.act(Ask);
     m.step(90.);

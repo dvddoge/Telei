@@ -2,10 +2,21 @@
 use super::*;
 use comms::{Command as Chat, Room as Conversation};
 use hub::{Command, Presence, Status, View};
-use std::collections::HashMap;
+mod access;
+mod cloud;
+mod constellation;
+mod friends;
+mod servers;
 
 #[derive(Default)]
 pub(super) struct Online {
+    cloud: cloud::Cloud,
+    email: String,
+    password: String,
+    pub(crate) signup: bool,
+    pub(crate) verifying: bool,
+    code: String,
+    last_request: Option<(String, Instant)>,
     server: Option<hub::Server>,
     hosted: String,
     ticket: String,
@@ -15,62 +26,52 @@ pub(super) struct Online {
     voice: comms::Voice,
     pub mic: bool,
     pub muted: bool,
-    sharing: bool,
     room: Option<Conversation>,
-    // Track the visible conversation so resuming after a modal or video session
-    // fetches history and marks messages read only once it is visible again.
-    visible: Option<Conversation>,
-    drafts: HashMap<Conversation, String>,
+    pub watch_request: Option<String>,
+    joining: Option<Conversation>,
+    current_server: Option<u64>,
+    roster: Vec<u64>,
+    streams: Vec<Option<String>>,
+    microphones: Vec<bool>,
+    pub levels: [[f32; 4]; 8],
+    advertised: Option<(Instant, bool, bool)>,
+    pub(crate) show_password: bool,
+    pub(crate) private: bool,
+    pub(crate) directory: bool,
+    pub(crate) featured: Option<u64>,
+    pub(crate) pending_remove: Option<u64>,
+    pub(crate) pending_group: Option<String>,
+    pub(crate) pending_channel: Option<(u64, String)>,
     name: String,
     bio: String,
     avatar: usize,
-    group: String,
-    channels: HashMap<u64, String>,
     search: String,
+    people_tab: usize,
     error: String,
-    pub join: Option<String>,
 }
 
 fn person(view: &View, id: u64) -> Option<&hub::User> {
     view.users.iter().find(|u| u.id == id)
 }
 
-fn room_name(view: &View, room: Conversation) -> Option<String> {
-    match room {
-        Conversation::Direct(id) => person(view, id)
-            .filter(|_| view.friends.contains(&id))
-            .map(|u| u.name.clone()),
-        Conversation::Channel(id) => view.chat.groups.iter().find_map(|g| {
-            g.channels
-                .iter()
-                .find(|c| c.0 == id)
-                .map(|c| format!("{}  /  #{}", g.name, c.1))
-        }),
-    }
+fn channel(v: &View, room: Conversation) -> Option<(&comms::Group, &str)> {
+    let Conversation::Channel(id) = room else {
+        return None;
+    };
+    v.chat.groups.iter().find_map(|g| {
+        g.channels
+            .iter()
+            .find(|c| c.0 == id)
+            .map(|c| (g, c.1.as_str()))
+    })
 }
 
 fn call(view: &View) -> Option<Conversation> {
-    view.chat.calls.iter().find(|c| c.0 == view.me).map(|c| c.1)
-}
-
-fn unread(v: &View, room: Conversation) -> u32 {
-    v.chat
-        .unread
+    view.chat
+        .calls
         .iter()
-        .find(|t| t.0 == room)
-        .map_or(0, |t| t.1)
-}
-
-fn label(v: &View, room: Conversation) -> String {
-    let mut name = room_name(v, room).unwrap_or_default();
-    let count = unread(v, room);
-    if count > 0 {
-        name.push_str(&format!("  ·  {count} novas"));
-    }
-    if v.chat.calls.iter().any(|c| c.1 == room) {
-        name.push_str("  ·  Em chamada");
-    }
-    name
+        .find(|c| c.0 == view.me && channel(view, c.1).is_some())
+        .map(|c| c.1)
 }
 
 impl Online {
@@ -78,8 +79,11 @@ impl Online {
         self.voice.stop();
         *self = Self {
             server: self.server.take(),
+            private: self.private,
             hosted: std::mem::take(&mut self.hosted),
             account: std::mem::take(&mut self.account),
+            email: std::mem::take(&mut self.email),
+            last_request: self.last_request.take(),
             ticket: std::mem::take(&mut self.ticket),
             ..Default::default()
         };
@@ -87,6 +91,18 @@ impl Online {
     }
 
     fn send(&mut self, cmd: Command) -> bool {
+        if matches!(
+            cmd,
+            Command::Chat(
+                Chat::Send(..)
+                    | Chat::Read(_)
+                    | Chat::Invite(..)
+                    | Chat::RevokeInvites
+                    | Chat::Join(Conversation::Direct(_))
+            )
+        ) {
+            return false;
+        }
         let Some(client) = &self.client else {
             return false;
         };
@@ -106,78 +122,196 @@ impl Online {
         self.send(Command::Chat(command))
     }
 
-    fn select(&mut self, room: Conversation) {
-        if self.chat(Chat::Read(room)) {
-            self.room = Some(room);
-            self.visible = Some(room);
+    pub(super) fn close_room(&mut self) {
+        self.current_server = None;
+    }
+    pub fn in_call(&self) -> bool {
+        self.room.is_some()
+    }
+    pub fn on_air(&self, i: usize) -> bool {
+        self.streams.get(i).is_some_and(Option::is_some)
+    }
+    pub fn mic_on(&self, i: usize) -> bool {
+        if i == 0 {
+            self.mic
+        } else {
+            self.microphones.get(i) == Some(&true)
         }
     }
-
-    fn received(&mut self, view: View, m: &mut Model, bridge: &mut bridge::Bridge) {
+    pub fn watch(&self, i: usize) -> Option<String> {
+        self.streams.get(i)?.clone()
+    }
+    pub fn leave(&mut self, m: &mut Model, bridge: &mut bridge::Bridge) {
+        self.mic = false;
+        self.voice.stop();
+        bridge.end_channel(m);
+        self.chat(Chat::Leave);
+        self.joining = None;
+        self.room = None;
+        self.roster.clear();
+        self.streams.clear();
+        self.watch_request = None;
+        self.advertised = None;
+    }
+    fn received(&mut self, mut view: View, m: &mut Model, bridge: &mut bridge::Bridge) {
+        // Old servers can include conversations in their snapshots. Keep only
+        // channel state in the account and never start audio for a direct call.
+        view.chat.messages.clear();
+        view.chat.unread.clear();
+        view.chat
+            .calls
+            .retain(|(_, r)| matches!(r, Conversation::Channel(_)));
+        self.verifying = false;
+        self.code.clear();
         let prev = self.view.as_deref();
-        if prev.is_none()
-            && let Some(user) = person(&view, view.me)
-        {
-            self.name = user.name.clone();
-            self.avatar = user.avatar;
-            self.bio = user.status.clone();
-            m.notify("Perfil conectado");
-        }
-        if let Some(user) = person(&view, view.me)
-            && prev
-                .and_then(|v| person(v, v.me))
-                .is_none_or(|old| old.name != user.name)
-        {
+        if let Some(user) = person(&view, view.me) {
+            if prev.is_none() {
+                self.name = user.name.clone();
+                self.avatar = user.avatar;
+                self.bio = user.status.clone();
+                m.notify("Perfil conectado");
+            }
             bridge.name = user.name.clone();
         }
-        if prev.and_then(call) != call(&view) {
-            self.mic = false;
-            self.voice.stop();
-        }
-        if let Some(room) = self.room
-            && room_name(&view, room).is_none()
-        {
-            self.room = None;
-            self.drafts.remove(&room);
-        }
         if let Some(old) = prev {
+            if let (Some(before), Some(after)) = (person(old, old.me), person(&view, view.me))
+                && (before.avatar != after.avatar
+                    || before.name != after.name
+                    || before.status != after.status)
+            {
+                m.notify("Perfil atualizado");
+            }
             if view.incoming.len() > old.incoming.len() {
                 m.notify("Novo pedido de amizade");
             }
-            if let Some((_, room)) = view
-                .chat
-                .calls
-                .iter()
-                .find(|c| c.0 != view.me && !old.chat.calls.contains(c))
-            {
-                m.notify(format!(
-                    "Chamada em {}",
-                    room_name(&view, *room).unwrap_or_default()
-                ));
-            }
-            if let Some((room, _)) = view
-                .chat
-                .unread
-                .iter()
-                .find(|(room, n)| *n > unread(old, *room))
-            {
-                m.notify(format!(
-                    "Nova mensagem em {}",
-                    room_name(&view, *room).unwrap_or_default()
-                ));
+            for g in &view.chat.groups {
+                if old.chat.groups.iter().all(|a| a.id != g.id) {
+                    if g.owner != view.me {
+                        m.notify(format!("Convite para o servidor {}", g.name));
+                    } else if self.pending_group.as_ref() == Some(&g.name) {
+                        self.current_server = Some(g.id);
+                        self.pending_group = None;
+                        m.act(Action::Go(Page::Explore));
+                    }
+                }
             }
         }
-        if let Some(room) = self.room
-            && (prev.is_none()
-                || unread(&view, room) > 0
-                    && prev.is_none_or(|v| unread(v, room) != unread(&view, room)))
+        if self
+            .current_server
+            .is_some_and(|id| !view.chat.groups.iter().any(|g| g.id == id))
         {
-            self.visible = None;
+            self.current_server = None;
+            self.pending_remove = None;
+            m.panel = None;
         }
+        if let Some((id, name)) = &self.pending_channel
+            && view
+                .chat
+                .groups
+                .iter()
+                .any(|g| g.id == *id && g.channels.iter().any(|c| c.1 == *name))
+        {
+            self.pending_channel = None;
+            m.notify("Canal de voz criado");
+        }
+        let next = call(&view);
+        if self.room != next {
+            self.watch_request = None;
+            self.mic = false;
+            self.voice.stop();
+            self.advertised = None;
+            self.levels = Default::default();
+            bridge.end_channel(m);
+            self.room = next;
+            if let Some(r) = next
+                && let Some((g, _)) = channel(&view, r)
+            {
+                self.current_server = Some(g.id);
+                m.voice = Some((0, 0));
+                m.started = m.time;
+                m.act(Action::Go(Page::Call));
+            } else {
+                m.notify("Você saiu do canal de voz");
+            }
+        }
+        if self.joining == next {
+            self.joining = None;
+        }
+        // The prototype renders a compact list, but the transport always uses
+        // server IDs. Keep the local participant first and preserve focus by ID.
+        let focused = m.focus.and_then(|i| self.roster.get(i).copied());
+        self.roster.clear();
+        self.roster.push(view.me);
+        if let Some(room) = next
+            && let Some((g, name)) = channel(&view, room)
+        {
+            m.groups[0].voice[0] = name.into();
+            m.groups[0].name = g.name.clone();
+            self.roster.extend(
+                view.chat
+                    .calls
+                    .iter()
+                    .filter(|(id, c)| *c == room && *id != view.me && person(&view, *id).is_some())
+                    .take(7)
+                    .map(|(id, _)| *id),
+            );
+        }
+        m.people = self
+            .roster
+            .iter()
+            .filter_map(|&id| person(&view, id))
+            .map(|u| Person {
+                name: u.name.clone(),
+                avatar: u.avatar,
+                status: u.status.clone(),
+                friend: view.friends.contains(&u.id),
+            })
+            .collect();
+        m.focus = focused.and_then(|id| self.roster.iter().position(|&a| a == id));
+        self.microphones = vec![false; self.roster.len()];
+        self.streams = vec![None; self.roster.len()];
         self.view = Some(Arc::new(view));
     }
 
+    fn sync_stage(&mut self, m: &mut Model, bridge: &bridge::Bridge) {
+        let (Some(client), Some(v), Some(_)) = (&self.client, &self.view, self.room) else {
+            return;
+        };
+        let Some(&token) = v.chat.speakers.get(&v.me) else {
+            return;
+        };
+        let bus = client.audio();
+        let live = m.live.is_some() && bridge.invite_ready;
+        if self.advertised.is_none_or(|(t, mic, on)| {
+            mic != self.mic || on != live || t.elapsed() >= Duration::from_millis(800)
+        }) {
+            let key = if live { bridge.invitation() } else { None };
+            if let Some(data) = comms::stage::packet(token, self.mic, key.as_deref()) {
+                bus.send(data);
+            } else if self.advertised.is_none_or(|(_, _, on)| !on) {
+                m.notify("Não foi possível anunciar a tela ao canal.");
+            }
+            self.advertised = Some((Instant::now(), self.mic, live));
+        }
+        for (i, &id) in self.roster.iter().enumerate() {
+            let Some(&generation) = v.chat.speakers.get(&id) else {
+                continue;
+            };
+            let (mic, key, peak) = bus.stage.snapshot(id, generation);
+            self.microphones[i] = mic;
+            if i != 0 {
+                self.streams[i] = key;
+            }
+            let value = if m.reduced {
+                if peak > 0.05 { 1. } else { 0. }
+            } else {
+                peak.max(self.levels[i][0] * 0.83)
+            };
+            self.levels[i] = [value, (value * 3.).min(1.), value, value];
+        }
+    }
     pub fn sync(&mut self, m: &mut Model, bridge: &mut bridge::Bridge) {
+        self.cloud.poll(m.page == Page::Settings);
         if let Some(result) = self.server.as_mut().and_then(hub::Server::poll) {
             match result {
                 Ok(code) => {
@@ -197,53 +331,67 @@ impl Online {
             match result {
                 Ok(view) => self.received(view, m, bridge),
                 Err(e) => {
-                    m.notify(e.clone());
+                    if self.view.is_some() {
+                        m.notify(e.clone());
+                    }
+                    self.joining = None;
+                    self.pending_group = None;
+                    self.pending_channel = None;
                     self.error = e;
                 }
             }
         }
         let status = self.client.as_ref().map(hub::Client::status);
+        if status == Some(Status::ConfirmEmail) {
+            self.client = None;
+            self.verifying = true;
+            self.signup = false;
+            self.code.clear();
+            self.error.clear();
+            self.last_request = Some((self.email.trim().to_lowercase(), Instant::now()));
+            return;
+        }
         if status == Some(Status::Closed) {
             let msg = std::mem::take(&mut self.error);
+            let retry = self.verifying && self.view.is_none();
+            let signup = self.signup && self.view.is_none();
+            let draft = signup.then(|| (self.name.clone(), self.avatar));
+            bridge.end_channel(m);
             self.logout(bridge);
+            self.signup = signup;
+            if let Some((name, avatar)) = draft {
+                self.name = name;
+                self.avatar = avatar;
+            }
+            self.verifying = retry;
             self.error = if msg.is_empty() {
                 "Sessão encerrada".into()
             } else {
                 msg
             };
         }
-        if self.sharing && m.live.is_none() {
-            self.chat(Chat::RevokeInvites);
-        }
-        self.sharing = m.live.is_some();
         if status == Some(Status::Retrying) {
             self.view = None;
+            self.room = None;
+            self.joining = None;
+            self.advertised = None;
+            bridge.end_channel(m);
         }
-        if status != Some(Status::Online) {
+        if status != Some(Status::Online) || self.room.is_none() {
             self.mic = false;
-            self.visible = None;
             if self.client.is_some() {
                 self.voice.stop();
             }
             return;
         }
-        let visible = self.room.filter(|_| {
-            self.view.is_some()
-                && !matches!(m.page, Page::Settings | Page::Watch)
-                && m.panel.is_none()
-        });
-        if self.visible != visible {
-            self.visible = visible;
-            if let Some(room) = visible {
-                self.chat(Chat::Read(room));
-            }
-        }
+        self.sync_stage(m, bridge);
         if let (Some(client), Some(view)) = (&mut self.client, &self.view)
             && let Some(e) = self
                 .voice
                 .tick(client, view.me, &view.chat, self.mic, !self.muted)
         {
             self.mic = false;
+            self.muted = !self.voice.listening();
             m.notify(e);
         }
     }
@@ -263,10 +411,17 @@ impl Online {
         }
     }
 
+    fn hosted(&self) -> bool {
+        self.client.as_ref().is_some_and(hub::Client::is_hosted)
+    }
+
     fn server(&mut self, ui: &mut Ui) {
+        if (self.hosted() || !self.private) && self.server.is_none() {
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             if self.server.is_none() {
-                if ui.button("Hospedar servidor social").clicked() {
+                if primary(ui, "Hospedar servidor") {
                     match hub::Server::start() {
                         Ok(s) => {
                             self.server = Some(s);
@@ -282,14 +437,14 @@ impl Online {
                     ui.label("Preparando servidor…");
                 } else {
                     ui.label(RichText::new("Servidor ativo").color(MINT));
-                    if ui.button("Copiar código social").clicked() {
+                    if primary(ui, "Copiar código") {
                         ui.ctx().copy_text(self.hosted.clone());
                     }
-                    if self.client.is_none() && ui.button("Usar neste PC").clicked() {
+                    if self.client.is_none() && primary(ui, "Usar neste PC") {
                         self.ticket = self.hosted.clone();
                     }
                 }
-                if self.client.is_none() && ui.button("Parar servidor").clicked() {
+                if self.client.is_none() && primary(ui, "Parar servidor") {
                     self.server = None;
                     if self.ticket == self.hosted {
                         self.ticket.clear();
@@ -300,363 +455,196 @@ impl Online {
         });
     }
 
-    fn login(&mut self, ui: &mut Ui, art: &Art) {
-        heading(ui, "Conectar com amigos");
-        ui.label(soft("O servidor mantém os perfis e o histórico. Use um servidor de confiança e compartilhe o código em particular."));
-        if self.client.is_some() {
-            return;
-        }
-        self.server(ui);
-        ui.separator();
-        if ui.available_width() >= 790. {
-            ui.columns(2, |columns| {
-                self.credentials(&mut columns[0]);
-                self.registration(&mut columns[1], art);
-            });
-        } else {
-            self.credentials(ui);
-            ui.add_space(8.);
-            self.registration(ui, art);
+    fn authenticate(&mut self, action: hub::LoginAction) {
+        match hub::Client::hosted(self.email.trim().to_owned(), action) {
+            Ok(client) => {
+                self.client = Some(client);
+                self.error.clear();
+            }
+            Err(e) => self.error = e.to_string(),
         }
     }
 
-    fn credentials(&mut self, ui: &mut Ui) {
-        heading(ui, "Servidor e perfil local");
-        field(
+    fn cooldown(&self, now: Instant) -> u64 {
+        self.last_request
+            .as_ref()
+            .filter(|(address, _)| address == &self.email.trim().to_lowercase())
+            .map_or(0, |(_, at)| {
+                60u64.saturating_sub(now.saturating_duration_since(*at).as_secs())
+            })
+    }
+
+    fn private_login(&mut self, ui: &mut Ui, art: &Art) {
+        let w = ui.available_width();
+        let (_, row) = ui.allocate_space(vec2(w, 41.));
+        for (i, label) in [(0, "Entrar"), (1, "Primeiro acesso")] {
+            if btn(
+                ui,
+                r(
+                    row.left() + i as f32 * (w + 8.) / 2.,
+                    row.top(),
+                    (w - 8.) / 2.,
+                    41.,
+                ),
+                ("private-mode", i),
+                "",
+                label,
+                if self.signup == (i == 1) {
+                    Selected
+                } else {
+                    Quiet
+                },
+            ) {
+                self.signup = i == 1;
+                self.error.clear();
+            }
+        }
+        ui.add_space(7.);
+        access::entry(
             ui,
+            "Código do servidor",
+            "social1-…",
+            ic::HARD_DRIVES,
             &mut self.ticket,
-            "Código do servidor  ·  social1-…",
             2060,
             true,
         );
-        field(
+        access::entry(
             ui,
+            "Perfil local",
+            "Identificador neste Windows",
+            ic::USER,
             &mut self.account,
-            "Perfil local neste Windows",
             24,
             false,
         );
-        ui.label(soft("Escolha um identificador local com letras sem acentos, números, _ ou -. Para voltar, use o mesmo perfil do Windows e o mesmo identificador."));
-        if primary(ui, "Entrar") {
-            self.connect(false);
+        if self.signup {
+            access::entry(
+                ui,
+                "Nome público",
+                "Seu nome",
+                ic::IDENTIFICATION_CARD,
+                &mut self.name,
+                24,
+                false,
+            );
+            avatars(ui, art, &mut self.avatar);
         }
-    }
-
-    fn registration(&mut self, ui: &mut Ui, art: &Art) {
-        heading(ui, "Primeiro acesso");
-        ui.label(soft(
-            "Preencha o servidor e o perfil local, depois escolha seu nome e avatar.",
-        ));
-        field(ui, &mut self.name, "Nome público", 24, false);
-        avatars(ui, art, &mut self.avatar);
-        if primary(ui, "Cadastrar e entrar") {
-            self.connect(true);
+        let (_, a) = ui.allocate_space(vec2(w, 46.));
+        if btn(
+            ui,
+            a,
+            "connect-private",
+            ic::ARROW_RIGHT,
+            if self.signup {
+                "Cadastrar e entrar"
+            } else {
+                "Entrar no servidor"
+            },
+            Primary,
+        ) {
+            self.connect(self.signup);
         }
+        ui.add_space(5.);
+        ui.label(soft("Use o mesmo perfil do Windows para voltar. Compartilhe o código só com pessoas de confiança."));
+        self.server(ui);
     }
 
     fn profile(&mut self, ui: &mut Ui, art: &Art, v: &View) {
-        heading(ui, "Meu perfil");
-        field(ui, &mut self.name, "Nome público", 24, false);
-        field(ui, &mut self.bio, "Sobre mim", 96, false);
-        avatars(ui, art, &mut self.avatar);
-        ui.horizontal_wrapped(|ui| {
-            if primary(ui, "Salvar perfil") {
-                self.send(Command::Profile(
-                    self.name.clone(),
-                    self.bio.clone(),
-                    self.avatar,
-                ));
-            }
-            let away = person(v, v.me).is_some_and(|p| p.presence == Presence::Away);
-            if ui
-                .button(if away {
-                    "Ficar online"
-                } else {
-                    "Ficar ausente"
-                })
-                .clicked()
-            {
-                self.send(Command::Away(!away));
-            }
-        });
-    }
-
-    fn friends(&mut self, ui: &mut Ui, art: &Art, v: &View) {
-        heading(ui, "Amigos e pedidos");
-        field(
-            ui,
-            &mut self.search,
-            "Buscar pessoas no servidor",
-            24,
-            false,
+        let w = ui.available_width();
+        let (_, hdr) = ui.allocate_space(vec2(w, 35.));
+        title(
+            ui.painter(),
+            hdr.left(),
+            hdr.center().y,
+            w * 0.44,
+            "Meu perfil",
+            22.,
+            FG,
         );
-        let search = self.search.trim().to_lowercase();
-        for user in v
-            .users
-            .iter()
-            .filter(|u| u.id != v.me && u.name.to_lowercase().contains(&search))
-        {
-            let id = user.id;
-            ui.push_id(id, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    avatar(ui, art, user.avatar, 36.);
-                    let (name, color) = match user.presence {
-                        Presence::Online => ("Online", MINT),
-                        Presence::Away => ("Ausente", IRIS),
-                        Presence::Offline => ("Offline", DIM),
-                    };
-                    ui.label(RichText::new(&user.name).font(bold(16.)));
-                    ui.label(RichText::new(name).color(color));
-                    if v.friends.contains(&id) {
-                        let room = Conversation::Direct(id);
-                        if ui
-                            .button(format!("Conversar  ·  {}", label(v, room)))
-                            .clicked()
-                        {
-                            self.select(room);
-                        }
-                    } else if v.incoming.contains(&id) {
-                        if primary(ui, "Aceitar") {
-                            self.send(Command::Accept(id));
-                        }
-                        if ui.button("Recusar").clicked() {
-                            self.send(Command::Decline(id));
-                        }
-                    } else if v.outgoing.contains(&id) {
-                        if ui.button("Cancelar pedido").clicked() {
-                            self.send(Command::Cancel(id));
-                        }
-                    } else if ui.button("Adicionar").clicked() {
-                        self.send(Command::Request(id));
-                    }
-                });
-                if !user.status.is_empty() {
-                    ui.label(soft(&user.status));
-                }
-                ui.separator();
-            });
-        }
-        if v.users.len() == 1 {
-            ui.label(soft(
-                "Compartilhe o código do servidor para reunir seus amigos.",
-            ));
-        }
-    }
-
-    fn groups(&mut self, ui: &mut Ui, v: &View) {
-        heading(ui, "Comunidades");
-        ui.horizontal_wrapped(|ui| {
-            field(ui, &mut self.group, "Nome da comunidade", 24, false);
-            if primary(ui, "Criar comunidade") && self.chat(Chat::CreateGroup(self.group.clone())) {
-                self.group.clear();
-            }
-        });
-        for g in &v.chat.groups {
-            ui.push_id(g.id, |ui| {
-                ui.separator();
-                heading(ui, &g.name);
-                ui.horizontal_wrapped(|ui| {
-                    for (id, name) in &g.channels {
-                        let room = Conversation::Channel(*id);
-                        let n = unread(v, room);
-                        let suffix = if n > 0 {
-                            format!(" · {n}")
-                        } else {
-                            String::new()
-                        };
-                        if ui.button(format!("# {name}{suffix}")).clicked() {
-                            self.select(room);
-                        }
-                    }
-                });
-                if g.owner == v.me {
-                    ui.horizontal_wrapped(|ui| {
-                        let name = self.channels.entry(g.id).or_default();
-                        field(ui, name, "Novo canal", 24, false);
-                        if ui.button("Criar canal").clicked() {
-                            let name = name.clone();
-                            if self.chat(Chat::AddChannel(g.id, name)) {
-                                self.channels.remove(&g.id);
-                            }
-                        }
-                    });
-                }
-                ui.collapsing(format!("{} membros", g.members.len()), |ui| {
-                    for user in &v.users {
-                        let member = g.members.contains(&user.id);
-                        if !member && (g.owner != v.me || !v.friends.contains(&user.id)) {
-                            continue;
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(&user.name);
-                            if g.owner == user.id {
-                                ui.label(soft("Proprietário"));
-                            } else if g.owner == v.me
-                                && ui
-                                    .button(if member { "Remover" } else { "Adicionar" })
-                                    .clicked()
-                            {
-                                self.chat(if member {
-                                    Chat::RemoveMember(g.id, user.id)
-                                } else {
-                                    Chat::AddMember(g.id, user.id)
-                                });
-                            }
-                        });
-                    }
-                });
-            });
-        }
-    }
-
-    fn voice_bar(&mut self, ui: &mut Ui, v: &View, room: Conversation, cmd: &mut Option<Action>) {
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button(RichText::new(format!("Voz  ·  {}", label(v, room))).color(MINT))
-                .clicked()
-            {
-                self.select(room);
-                *cmd = Some(Action::Go(match room {
-                    Conversation::Direct(_) => Page::Home,
-                    Conversation::Channel(_) => Page::Explore,
-                }));
-            }
-            if ui
-                .button(if self.mic {
-                    "Desligar microfone"
-                } else {
-                    "Enviar microfone"
-                })
-                .clicked()
-            {
-                self.mic ^= true;
-            }
-            if ui
-                .button(if self.muted { "Ouvir" } else { "Silenciar" })
-                .clicked()
-            {
-                self.muted ^= true;
-            }
-            if ui.button("Sair da chamada").clicked() {
-                self.mic = false;
-                self.voice.stop();
-                self.chat(Chat::Leave);
-            }
-        });
-    }
-
-    fn conversation(
-        &mut self,
-        ui: &mut Ui,
-        v: &View,
-        room: Conversation,
-        bridge: &bridge::Bridge,
-        cmd: &mut Option<Action>,
-    ) {
-        if ui.button("‹  Voltar").clicked() {
-            self.room = None;
-            return;
-        }
-        heading(ui, &room_name(v, room).unwrap_or_default());
-        let names = v
-            .chat
-            .calls
-            .iter()
-            .filter(|(_, r)| *r == room)
-            .filter_map(|(id, _)| person(v, *id))
-            .map(|p| p.name.as_str())
-            .collect::<Vec<_>>();
-        if !names.is_empty() {
-            ui.label(soft(format!("Na chamada  ·  {}", names.join(", "))));
-        }
-        ui.horizontal_wrapped(|ui| {
-            if call(v) != Some(room)
-                && ui
-                    .button(if call(v).is_some() {
-                        "Trocar de chamada"
-                    } else {
-                        "Entrar na chamada"
-                    })
-                    .clicked()
-            {
-                self.mic = false;
-                self.chat(Chat::Join(room));
-            }
-            if !bridge.active() && ui.button("Compartilhar tela").clicked() {
-                *cmd = Some(Action::Open(Panel::Source));
-            }
-            if matches!(room, Conversation::Direct(_))
-                && bridge.invite_ready
-                && primary(ui, "Enviar convite da tela")
-                && let Some(invite) = bridge.invitation()
-            {
-                self.chat(Chat::Invite(room, invite));
-            }
-        });
-        ui.separator();
-        ScrollArea::vertical()
-            .id_salt(("messages", room))
-            .stick_to_bottom(true)
-            .max_height((ui.clip_rect().bottom() - ui.cursor().top() - 68.).clamp(165., 840.))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for msg in v.chat.messages.iter().filter(|m| m.room == room) {
-                    ui.push_id(msg.id, |ui| {
-                        let who = person(v, msg.from).map_or("Participante", |p| p.name.as_str());
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(who)
-                                    .font(bold(14.))
-                                    .color(if msg.from == v.me { MINT } else { IRIS }),
-                            );
-                            ui.label(soft(format!(
-                                "{:02}:{:02} UTC",
-                                msg.timestamp / 3600 % 24,
-                                msg.timestamp / 60 % 60
-                            )));
-                        });
-                        ui.add(Label::new(&msg.text).wrap());
-                        if let Some(code) = &msg.invite
-                            && msg.from != v.me
-                            && !bridge.active()
-                            && primary(ui, "Abrir convite")
-                        {
-                            self.join = Some(code.clone());
-                            *cmd = Some(Action::Open(Panel::Join));
-                        }
-                        ui.add_space(7.);
-                    });
-                }
-                if !v.chat.messages.iter().any(|m| m.room == room) {
-                    ui.label(soft("Comece a conversa."));
-                }
-            });
-        let draft = self.drafts.entry(room).or_default();
-        let mut send = false;
-        ui.horizontal(|ui| {
-            let edit = ui.add(
-                TextEdit::singleline(draft)
-                    .id_salt(("draft", room))
-                    .desired_width((ui.available_width() - 110.).max(80.))
-                    .hint_text("Escreva uma mensagem")
-                    .char_limit(2048),
+        if self.hosted() {
+            fit(
+                ui.painter(),
+                hdr.left() + w * 0.46,
+                hdr.center().y,
+                w * 0.53,
+                &self.email,
+                normal(13.),
+                SOFT,
             );
-            send = (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
-                || primary(ui, "Enviar");
-            if send {
-                edit.request_focus();
+        }
+        let (_, row) = ui.allocate_space(vec2(w, 69.));
+        let p = ui.painter().clone();
+        let split = (w * 0.42).max(174.);
+        text(
+            &p,
+            row.left(),
+            row.top() + 9.,
+            "Nome público",
+            bold(13.5),
+            SOFT,
+        );
+        text(
+            &p,
+            row.left() + split,
+            row.top() + 9.,
+            "Sobre mim",
+            bold(13.5),
+            SOFT,
+        );
+        input(
+            ui,
+            r(row.left(), row.top() + 25., split - 14., 43.),
+            "nickname",
+            &mut self.name,
+            "Seu nome",
+            24,
+        );
+        input(
+            ui,
+            r(row.left() + split, row.top() + 25., w - split, 43.),
+            "bio",
+            &mut self.bio,
+            "O que você está fazendo?",
+            96,
+        );
+        ui.add_space(3.);
+        avatars(ui, art, &mut self.avatar);
+        ui.add_space(2.);
+        let (_, row) = ui.allocate_space(vec2(w, 44.));
+        let away = person(v, v.me).is_some_and(|p| p.presence == Presence::Away);
+        if btn(
+            ui,
+            r(row.left(), row.top(), 167., 44.),
+            "save-profile",
+            ic::CHECK,
+            "Salvar perfil",
+            Primary,
+        ) {
+            match hub::validate_profile(&self.name, &self.bio, self.avatar) {
+                Ok(()) => {
+                    self.send(Command::Profile(
+                        self.name.trim().to_owned(),
+                        self.bio.clone(),
+                        self.avatar,
+                    ));
+                }
+                Err(e) => self.error = e.to_string(),
             }
-        });
-        if send && !draft.trim().is_empty() {
-            if draft.len() > 2048 || draft.contains("telei1-") || draft.contains("social1-") {
-                self.error =
-                    "Use até 2048 bytes e envie convites pelo botão da transmissão.".into();
-                return;
-            }
-            let text = draft.clone();
-            if self.chat(Chat::Send(room, text)) {
-                self.drafts.remove(&room);
-            }
+        }
+        if btn(
+            ui,
+            r(row.left() + 179., row.top(), 165., 44.),
+            "presence",
+            if away { ic::SUN } else { ic::MOON },
+            if away {
+                "Ficar online"
+            } else {
+                "Ficar ausente"
+            },
+            Quiet,
+        ) {
+            self.send(Command::Away(!away));
         }
     }
 }
@@ -668,12 +656,14 @@ fn heading(ui: &mut Ui, t: &str) {
     ui.label(RichText::new(t).font(head(23.)));
 }
 fn primary(ui: &mut Ui, t: &str) -> bool {
-    ui.add(
-        Button::new(RichText::new(t).font(bold(14.)))
-            .fill(rgb(0x7142cc))
-            .corner_radius(10),
-    )
-    .clicked()
+    let width = ui
+        .painter()
+        .layout_no_wrap(t.to_owned(), bold(13.5), FG)
+        .size()
+        .x
+        + 36.;
+    let (id, rect) = ui.allocate_space(vec2(width, 39.));
+    btn(ui, rect, id, "", t, Primary)
 }
 fn field(ui: &mut Ui, buf: &mut String, hint: &str, limit: usize, password: bool) {
     ui.add(
@@ -686,37 +676,48 @@ fn field(ui: &mut Ui, buf: &mut String, hint: &str, limit: usize, password: bool
     );
 }
 
-fn avatar(ui: &mut Ui, art: &Art, ix: usize, size: f32) -> Response {
-    let (r, res) = ui.allocate_exact_size(vec2(size, size), Sense::click());
-    art.avatar(ui.painter(), r.center().x, r.center().y, size - 4., ix, 0.);
-    res
-}
-
 fn avatars(ui: &mut Ui, art: &Art, selected: &mut usize) {
-    ui.horizontal_wrapped(|ui| {
-        for i in 0..6 {
-            let res = avatar(ui, art, i, 48.);
-            if res.clicked() {
-                *selected = i;
-            }
-            if *selected == i || res.hovered() {
-                ui.painter()
-                    .circle_stroke(res.rect.center(), 24., Stroke::new(2_f32, IRIS));
-            }
+    let (_, row) = ui.allocate_space(vec2(ui.available_width(), 56.));
+    for i in 0..6 {
+        let x = row.left() + 27. + i as f32 * ((row.width() - 54.) / 5.).min(63.);
+        let y = row.center().y;
+        let res = hit(
+            ui,
+            center(x, y, 51., 51.),
+            ("avatar", i),
+            &format!("Personagem {}", i + 1),
+        );
+        if res.clicked() {
+            *selected = i;
         }
-    });
+        let level = ui.ctx().animate_bool_with_time(
+            res.id.with("chosen"),
+            *selected == i,
+            ui.style().animation_time,
+        );
+        art.avatar(
+            ui.painter(),
+            x,
+            y,
+            40. + hover(&res) * 3. + level * 3.,
+            i,
+            level,
+        );
+        if *selected == i {
+            ui.painter().circle_filled(pos2(x + 17., y + 16.), 9., BG);
+            solid(ui.painter(), x + 17., y + 16., ic::CHECK_CIRCLE, 18., MINT);
+        }
+    }
 }
-
 #[cfg(test)]
 #[path = "online_tests.rs"]
 mod tests;
 
 impl App {
-    pub fn online_shell(&mut self, ui: &mut Ui) {
+    pub fn online_watch(&mut self, ui: &mut Ui) {
         let b = ui.max_rect();
         let p = ui.painter().clone();
         let w = b.width();
-        let watch = self.m.page == Page::Watch;
         let top = 66.;
         gradient(&p, b, 0., rgb(0x1c162e), BG, false);
         card(&p, r(0., 0., w, top), 0, SIDE, CLEAR);
@@ -726,10 +727,6 @@ impl App {
         }
         mark(&p, 20., top / 2., 0.88);
         text(&p, 65., top / 2. - 2., "telei", head(31.), FG);
-        if hit(ui, r(12., 9., 133., 48.), "start", "Início").clicked() && !watch {
-            self.online.room = None;
-            self.act(Action::Go(Page::Home));
-        }
         if tool(
             ui,
             center(w - 34., 33., 38., 38.),
@@ -739,224 +736,145 @@ impl App {
         ) {
             self.fullscreen(ui.ctx());
         }
-        if watch {
-            if btn(
-                ui,
-                r(w - 207., 13., 142., 40.),
-                "network",
-                ic::CELL_SIGNAL_FULL,
-                "Conexão",
-                Quiet,
-            ) {
-                self.act(Action::Open(Panel::Link));
-            }
-            if self.online.mic
-                && btn(
-                    ui,
-                    r(156., 13., 176., 40.),
-                    "mic-off",
-                    ic::MICROPHONE,
-                    "Desligar microfone",
-                    Danger,
-                )
-            {
-                self.online.mic = false;
-            }
-            self.watch(ui, r(0., top, w, b.height() - top));
-            return;
-        }
         if btn(
             ui,
-            r(w - 205., 13., 138., 40.),
-            "invite",
-            ic::USER_PLUS,
-            "Convidar",
-            Primary,
+            r(w - 207., 13., 142., 40.),
+            "network",
+            ic::CELL_SIGNAL_FULL,
+            "Conexão",
+            Quiet,
         ) {
-            self.act(Action::Open(Panel::Invite));
+            self.act(Action::Open(Panel::Link));
         }
-        if tool(
-            ui,
-            center(w - 239., 33., 38., 38.),
-            "Configurações",
-            ic::GEAR_SIX,
-            SOFT,
-        ) {
-            self.act(Action::Go(if self.m.page == Page::Settings {
-                Page::Home
-            } else {
-                Page::Settings
-            }));
-        }
-        if self.m.live.is_some() {
-            let pending = self
-                .m
-                .access
-                .iter()
-                .filter(|v| **v == Access::Pending)
-                .count();
-            let title = if pending > 0 {
-                format!("{pending} pedidos")
-            } else {
-                "Ao vivo".into()
-            };
-            if btn(
+        if self.online.mic
+            && btn(
                 ui,
-                r(w - 402., 13., 132., 40.),
-                "pending",
-                ic::USERS,
-                &title,
-                Selected,
-            ) {
-                self.act(Action::Open(Panel::Controls));
-            }
-        }
-        let margin = if w < 750. { 16. } else { 34. };
-        let width = (w - 2. * margin).min(1040.);
-        let body = r((w - width) * 0.5, top + 20., width, b.height() - top - 26.);
-        let mut area = ui.new_child(UiBuilder::new().max_rect(body));
-        area.set_clip_rect(body);
-        let style = area.style_mut();
-        style.spacing.item_spacing = vec2(10., 9.);
-        style.spacing.button_padding = vec2(13., 8.);
-        style.visuals.widgets.inactive.weak_bg_fill = rgb(0x352d4e);
-        style.visuals.widgets.hovered.weak_bg_fill = rgb(0x463765);
-        for widget in [
-            &mut style.visuals.widgets.inactive,
-            &mut style.visuals.widgets.hovered,
-            &mut style.visuals.widgets.active,
-        ] {
-            widget.corner_radius = 9.into();
-        }
-
-        let view = self.online.view.clone();
-        if let Some(v) = view.as_deref()
-            && let Some(room) = call(v)
+                r(156., 13., 176., 40.),
+                "mic-off",
+                ic::MICROPHONE,
+                "Desligar microfone",
+                Danger,
+            )
         {
-            self.online.voice_bar(&mut area, v, room, &mut self.cmd);
+            self.online.mic = false;
         }
-        if let Some(client) = self.online.client.as_ref().map(hub::Client::status) {
-            area.horizontal_wrapped(|ui| {
-                let name = view
-                    .as_ref()
-                    .and_then(|v| person(v, v.me))
-                    .map_or("Perfil", |p| p.name.as_str());
-                let status = match client {
-                    Status::Connecting => "Conectando…",
-                    Status::Online => "Conectado",
-                    Status::Retrying => "Reconectando…",
-                    Status::Closed => "Desconectado",
-                };
-                ui.label(soft(format!("{name}  ·  {status}")));
-                if let Some(v) = &view {
-                    for (tab, t) in [
-                        (Page::Home, "Amigos"),
-                        (Page::Explore, "Comunidades"),
-                        (Page::Settings, "Perfil"),
-                    ] {
-                        let count = match tab {
-                            Page::Home | Page::Explore => {
-                                v.chat
-                                    .unread
-                                    .iter()
-                                    .filter(|(r, _)| {
-                                        matches!(r, Conversation::Direct(_)) == (tab == Page::Home)
-                                    })
-                                    .map(|x| x.1 as usize)
-                                    .sum::<usize>()
-                                    + if tab == Page::Home {
-                                        v.incoming.len()
-                                    } else {
-                                        0
-                                    }
-                            }
-                            _ => 0,
-                        };
-                        if ui
-                            .selectable_label(
-                                self.m.page == tab && self.online.room.is_none(),
-                                if count > 0 {
-                                    format!("{t}  ·  {count}")
-                                } else {
-                                    t.into()
-                                },
-                            )
-                            .clicked()
-                        {
-                            self.online.room = None;
-                            self.act(Action::Go(tab));
-                        }
-                    }
-                }
-                if ui.button("Sair da conta").clicked() {
-                    self.online.logout(&mut self.bridge);
-                    self.act(Action::Go(Page::Home));
-                }
-            });
-            if self.online.client.is_none() {
-                return;
-            }
-        }
-        if !self.online.error.is_empty() {
-            area.label(RichText::new(&self.online.error).color(ROSE));
-        }
-        let page = self.m.page;
-        let room = self.online.room;
-        ScrollArea::vertical().id_salt(("live-body",page,room)).auto_shrink([false,false]).show(&mut area,|ui|{
-            if self.m.live.is_some() || (view.is_none() && page!=Page::Settings) {
-                self.streaming_card(ui);
-                ui.add_space(8.);
-            }
-            Frame::new().corner_radius(18).fill(PANEL).stroke(Stroke::new(1_f32,LINE)).inner_margin(20).show(ui,|ui| {
-                ui.set_min_width(ui.available_width());
-                if page==Page::Settings {
-                    if ui.button("‹  Início").clicked(){self.act(Action::Go(Page::Home));}
-                    heading(ui,"Configurações");
-                    if ui.checkbox(&mut self.m.reduced,"Reduzir movimento").changed(){
-                        ui.ctx().style_mut(|s|s.animation_time=if self.m.reduced {0.}else{0.15});
-                    }
-                    ui.add(Slider::new(&mut self.m.volume,0..=100).text("Volume da transmissão"));
-                    ui.label(soft("As configurações de vídeo e os ganhos do mixer são salvos neste PC. As fontes começam desligadas."));
-                    if let Some(v)=&view {self.online.profile(ui,&self.art,v);self.online.server(ui);}
-                } else if let Some(v)=&view {
-                    if let Some(room)=room {
-                        self.online.conversation(ui,v,room,&self.bridge,&mut self.cmd);
-                    } else if page==Page::Explore {
-                        self.online.groups(ui,v);
-                    } else {
-                        self.online.friends(ui,&self.art,v);
-                        self.online.server(ui);
-                    }
-                } else {
-                    self.online.login(ui,&self.art);
-                }
-            });
-        });
+        self.watch(ui, r(0., top, w, b.height() - top));
     }
+}
 
-    fn streaming_card(&mut self, ui: &mut Ui) {
-        Frame::new().corner_radius(18).fill(rgb(0x2a2140)).stroke(Stroke::new(1_f32,rgb(0x52436d))).inner_margin(20).show(ui,|ui|{
-            ui.set_min_width(ui.available_width());
-            if self.m.live.is_some(){
-                ui.horizontal_wrapped(|ui| {
-                    if primary(ui,"Ver espectadores"){self.act(Action::Open(Panel::Controls));}
-                    if ui.button("Mixer de áudio").clicked(){self.act(Action::Open(Panel::Mixer));}
-                    if ui.button("Conexão").clicked(){self.act(Action::Open(Panel::Link));}
-                    if ui.button(RichText::new("Encerrar transmissão").color(ROSE)).clicked(){self.act(Action::Open(Panel::End));}
-                });
-                ui.collapsing("Prévia ao vivo", |ui| {
-                    let w=ui.available_width().min(620.);
-                    let (_,rect)=ui.allocate_space(vec2(w,w*9./16.));
-                    self.bridge.picture(ui.painter(),rect);
-                });
+// Visual fixtures are installed only by the native screenshot harness. No
+// connection, microphone, capture or account credentials are used here.
+impl Online {
+    pub(crate) fn preview(&mut self, s: &str, m: &mut Model, bridge: &mut bridge::Bridge) {
+        self.private = s == "login-privado";
+        self.signup = s.starts_with("cadastro");
+        self.verifying = s == "confirmacao";
+        if s == "login-erro" {
+            self.error = "Digite um e-mail válido.".into();
+        }
+        if !s.starts_with("conta-") {
+            return;
+        }
+        let example = Model::demo();
+        let mut v = View {
+            me: 1,
+            users: example
+                .people
+                .iter()
+                .enumerate()
+                .map(|(i, u)| hub::User {
+                    id: i as u64 + 1,
+                    name: u.name.clone(),
+                    status: match i {
+                        1 => "Jogando Horizonte",
+                        2 => "Ouvindo Nebulosa",
+                        3 => "Noite de cinema",
+                        _ => "",
+                    }
+                    .to_owned(),
+                    presence: match i {
+                        5 => Presence::Away,
+                        6 => Presence::Offline,
+                        _ => Presence::Online,
+                    },
+                    avatar: u.avatar,
+                })
+                .collect(),
+            incoming: vec![7],
+            outgoing: vec![8],
+            friends: vec![2, 3, 4, 5, 6],
+            chat: Default::default(),
+        };
+        for (i, g) in example.groups.iter().take(6).enumerate() {
+            v.chat.groups.push(comms::Group {
+                id: i as u64 + 1,
+                name: g.name.clone(),
+                owner: 1,
+                members: if s == "conta-convite" {
+                    vec![1, 2]
+                } else {
+                    (1..=6).collect()
+                },
+                channels: g
+                    .voice
+                    .iter()
+                    .enumerate()
+                    .map(|(j, name)| ((1 + i * 10 + j) as u64, name.clone()))
+                    .collect(),
+            });
+        }
+        if s == "conta-vazia" {
+            v.chat.groups.clear();
+            v.friends.clear();
+            v.incoming.clear();
+            v.outgoing.clear();
+        }
+        if s == "conta-oito" {
+            v.users[2].name = "Nicolas de Oliveira Lima".into();
+            v.chat.groups[0].members.extend([7, 8]);
+        }
+        if matches!(
+            s,
+            "conta-voz" | "conta-oito" | "conta-ao-vivo" | "conta-aguardando" | "conta-solo"
+        ) {
+            for id in 1..=if s == "conta-oito" {
+                8
+            } else if s == "conta-solo" {
+                1
             } else {
-                heading(ui,"Compartilhar tela");
-                ui.label(soft("Escolha uma janela ou um monitor. Você aprova cada espectador antes de transmitir."));
-                ui.horizontal_wrapped(|ui| {
-                    if primary(ui,"Transmitir tela"){self.act(Action::Open(Panel::Source));}
-                    if ui.button("Usar convite").clicked(){self.act(Action::Open(Panel::Join));}
-                });
+                6
+            } {
+                v.chat.calls.push((id, Conversation::Channel(1)));
+                v.chat.speakers.insert(id, id);
             }
-        });
+        }
+        self.received(v, m, bridge);
+        m.toast = None;
+        match s {
+            "conta-pedidos" => m.act(Action::Go(Page::Invites)),
+            "conta-servidores" => m.act(Action::Go(Page::Explore)),
+            "conta-servidor" | "conta-convite" => {
+                self.current_server = Some(1);
+                m.act(Action::Go(Page::Explore));
+                if s == "conta-convite" {
+                    m.act(Action::Open(Panel::Invite));
+                }
+            }
+            "conta-aguardando" => m.act(Action::Go(Page::Watch)),
+            "conta-ajustes" => m.act(Action::Go(Page::Settings)),
+            s if s.starts_with("conta-amigos") || s == "conta-busca" => {
+                self.directory = s == "conta-busca";
+                m.act(Action::Go(Page::Friends));
+            }
+            "conta-voz" | "conta-oito" | "conta-ao-vivo" => {
+                self.levels[1] = [0.73, 1., 0.6, 0.8];
+                self.microphones[1] = true;
+                self.microphones[3] = true;
+                if s == "conta-ao-vivo" {
+                    self.streams[2] = Some(String::new());
+                }
+            }
+            _ => {}
+        }
     }
 }

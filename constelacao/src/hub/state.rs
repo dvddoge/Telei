@@ -60,18 +60,7 @@ impl State {
 
     fn user(&self, id: u64, name: String, status: String, avatar: usize) -> Result<User> {
         let name = name.trim();
-        ensure!(
-            !name.is_empty()
-                && name.chars().count() <= 24
-                && name
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || " ._-".contains(c)),
-            "Use de 1 a 24 letras, números, espaços, pontos, traços ou sublinhados"
-        );
-        ensure!(
-            avatar < 6 && status.chars().count() <= 96 && !status.chars().any(char::is_control),
-            "Perfil inválido"
-        );
+        super::validate_profile(name, &status, avatar)?;
         let normalized = name.to_lowercase();
         ensure!(
             !self

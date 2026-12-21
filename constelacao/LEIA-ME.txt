@@ -1,0 +1,51 @@
+Telei · Constelação
+Windows x64 | Edição portátil
+
+Primeiros passos
+
+Extraia o ZIP inteiro para uma pasta nova. Mantenha vcruntime140.dll
+ao lado de telei-constelacao.exe e abra o executável. Se o Telei já
+estiver aberto, use Alt + Tab para voltar à janela. Evite abrir duas
+cópias ao mesmo tempo.
+
+O Telei usa DirectX 12 ou Vulkan e os componentes de mídia do Windows.
+As preferências ficam neste PC, em %LOCALAPPDATA%\Telei. A edição
+portátil não inclui atualização automática.
+
+Conta e amigos
+
+1. Entre com seu e-mail e senha ou escolha Criar conta. Escolha um
+   personagem, informe nome, e-mail e senha. Se receber um código por
+   e-mail, use Confirmar cadastro.
+2. Em Amigos, use Adicionar amigo e procure pelo nome público. A outra
+   pessoa pode aceitar em Pedidos. Em Configurações, você pode editar o
+   perfil, reduzir o movimento e sair da conta.
+
+Servidores e voz
+
+1. Use Criar servidor. Como dono, abra Convidar ao servidor e escolha
+   um amigo. O servidor fica disponível na lista dele imediatamente.
+2. Cada pessoa entra no canal de voz quando quiser. O canal comporta
+   até oito pessoas. O microfone começa desligado.
+3. Use fones de ouvido. O microfone da chamada e o áudio da
+   transmissão têm controles independentes.
+
+Compartilhar uma tela
+
+1. No canal de voz, clique em Transmitir tela e escolha uma janela
+   ou um monitor. Confira o conteúdo e o áudio na prévia.
+2. A faixa Sistema envia todo o som do computador, mesmo para uma
+   janela. Desligue essa faixa para evitar eco durante a chamada.
+3. Clique em Iniciar transmissão. Os participantes do canal podem
+   usar Assistir no seu cartão. Confira a identificação do espectador
+   antes de aprovar o pedido. A janela permite apenas visualização.
+4. Ao compartilhar o monitor, conceda controle só a quem você conhece.
+   F8 revoga o controle remoto. Para continuar falando sem enviar a
+   tela, encerre apenas a transmissão.
+
+A edição configurada usa o Supabase para a conta Telei. O nome,
+personagem e presença fazem parte do perfil público. A voz e o vídeo
+usam conexões entre participantes e podem usar um retransmissor.
+O servidor privado opcional usa contas separadas. Guarde o código do
+servidor privado com cuidado. O modo --demo abre o protótipo histórico
+com pessoas e interações fictícias.

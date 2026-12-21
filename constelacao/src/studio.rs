@@ -666,7 +666,7 @@ impl App {
             ),
             (
                 ic::LOCK_SIMPLE,
-                "Somente por convite",
+                "Você aprova quem assiste",
                 if self.bridge.selected_window(s) {
                     "Somente visualização".into()
                 } else {

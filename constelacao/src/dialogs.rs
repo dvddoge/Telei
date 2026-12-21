@@ -43,11 +43,19 @@ impl App {
             ),
             Access(_) => ("Permissões de controle", ic::CURSOR_CLICK, 246.),
             Devices => ("Voz e áudio", ic::HEADPHONES, 216.),
-            Options => ("Opções da chamada", ic::DOTS_THREE, 310.),
+            Options => (
+                "Opções da chamada",
+                ic::DOTS_THREE,
+                if self.m.real {
+                    if self.m.live.is_some() { 208. } else { 156. }
+                } else {
+                    310.
+                },
+            ),
             Mic => ("Testar microfone local", ic::MICROPHONE, 145.),
             Help => ("Ajuda e atalhos", ic::KEYBOARD, 356.),
             Link => ("Conexão", ic::CELL_SIGNAL_FULL, 158.),
-            NewGroup => ("Criar comunidade", ic::PLANET, 137.),
+            NewGroup => ("Criar servidor", ic::PLANET, 137.),
             Channel(voice) => (
                 if voice {
                     "Novo canal de voz"
@@ -57,7 +65,7 @@ impl App {
                 if voice { ic::SPEAKER_HIGH } else { ic::HASH },
                 132.,
             ),
-            Invite if self.m.real => ("Convite da transmissão", ic::LINK, 171.),
+            Invite if self.m.real => ("Convidar ao servidor", ic::USER_PLUS, self.invite_height()),
             Invite => (
                 "Convidar amigos",
                 ic::USER_PLUS,
@@ -86,7 +94,7 @@ impl App {
             gradient(&p,b,22.,rgb(0x211d31),rgb(0x181622),false);
             let (theme,caption)=match panel{
                 Controls|Access(_)=>(4,"PRIVACIDADE"),Edit=>(self.m.edit_avatar,"IDENTIDADE"),
-                Add|Invite|Join=>(1,"AMIGOS"),People|Options|Channel(_)|NewGroup=>(0,"COMUNIDADE"),
+                Invite if self.m.real=>(1,"SERVIDOR"),Add|Invite|Join=>(1,"AMIGOS"),People|Options|Channel(_)|NewGroup=>(0,"SERVIDOR"),
                 End|Change(_)|Leave=>(3,"CHAMADA"),Mic|Devices|MixSettings|Mixer=>(2,"ÁUDIO"),_=>(4,"TELEI")
             };
             let hero=r(b.left()+1.,y+1.,width-2.,top-9.);
@@ -126,28 +134,7 @@ impl App {
                 match panel{
                     Source|Preview|Quality=>unreachable!("etapas tratadas no estúdio"),
                     Mixer|MixSettings=>self.mixer(u,a.shrink2(vec2(3.,11.))),
-                    Invite if self.m.real && self.m.live.is_none()=>{
-                        paragraph(&p,x,y+18.,w-4.,"Inicie uma transmissão para gerar um convite privado. Para assistir à tela de outra pessoa, use o convite que ela enviou.",SOFT);
-                        if btn(u,r(x,y+100.,186.,42.),"join-stream",ic::LINK,"Usar convite",Quiet){
-                            self.act(Action::Open(Join));
-                        }
-                        footer=if self.m.voice.is_some() && self.m.connected() {
-                            ("Transmitir tela",Action::Open(Source),Primary)
-                        }else{
-                            ("Abrir chamada",Action::Voice(self.m.voice.unwrap_or((0,0))),Primary)
-                        };
-                    }
-                    Invite if self.m.real=>{
-                        text(&p,x,y+17.,format!("Transmissão  ·  {}",self.bridge.link),bold(16.),MINT);
-                        paragraph(&p,x,y+43.,w-4.,"Envie o convite em particular. Ele contém endereços de rede. Confira o código com a pessoa antes de aceitar.",SOFT);
-                        if !self.bridge.invite_ready {
-                            text(&p,x,y+126.,"Preparando convite…",normal(14.),SOFT);
-                            u.ctx().request_repaint_after(Duration::from_millis(100));
-                        } else if btn(u,r(x,y+105.,203.,43.),"copy",ic::COPY,"Copiar convite",Primary){
-                            self.bridge.copy(u.ctx(),&mut self.m);
-                        }
-                        footer=("Ver espectadores",Action::Open(Controls),Quiet);
-                    }
+                    Invite if self.m.real=>{ self.invite_friends(u,a); }
                     People|Invite=>{
                         let inviting=panel==Invite;
                         let ids:Vec<_>=if inviting{self.m.people.iter().enumerate().filter(|(_,v)|v.friend).map(|(i,_)|i).collect()}else{self.m.members()};
@@ -204,7 +191,7 @@ impl App {
                             if let Some(i)=self.m.controller(){
                                 text(&p,x,y+height-18.,format!("{} tem controle",if self.m.real {&self.bridge.viewers[i].name}else{self.m.name(i)}),bold(14.),ROSE);
                                 footer=("Revogar tudo  ·  F8",Action::Revoke,Danger);
-                            }else{footer=("Convidar",Action::Open(Invite),Quiet)}
+                            }else if !self.m.real{footer=("Convidar",Action::Open(Invite),Quiet)}
                         }
                     }
                     Access(i)=>{
@@ -225,7 +212,13 @@ impl App {
                         footer=(if revoking{"Revogar controle"}else if self.m.rights.any(){"Autorizar controle"}else{"Só assistir"},Action::Apply(i),if revoking{Danger}else{Primary});
                     }
                     Options|Devices=>{
-                        let buttons=if panel==Options{
+                        let buttons=if self.m.real{
+                            let mut choices=vec![(ic::FADERS,"Mixer de áudio",Action::Open(if self.m.live.is_some(){Mixer}else{MixSettings})),
+                                (ic::CURSOR_CLICK,"Permissões de controle",Action::Open(Controls))];
+                            if self.m.live.is_some(){choices.push((ic::CELL_SIGNAL_FULL,"Conexão",Action::Open(Link)));}
+                            choices.push((ic::GEAR_SIX,"Configurações",Action::Go(Page::Settings)));
+                            choices
+                        }else if panel==Options{
                             vec![(ic::FADERS,"Voz e áudio",Action::Open(Devices)),
                                 (ic::CURSOR_CLICK,"Controle remoto",Action::Open(Controls)),
                                 (ic::WAVEFORM,if self.m.paused{"Retomar demonstração"}else{"Pausar demonstração"},Action::Pause),
@@ -246,7 +239,7 @@ impl App {
                             if res.clicked(){self.act(act)}
                         }
                         if panel==Devices{
-                            text(&p,x+5.,y+183.,if self.sound.state.failed.load(Acquire){"Saída de áudio indisponível"}else{"Dispositivo padrão do Windows  ·  WASAPI"},normal(13.),DIM);
+                            text(&p,x+5.,y+183.,if self.demo_audio.as_ref().is_some_and(|(sound,_)| sound.state.failed.load(Acquire)){"Saída de áudio indisponível"}else{"Dispositivo padrão do Windows  ·  WASAPI"},normal(13.),DIM);
                         }
                     }
                     Mic=>{
@@ -285,21 +278,9 @@ impl App {
                             back=Some("Cancelar");
                         }
                     }
-                    Join if self.m.real=>{
-                        text(&p,x,y+12.,"Seu nome",bold(14.),FG);
-                        let name=input(u,r(x,y+27.,w,42.),"viewer-name",&mut self.bridge.name,"Como vão reconhecer você?",24);
-                        text(&p,x,y+93.,"Convite da transmissão",bold(14.),FG);
-                        let area=r(x,y+110.,w,44.);
-                        card(&p,area,12,rgb(0x12101e),LINE);
-                        let edit=u.put(area.shrink2(vec2(12.,9.)),TextEdit::singleline(&mut self.m.field)
-                            .id(Id::new("field")).hint_text("telei1-…").font(normal(15.)).frame(false).password(true).char_limit(2056).desired_width(w-24.));
-                        if edit.changed() || name.changed(){self.m.error.clear()}
-                        if edit.lost_focus() && u.input(|i|i.key_pressed(Key::Enter)){ self.act(Action::Watch) }
-                        footer=("Entrar na sala",Action::Watch,Primary);
-                    }
                     NewGroup|Channel(_)|Add|Edit|Join=>{
                         let (label,hint)=match panel{
-                            NewGroup=>("Nome da comunidade","Ex. Via Láctea"),
+                            NewGroup=>("Nome do servidor","Ex. Via Láctea"),
                             Channel(_)=>("Nome do canal","Ex. madrugada"),
                             Add=>("Nome no Telei","Digite o nome de um amigo"),
                             Edit=>("Seu nome","Como vão te reconhecer?"),
@@ -328,7 +309,7 @@ impl App {
                                 footer=("Salvar perfil",Action::Save,Primary);
                             }
                             Add=>footer=("Enviar pedido",Action::AddFriend,Primary),
-                            NewGroup=>footer=("Criar comunidade",Action::CreateGroup,Primary),
+                            NewGroup=>footer=("Criar servidor",Action::CreateGroup,Primary),
                             Channel(voice)=>footer=("Criar canal",Action::CreateChannel(voice),Primary),
                             _=>{}
                         }
@@ -351,7 +332,7 @@ impl App {
             }else if let Some(label)=back{
                 if btn(ui,center(x+58.,cy,116.,42.),"back",ic::ARROW_LEFT,label,Ghost){self.act(Action::Back)}
             }else{
-                tag(&p,r(x,cy-13.,68.,26.),if self.m.real && (matches!(panel,Invite|Join|MixSettings|Controls|Access(_)|End|Mixer) || (panel==Link && self.bridge.active())) {"P2P"}else{"DEMO"},IRIS);
+                tag(&p,r(x,cy-13.,68.,26.),if self.m.real {if self.bridge.active(){"P2P"}else{"TELEI"}}else{"DEMO"},IRIS);
             }
             let width=if footer.0=="Concluir"{126.}else{196.};
             if btn(ui,r(end-width,cy-22.,width,44.),"continue","",footer.0,footer.2){self.act(footer.1)}

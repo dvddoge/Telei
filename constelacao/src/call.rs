@@ -48,7 +48,12 @@ impl App {
                 } else {
                     format!("{} assistindo", cnt)
                 };
-                let box1 = r(view.left() + 12., view.top() + 12., 178., 31.);
+                let box1 = r(
+                    view.left() + 12.,
+                    view.top() + 12.,
+                    if self.m.real { 98. } else { 178. },
+                    31.,
+                );
                 card(&p, box1, 10, alpha(BG, 0.89), alpha(FG, 0.15));
                 p.circle_filled(box1.left_center() + vec2(15., 0.), 4., ROSE);
                 text(
@@ -208,7 +213,11 @@ impl App {
     fn tile(&mut self, ui: &mut Ui, b: Rect, i: usize, small: bool) {
         let b = self.motion.tile(i, b, self.previous, !self.m.reduced);
         let p = ui.painter().clone();
-        let v = self.levels[i];
+        let v = if self.m.real {
+            self.online.levels[i]
+        } else {
+            self.levels[i]
+        };
         let avatar = self.m.people[i].avatar;
         let res = hit(ui, b, ("tile", i), self.m.name(i));
         let hot = hover(&res);
@@ -217,6 +226,24 @@ impl App {
         glow(&p, b, rad, accent, v[1] * 0.94 + hot * 0.26);
         self.sky
             .paint(&p, b, avatar, rad as f32, hot, v, [0.5, 1., 0., 1.]);
+        if !small && self.m.real && b.height() < 92. {
+            let plate = r(
+                b.left() + 6.,
+                b.bottom() - 26.,
+                (b.width() * 0.41).min(118.),
+                20.,
+            );
+            card(&p, plate, 7, alpha(BG, 0.85), alpha(FG, 0.12));
+            fit(
+                &p,
+                plate.left() + 7.,
+                plate.center().y,
+                plate.width() - 12.,
+                self.m.name(i),
+                bold(11.5),
+                FG,
+            );
+        }
         if !small && b.height() >= 92. && b.width() >= 185. {
             let slim = b.height() < 167. || b.width() < 320.;
             let name = if i == 0 {
@@ -234,7 +261,9 @@ impl App {
             let y = plate.center().y;
             if v[1] > 0.3 {
                 pulse(&p, plate.left() + 17., y, accent, self.clock, v[0]);
-            } else if i == 0 && !self.m.mic {
+            } else if (self.m.real && !self.online.mic_on(i))
+                || (!self.m.real && i == 0 && !self.m.mic)
+            {
                 icon(&p, plate.left() + 17., y, ic::MICROPHONE_SLASH, 16., ROSE);
             } else {
                 icon(&p, plate.left() + 17., y, ic::MICROPHONE, 16., FG);
@@ -257,7 +286,7 @@ impl App {
                     alpha(FG, t),
                 );
             }
-            if i == 0 && self.m.mic {
+            if i == 0 && self.m.mic && !self.m.real {
                 tag(
                     &p,
                     r(b.left() + 13., b.top() + 13., 66., 23.),
@@ -265,6 +294,37 @@ impl App {
                     MINT,
                 );
             }
+        }
+        if self.m.real && self.online.on_air(i) && self.m.live.is_none() {
+            let badge = r(
+                b.left() + 10.,
+                b.top() + 10.,
+                if b.width() < 133. { 34. } else { 103. },
+                31.,
+            );
+            card(&p, badge, 10, alpha(BG, 0.9), alpha(ROSE, 0.65));
+            solid(
+                &p,
+                badge.left() + 17.,
+                badge.center().y,
+                ic::PLAY,
+                17.,
+                ROSE,
+            );
+            if b.width() >= 133. {
+                text(
+                    &p,
+                    badge.left() + 33.,
+                    badge.center().y,
+                    "Assistir",
+                    bold(14.),
+                    FG,
+                );
+            }
+            if res.on_hover_text("Pedir para assistir à tela").clicked() {
+                self.request_screen(i);
+            }
+            return;
         }
         if res
             .on_hover_text(if self.m.live.is_some() {
@@ -276,6 +336,9 @@ impl App {
             })
             .clicked()
         {
+            if self.m.real && self.m.live.is_some() {
+                return;
+            }
             self.act(if self.m.live.is_some() {
                 Action::Go(Page::Profile(i))
             } else {
@@ -309,30 +372,50 @@ impl App {
         gradient(&p, b, 24., rgb(0x29253c), rgb(0x1c192a), false);
         card(&p, b, 24, CLEAR, rgb(0x47405a));
         let mut x = b.left() + if narrow { 11. } else { 15. };
+        let mic = if self.m.real {
+            self.online.mic
+        } else {
+            self.m.mic
+        };
+        let muted = if self.m.real {
+            self.online.muted
+        } else {
+            self.m.muted
+        };
         for (id, glyph, label, col, cmd) in [
             (
                 0,
-                if self.m.mic {
+                if mic {
                     ic::MICROPHONE
                 } else {
                     ic::MICROPHONE_SLASH
                 },
-                if self.m.mic {
+                if mic {
                     "Desligar microfone"
                 } else {
-                    "Testar microfone local"
+                    if self.m.real {
+                        "Ativar microfone no canal"
+                    } else {
+                        "Testar microfone local"
+                    }
                 },
-                if self.m.mic { MINT } else { ROSE },
+                if mic { MINT } else { ROSE },
                 Action::Mic,
             ),
             (
                 1,
-                if self.m.muted {
+                if muted {
                     ic::SPEAKER_SLASH
                 } else {
                     ic::HEADPHONES
                 },
-                "Som da demonstração",
+                if !self.m.real {
+                    "Som da demonstração"
+                } else if muted {
+                    "Ouvir canal"
+                } else {
+                    "Silenciar canal"
+                },
                 SOFT,
                 Action::Mute,
             ),
@@ -675,7 +758,33 @@ impl App {
             COLORS[3],
             0.10,
         );
-        if self.m.real {
+        if self.m.real && !self.bridge.ready() {
+            self.sky
+                .scene(&p, view, 0, 19., Scene::Dust, [0.7, 1.1], 0.82);
+            let c = view.center();
+            let d = (view.height() * 0.5).min(178.);
+            satellite(&p, c - vec2(0., d * 0.28), d, self.clock, IRIS);
+            mid(
+                &p,
+                c.x,
+                c.y + d * 0.31,
+                "Aguardando aprovação",
+                head(21.),
+                FG,
+            );
+            mid(
+                &p,
+                c.x,
+                c.y + d * 0.31 + 29.,
+                &if self.bridge.code.is_empty() {
+                    "Conectando ao anfitrião…".into()
+                } else {
+                    format!("Confira seu código por voz   ·   {}", self.bridge.code)
+                },
+                normal(14.),
+                SOFT,
+            );
+        } else if self.m.real {
             let frame = self.bridge.picture(&p, view);
             if self.m.guest == Guest::Using && !self.drawer && self.m.panel.is_none() {
                 self.bridge.forward(ui, frame);

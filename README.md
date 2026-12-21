@@ -1,8 +1,72 @@
 # Telei
 
-O Telei é um aplicativo em Rust para compartilhar a tela com amigos no Windows. Na interface **Constelação**, o anfitrião escolhe um monitor ou uma janela, configura o áudio e envia um convite privado. Cada espectador precisa de aprovação para receber a transmissão.
+O Telei é um aplicativo em Rust para conversar por voz e compartilhar a tela nos canais de um servidor no Windows. Cada espectador precisa da aprovação de quem transmite.
 
-**Versão de teste para Windows x64.** É possível transmitir sem conta ou hospedar um servidor social privado para reunir amigos. Use `--demo` para explorar os personagens e conversas fictícios. Ainda falta validar a mesma versão em dois computadores físicos, na rede local e pela internet.
+**Versão de teste para Windows x64.** Entre com sua conta Telei ou use um servidor privado. O modo `--demo` preserva o protótipo histórico com personagens e conversas fictícias. Ainda falta validar a mesma versão em dois computadores físicos, na rede local e pela internet.
+
+## Conta Telei na Constelação
+
+Use **Criar conta** e digite o código recebido por e-mail. No painel do Supabase, o modelo de confirmação deve conter `{{ .Token }}`. O Supabase conecta perfis, amizades, servidores e canais. A voz usa uma conexão Iroh por par de participantes. A opção **Servidor privado** da tela de entrada mantém dados independentes.
+
+Para gerar o ZIP com o endereço e a chave publicável do projeto, execute `./constelacao/compilar-social.ps1` na raiz. O script lê o arquivo local descrito abaixo. O executável usa os valores incorporados quando não há substituição por ambiente ou arquivo. Nunca inclua credenciais SMTP no cliente.
+
+A [migração social](supabase/migrations/20261221170000_social.sql) cria oito tabelas privadas com RLS e a função `public.telei_social_v1`. A identidade vem do Auth. [Teste de isolamento](supabase/social-test.sql) usa três identidades temporárias em uma transação revertida. Execute em banco de teste. Não reaplique a migração sobre o esquema existente.
+
+O cliente mantém a sessão em memória, renova o token e consulta atualizações a cada 1 a 4 segundos. O último login assume a presença da conta. Após 30 segundos sem resposta a presença expira. Os canais de voz comportam até oito participantes.
+
+## Supabase opcional
+
+Esta seção trata exclusivamente da função legada de cópia manual de preferências e perfil em Configurações.
+
+Na Constelação, abra **Configurações → Sincronização opcional**. A transmissão, o login no servidor de amigos e as preferências locais continuam funcionando sem Supabase. A demonstração e a interface original não usam a sincronização.
+
+O diagnóstico e a [interface](constelacao/src/online/cloud.rs) usam `telei::supabase::Supabase::load()`. O arquivo local fica em `%LOCALAPPDATA%\Telei\supabase.env`, na pasta de dados do usuário do Windows. O caminho independe da pasta de trabalho, tanto pelo Cargo quanto ao abrir o executável. A interface lê a configuração somente ao tentar entrar no Supabase.
+
+### Conta e sincronização manual
+
+1. Com o projeto configurado, use **Entrar no Supabase** com e-mail e senha de uma conta existente. O [cliente](src/supabase/account.rs) autentica essa conta separadamente do perfil do Windows. O cadastro fica na página inicial. A sessão fica em memória e exige novo login após expirar. **Sair do Supabase neste PC** descarta a sessão local. Sair do servidor de amigos também limpa a sessão e as prévias. A saída não revoga tokens no servidor nem desfaz envios já iniciados.
+2. **Enviar preferências** salva resolução, FPS, taxa de vídeo, volume, ganhos do sistema e do microfone e movimento reduzido. **Consultar preferências** exibe uma prévia. Fora de uma transmissão, **Aplicar neste PC** usa a validação e a persistência local existentes. A operação não liga fontes nem concede acesso.
+3. Com um perfil conectado ao servidor de amigos, **Enviar perfil** copia o nome, o avatar e o campo Sobre mim em edição. **Consultar perfil** permite conferir a cópia e preencher o rascunho. Use **Salvar perfil** para publicar no servidor de amigos, sujeito às regras de nome desse servidor.
+
+Cada conta Supabase tem uma cópia de cada tipo, compartilhada entre os computadores e servidores sociais em que for usada. O último envio bem-sucedido substitui a cópia daquele tipo. Não há mesclagem, fila offline, reenvio automático ou sincronização em segundo plano. Se um envio perder a resposta, consulte a cópia antes de repeti-lo. Amigos, conversas, convites, códigos, mídia, permissões e identidades privadas permanecem fora dessas cópias.
+
+### Configuração e diagnóstico
+
+Em outro computador, se o arquivo ainda não existir, crie a pasta e copie o [modelo vazio](supabase.env.example) para esse caminho com o nome `supabase.env`. Edite somente a cópia local em UTF-8. Insira os valores após o sinal de igual, sem aspas. Linhas vazias e comentários iniciados por `#` são aceitos.
+
+| Variável | Valor esperado |
+| --- | --- |
+| `SUPABASE_URL` | URL HTTPS da raiz do projeto, sem `/rest/v1` |
+| `SUPABASE_PUBLISHABLE_KEY` | Chave publicável existente com prefixo `sb_publishable_` |
+
+Se as duas variáveis estiverem definidas no processo, elas têm prioridade e o arquivo não é aberto. Se apenas uma estiver definida, a configuração falha. Se nenhuma estiver definida, o cliente consulta o arquivo. Arquivo ausente ou com ambos os campos vazios deixa o Supabase desativado. Preencher apenas um campo gera erro. Reinicie o diagnóstico após editar. O método `from_env()` continua disponível para ler exclusivamente o ambiente.
+
+O arquivo local é texto simples fora do repositório. O Git também ignora arquivos chamados `supabase.env` dentro do projeto. Não preencha o modelo versionável nem inclua o arquivo local no instalador. Para uso temporário, deixe o arquivo vazio e forneça as duas variáveis ao processo. Nunca use chaves secretas.
+
+Para verificar a disponibilidade do Supabase Auth após configurar o arquivo ou o ambiente, execute o comando abaixo na raiz do Telei. O modo `--offline` limita apenas o Cargo. **O exemplo usa a rede.**
+
+```powershell
+cargo run --release --locked --offline --example supabase_check
+```
+
+O exemplo chama `Supabase::check()`, que envia apenas `GET /auth/v1/health` por HTTPS com a chave publicável no cabeçalho `apikey`. Uma resposta 2xx indica que o serviço Auth respondeu. **O teste não valida a chave, o acesso a tabelas, as permissões ou as políticas de RLS.**
+
+A raiz OpenAPI (`GET /rest/v1/`) exige uma chave secreta. O erro `401 UNAUTHORIZED_INVALID_API_KEY_TYPE` nessa rota indica incompatibilidade do tipo de chave com o endpoint. Mantenha apenas a chave publicável no cliente.
+
+### Testes offline e preparação do banco
+
+Consulte o [roteiro de aplicação e validação com duas contas](supabase/VALIDACAO.md). Ele separa o teste da interface do teste de isolamento no PostgreSQL.
+
+Os testes abaixo usam dados fictícios e arquivos temporários. Não leem a configuração real do Supabase nem enviam requisições.
+
+```powershell
+cargo test --release --locked --offline --lib supabase::
+cargo test --release --locked --offline --manifest-path constelacao/Cargo.toml --target-dir target -- online:: local::tests accounts_and_requests_only_change_with_authorization
+```
+
+O [SQL proposto](supabase/drafts/telei_sync.sql) está fora do diretório de migrações automáticas. A aplicação não executa DDL. Antes de usar a sincronização em um ambiente autorizado, revise conflitos de nomes, o login por e-mail e senha, a exposição das tabelas pela Data API, os privilégios e as políticas de RLS. O arquivo cria duas tabelas novas. Excluir uma conta Auth remove suas cópias em cascata.
+
+Em um banco de teste separado, valide leitura, inserção e atualização com duas contas fictícias. Cada uma deve poder inserir e substituir sua própria cópia, sem consultar ou atualizar a da outra nem transferir a propriedade. Verifique também a rejeição de acessos sem sessão, exclusões pelo cliente e campos fora dos limites. Os testes Rust não executam SQL nem validam a autorização do servidor.
 
 ## Estado das cinco fases
 
@@ -10,13 +74,13 @@ O Telei é um aplicativo em Rust para compartilhar a tela com amigos no Windows.
 | --- | --- | --- |
 | 1. Integração | Captura de monitor e janela, aprovação e revogação de controle | Inverter os papéis em dois PCs na rede local e pela internet e [registrar os resultados em CSV](constelacao/TESTE-DOIS-PCS.txt) |
 | 2. Usuários | Cadastro, presença, perfis e amizades preservados após reiniciar o servidor e os clientes | Repetir o teste em dois PCs e conferir as mudanças de presença em cada um |
-| 3. Comunicação | Mensagens, canais, permissões, convites e transporte de voz com áudio sintético | Ouvir chamadas individuais e em grupo com dispositivos reais e testar a remoção de um membro |
-| 4. Desempenho | Ajuste de bitrate e reconexão com nova aprovação após interromper o vídeo | [Medir latência e consumo](DESEMPENHO.md), comparar codecs e definir metas com um, três e seis espectadores |
+| 3. Comunicação | Canais de voz, descoberta da tela e remoção de um membro durante uma chamada | Ouvir a chamada em grupo com dispositivos reais |
+| 4. Desempenho | Ajuste de bitrate, reconexão com nova aprovação, carga com um, três e seis espectadores e comparação de codecs | [Medir latência e consumo](DESEMPENHO.md) entre PCs, testar sessões longas e troca de dispositivos |
 | 5. Distribuição | Preferências, diagnósticos e integridade do ZIP, do MSIX sem assinatura e do descritor de atualização | [Executar a automação de versão](constelacao/DISTRIBUICAO.md), assinar, publicar e testar instalação, atualização e desinstalação em um PC limpo |
 
-**Resultado local** — 37 testes passaram na execução completa e o modo de demonstração concluiu 61 etapas. A execução sem captura cobre 33 desses testes. Os quatro restantes exigem uma sessão interativa do Windows.
+**Resultado local** — Os 40 testes passaram em release, incluindo quatro que exigem captura em uma sessão interativa do Windows. O executável extraído do ZIP concluiu as 61 etapas da demonstração.
 
-**Próximo teste** — use o mesmo ZIP nos dois PCs e siga o [roteiro de transmissão](#teste-entre-dois-computadores). Depois, com o servidor social ativo, repita o compartilhamento a partir de uma conversa durante uma chamada. O pacote para testes é o ZIP. A atualização automática ainda depende de um canal HTTPS publicado com assinatura válida.
+**Próximo teste** — use o mesmo ZIP nos dois PCs e siga o [roteiro de transmissão](#teste-entre-dois-computadores). Depois, com o servidor social ativo, repita o compartilhamento no mesmo canal de voz. O pacote para testes é o ZIP. A atualização automática ainda depende de um canal HTTPS publicado com assinatura válida.
 
 ## Como executar
 
@@ -45,10 +109,11 @@ O aplicativo original e a Constelação compartilham a [biblioteca do Telei](src
 - [x] Preservar a proporção ao redimensionar uma janela e encerrar a captura ao minimizar, ocultar ou fechar a fonte.
 - [x] Codificar e decodificar vídeo H.264 com limites de 720p, 1080p ou 1440p, opções de 30 ou 60 FPS e um teto de bitrate compartilhado pela sala.
 - [x] Integrar o mixer WASAPI com áudio do sistema, microfone e aplicativos compatíveis com a versão do Windows.
-- [x] Conectar os participantes por convite temporário usando Iroh, com rota direta ou por servidor intermediário (*relay*).
+- [x] Conectar os participantes pelo canal de voz usando Iroh, com rota direta ou por servidor intermediário (*relay*).
 - [x] Permitir que o anfitrião aceite, recuse e remova espectadores. A sala admite até seis conexões de espectadores, incluindo pedidos pendentes.
 - [x] Autorizar mouse e teclado separadamente para uma pessoa por vez no compartilhamento de monitor. O espectador pausa com **Esc** e o anfitrião revoga com **F8**.
 - [x] Validar localmente a transmissão de monitor e janela, a aprovação de espectadores, a revogação e o encerramento da sessão.
+- [x] Renovar a captura de uma janela estática sem mudar a fonte, admitir espectadores durante o controle exclusivo e desligar as faixas do mixer ao encerrar.
 - [ ] Testar em dois computadores físicos na mesma rede e pela internet, invertendo os papéis de anfitrião e espectador.
 - [ ] Registrar qualidade do vídeo e do áudio, rota, tempo de ida e volta (RTT), FPS e falhas de conexão. Repetir os cenários após corrigir os problemas encontrados.
 
@@ -72,31 +137,21 @@ O mixer começa desligado. A faixa **Sistema** envia o som de todos os aplicativ
 
 **Para usar o servidor social**
 
-1. Em um dos PCs, clique em **Hospedar servidor social** e aguarde **Servidor ativo**. Use **Copiar código social** e envie o código `social1-…` em particular. Deixe o Telei aberto nesse PC. O código permite cadastrar contas e pode incluir endereços de rede.
+1. Em um dos PCs, clique em **Servidor privado → Hospedar servidor** e aguarde **Servidor ativo**. Use **Copiar código** e envie o código `social1-…` em particular. Deixe o Telei aberto nesse PC. O código permite cadastrar contas e pode incluir endereços de rede.
 2. No outro PC, cole o código do servidor. No anfitrião, o campo é preenchido automaticamente. Em cada cliente escolha um identificador local, um nome público e um avatar. Clique em **Cadastrar e entrar**. Duas instâncias no mesmo Windows precisam de identificadores diferentes.
-3. Em **Amigos**, procure a outra pessoa, envie o pedido e aceite na outra conta. Em **Perfil**, edite o nome, a descrição, o avatar ou marque-se como ausente. **Sair da conta** encerra a sessão social. A transmissão por convite tem encerramento próprio.
+3. Em **Amigos**, procure a outra pessoa, envie o pedido e aceite na outra conta. Em **Perfil**, edite o nome, a descrição, o avatar ou marque-se como ausente. **Sair da conta** encerra a sessão social. Sair do canal também encerra o compartilhamento de tela.
 4. Ao reabrir, hospede novamente no mesmo PC, obtenha o código atual e use o mesmo identificador local com **Entrar**. O nome público pode mudar. As chaves ficam vinculadas ao usuário do Windows por DPAPI. Ainda não há recuperação da conta em outro dispositivo.
 
 O [servidor social](constelacao/src/hub.rs) aceita até 128 contas. O arquivo `%LOCALAPPDATA%\Telei\Social\social-v1.db` contém perfis, amizades e histórico. O operador do servidor pode ler os dados e encaminha o áudio das chamadas. Escolha um anfitrião de confiança. A transmissão de tela segue uma conexão própria com o anfitrião do vídeo.
 
 ### Fase 3 — Comunicação social
 
-- [x] Criar a interface de conversas, comunidades, canais e chamadas com personagens animados.
-- [x] Fazer o avatar local reagir ao teste de microfone. As demais vozes da demonstração são gravadas.
-- [x] Implementar mensagens em tempo real, histórico persistente e notificações dentro do aplicativo.
-- [x] Sincronizar comunidades, canais, membros e permissões de acesso.
-- [x] Implementar chamadas de voz individuais e em grupo com áudio bidirecional.
-- [x] Vincular os convites de transmissão às amizades e às conversas.
-- [ ] Testar voz nos dois sentidos com microfones e fones reais. Durante uma chamada, enviar um convite, assistir à tela e confirmar que a voz continua após encerrar a transmissão.
-- [ ] Remover um participante de uma chamada em grupo e confirmar que ele deixa de receber áudio e mensagens do canal.
-
-Abra **Conversar** em um amigo ou crie uma comunidade e use **membros** para adicionar amigos. O proprietário controla a lista de membros e a criação de canais. Cada canal tem texto e voz. O servidor aceita até 64 comunidades e 24 canais por comunidade.
-
-Os membros podem ler as últimas 100 mensagens por conversa, inclusive as anteriores à entrada. O limite por mensagem é de 2.048 bytes. O servidor reserva até 20 MiB para o histórico de todas as conversas. Ao atingir o limite, pode recusar novas mensagens.
-
-Em **Entrar na chamada**, cada participante começa com o microfone desligado. Clique em **Enviar microfone** para falar. O áudio das chamadas usa WASAPI e PCM mono de 16 kHz em pacotes de 20 ms para até oito participantes. Não há cancelamento de eco. **Ctrl+M** desliga o microfone da chamada e **Ctrl+D** alterna a escuta.
-
-Na conversa privada, clique em **Compartilhar tela**, conclua a prévia e inicie a transmissão. Feche o diálogo de convite e clique em **Enviar convite da tela**. O amigo abre o convite e solicita entrada. O convite é temporário e fica fora do histórico persistente. Confirme a identidade antes de aceitar. A amizade não concede visualização nem controle.
+1. Em **Amigos → Adicionar amigo**, procure pelo nome público. A outra pessoa aceita em **Pedidos**.
+2. Use **Criar servidor** e, como proprietário, **Convidar ao servidor**. O acesso é liberado imediatamente. Cada pessoa escolhe quando entrar no canal de voz. O microfone começa desligado.
+3. Entrem no mesmo canal. Clique em **Transmitir tela**, escolha uma janela ou monitor e confira a prévia. A faixa **Sistema** envia todo o som do PC, inclusive ao compartilhar uma janela.
+4. Clique em **Iniciar transmissão**. No outro PC, use **Assistir** no cartão de quem transmite. A conexão pode usar um retransmissor.
+5. Confira a identificação do espectador antes de aprovar o pedido. Compartilhar uma janela permite somente visualização. Ao transmitir o monitor, o controle remoto exige autorização separada. **F8** revoga o controle.
+6. Encerre a transmissão para continuar apenas com a voz. Sair do canal encerra a transmissão.
 
 ### Fase 4 — Desempenho e estabilidade
 
@@ -105,16 +160,17 @@ Na conversa privada, clique em **Compartilhar tela**, conclua a prévia e inicie
 - [ ] Medir latência de ponta a ponta, consumo de CPU, GPU, memória e banda em diferentes PCs e com vários espectadores. O RTT mede apenas a ida e a volta dos dados na rede.
 - [x] Ajustar automaticamente a taxa de bits conforme congestionamento. A taxa escolhida é o teto do codificador compartilhado.
 - [x] Reconectar após interrupções de rede, exigindo nova aprovação para assistir e nova autorização para controlar.
-- [ ] Avaliar codificação por hardware com NVENC, AMD AMF ou Intel Quick Sync e compressão de áudio com Opus.
-- [ ] Definir metas de desempenho a partir das medições e ampliar os testes de sessões longas, instabilidade de rede e troca de dispositivos.
+- [x] Avaliar H.264 via NVENC e AMD AMF e áudio Opus com [fontes sintéticas no FFmpeg](constelacao/avaliar-codecs.ps1). O Intel Quick Sync não iniciou neste PC.
+- [x] Definir metas locais provisórias com base nos resultados de vídeo sintético e testar a recusa do sétimo espectador.
+- [ ] Validar as metas em outros PCs, sessões longas, instabilidade de rede e troca de dispositivos físicos.
 
-O [relatório de desempenho](DESEMPENHO.md) descreve o teste de queda e recuperação com vídeo sintético, o inventário local de codificadores e os cenários a repetir em outros PCs. O inventário encontrou duas entradas AMD H.264 e nenhuma entrada Opus no Media Foundation. A comparação de velocidade e qualidade continua pendente.
+O [relatório de desempenho](DESEMPENHO.md) traz as medições e como repeti-las. Com o anfitrião e todos os espectadores no mesmo PC, 720p30 sustentou 30 FPS para seis clientes na cena sintética. Em 1080p60 houve queda a partir de três clientes. O aplicativo usa o H.264 síncrono do Windows e PCM. O FFmpeg só é necessário para a comparação externa de codecs e a exportação da demonstração.
 
 **Para concluir a fase**, os testes devem demonstrar que o aplicativo atende às metas definidas e se recupera de falhas sem restaurar permissões antigas.
 
 ### Fase 5 — Distribuição
 
-- [x] Gerar um ZIP para Windows x64 com o executável, o roteiro e o utilitário de registro CSV. O [script de empacotamento](constelacao/empacotar.ps1) verifica os três arquivos.
+- [x] Gerar um ZIP para Windows x64 com o executável, a DLL vcruntime140.dll, o roteiro e o utilitário de registro CSV. O [script de empacotamento](constelacao/empacotar.ps1) verifica os quatro arquivos.
 - [x] Documentar a execução, os controles e os testes locais e entre computadores.
 - [x] Gerar o instalador MSIX e o descritor de atualizações automáticas do App Installer.
 - [x] Salvar resolução, FPS, teto da taxa de bits, volume, ganhos de sistema e microfone e movimento reduzido entre execuções.
@@ -137,17 +193,13 @@ Gere o pacote na raiz do projeto e procure o ZIP em `dist\`. Essa pasta fica for
 .\constelacao\empacotar.ps1
 ```
 
-1. **No PC A**, abra **Convidar → Transmitir tela**. Selecione uma janela de teste, comece com 720p, 30 FPS e 4 Mb/s e confira a prévia.
-2. Clique em **Iniciar transmissão → Copiar convite**. Envie o código `telei1-…` em particular, pois ele contém endereços de rede.
-3. **No PC B**, abra **Usar convite**, informe seu nome, cole o código e clique em **Entrar na sala**.
-4. **No PC A**, abra **Ver espectadores** e confirme por voz o código de identificação exibido no PC B antes de aceitar.
-5. Siga o [roteiro de teste entre dois PCs](constelacao/TESTE-DOIS-PCS.txt) para verificar imagem, áudio, permissões e desconexão. Use [registrar-teste.ps1](constelacao/registrar-teste.ps1) para anotar os resultados em CSV sem incluir o convite.
+Entre em um canal de voz nos dois PCs e siga o [roteiro de teste entre dois PCs](constelacao/TESTE-DOIS-PCS.txt) para verificar imagem, áudio, permissões e desconexão. Use [registrar-teste.ps1](constelacao/registrar-teste.ps1) para anotar os resultados em CSV.
 
 ### Testes automatizados
 
-Na última validação local em release, passaram **11 testes do núcleo e 26 da Constelação**, incluindo os que exigem captura real. O modo `--fluxos` concluiu as 61 etapas da interface de demonstração. Formatação e Clippy com `-D warnings` passaram nos dois projetos.
+O modo `--qa-conta` gera capturas das telas de conta, amigos, servidores e voz com dados fictícios. O modo `--fluxos` percorre a demonstração histórica.
 
-A verificação social abriu três clientes Iroh na mesma máquina, reiniciou o servidor e duas contas e conferiu a persistência de perfil, avatar, amizade e mensagens. O teste integrado enviou um convite real de tela em uma conversa durante uma chamada, verificou que o vídeo aguardou aprovação e confirmou a troca de pacotes de voz sintéticos nos dois sentidos após encerrar a transmissão.
+O teste integrado de janela abre dois clientes locais no mesmo canal, anuncia a tela e verifica a aprovação do espectador. Mantém a janela estática por 11 segundos, confere a imagem após o redimensionamento e encerra a transmissão ao fechar a fonte. O teste também verifica a troca de pacotes de áudio sintéticos nos dois sentidos.
 
 Para repetir apenas os testes que dispensam captura, execute os comandos abaixo.
 

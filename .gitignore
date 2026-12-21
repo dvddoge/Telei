@@ -3,3 +3,6 @@
 *.log
 *.pdb
 /qa
+supabase.env
+.env
+.env.local

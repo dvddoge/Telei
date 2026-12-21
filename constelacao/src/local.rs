@@ -8,18 +8,18 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-#[derive(Serialize, Deserialize, PartialEq, Debug)]
-struct Preferences {
-    resolution: u32,
-    fps: u32,
-    mbps: u32,
-    volume: u8,
-    gains: [u8; 2],
-    reduced: bool,
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub(crate) struct Preferences {
+    pub resolution: u32,
+    pub fps: u32,
+    pub mbps: u32,
+    pub volume: u8,
+    pub gains: [u8; 2],
+    pub reduced: bool,
 }
 
 impl Preferences {
-    fn from_model(m: &Model) -> Self {
+    pub fn from_model(m: &Model) -> Self {
         Self {
             resolution: m.studio.res,
             fps: m.studio.fps,
@@ -30,13 +30,16 @@ impl Preferences {
         }
     }
 
-    fn apply(self, m: &mut Model) -> bool {
-        if ![720, 1080, 1440].contains(&self.resolution)
-            || ![30, 60].contains(&self.fps)
-            || ![4, 8, 12, 18, 24, 36, 50].contains(&self.mbps)
-            || self.volume > 100
-            || self.gains.iter().any(|&g| g > 100)
-        {
+    pub fn valid(&self) -> bool {
+        [720, 1080, 1440].contains(&self.resolution)
+            && [30, 60].contains(&self.fps)
+            && [4, 8, 12, 18, 24, 36, 50].contains(&self.mbps)
+            && self.volume <= 100
+            && self.gains.iter().all(|&g| g <= 100)
+    }
+
+    pub fn apply(self, m: &mut Model) -> bool {
+        if !self.valid() {
             return false;
         }
         m.studio.res = self.resolution;

@@ -13,6 +13,19 @@ use std::{
 };
 use wasapi::*;
 use windows::Win32::{Foundation::CloseHandle, System::Diagnostics::ToolHelp::*};
+
+struct Apartment;
+impl Apartment {
+    fn enter() -> Result<Self> {
+        initialize_mta().ok()?;
+        Ok(Self)
+    }
+}
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { deinitialize() }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
     System,
@@ -60,7 +73,7 @@ pub fn programs() -> Result<Vec<Source>> {
         let _ = CloseHandle(snapshot);
     }
     let mut list = Vec::new();
-    initialize_mta().ok()?;
+    let _com = Apartment::enter()?;
     let enumerator = DeviceEnumerator::new()?;
     for dev in (&enumerator.get_device_collection(Direction::Render)?)
         .into_iter()
@@ -128,7 +141,7 @@ fn device(source: &Source) -> Result<AudioClient> {
         .get_iaudioclient()?)
 }
 fn capture(source: &Source, q: Arc<Mutex<VecDeque<f32>>>, stop: &AtomicBool) -> Result<()> {
-    initialize_mta().ok()?;
+    let _com = Apartment::enter()?;
     let mut client = device(source)?;
     let format = WaveFormat::new(32, 32, SampleType::Float, 48000, 2, None);
     let mode = StreamMode::EventsShared {
@@ -177,7 +190,7 @@ fn tap(live: Arc<Live>, source: Source) -> Tap {
         closed: Default::default(),
     };
     let (q, stop) = (tap.queue.clone(), tap.closed.clone());
-    thread::spawn(move || {
+    crate::session::spawn_media(move || {
         if let Err(e) = capture(&source, q, &stop)
             && !stop.load(Acquire)
         {
@@ -275,7 +288,28 @@ impl Buffer {
     }
 }
 pub fn play(live: Arc<Live>) -> Result<()> {
-    initialize_mta().ok()?;
+    let _com = Apartment::enter()?;
+    // Only reopen playback. A failed microphone or loopback needs a new opt-in.
+    let mut retrying = false;
+    while !live.done() {
+        if render(&live, &mut retrying).is_ok() || live.done() {
+            break;
+        }
+        if !retrying {
+            live.warn("Saída de áudio desconectada. Tentando reconectar…".into());
+            retrying = true;
+        }
+        for _ in 0..20 {
+            if live.done() {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    Ok(())
+}
+
+fn render(live: &Live, retrying: &mut bool) -> Result<()> {
     let mut client = DeviceEnumerator::new()?
         .get_default_device(Direction::Render)?
         .get_iaudioclient()?;
@@ -288,6 +322,11 @@ pub fn play(live: Arc<Live>) -> Result<()> {
     let event = client.set_get_eventhandle()?;
     let render = client.get_audiorenderclient()?;
     client.start_stream()?;
+    if *retrying {
+        live.audio.lock().unwrap().samples.clear();
+        live.warn("Saída de áudio reconectada.".into());
+        *retrying = false;
+    }
     let mut primed = false;
     while !live.done() {
         let _ = event.wait_for_event(40);

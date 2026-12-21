@@ -18,6 +18,36 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{broadcast, mpsc, watch};
+// Windows can unload the media DLLs while a detached decoder is still
+// releasing COM objects. Track workers until app shutdown, never blocking
+// the render thread when switching between sources or calls.
+static WORKERS: Mutex<Vec<thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+pub fn track_worker(handle: thread::JoinHandle<()>) {
+    let mut workers = WORKERS.lock().unwrap();
+    workers.retain(|t| !t.is_finished());
+    workers.push(handle);
+}
+pub(crate) fn spawn_media(run: impl FnOnce() + Send + 'static) {
+    track_worker(thread::spawn(run));
+}
+pub fn drain_workers(timeout: Duration) -> bool {
+    let started = Instant::now();
+    loop {
+        {
+            let mut workers = WORKERS.lock().unwrap();
+            workers.retain(|t| !t.is_finished());
+            if workers.is_empty() {
+                return true;
+            }
+        }
+        if started.elapsed() >= timeout {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Access {
     Pending,
@@ -73,7 +103,9 @@ impl Room {
         self.peers.iter().find(|p| p.rights().any()).map(|p| p.id)
     }
     pub fn decide(&mut self, id: u64, access: Access) {
-        if self.controller().is_some_and(|p| p != id) && access != Access::Denied {
+        if matches!(access, Access::Allowed(g) if g.any())
+            && self.controller().is_some_and(|p| p != id)
+        {
             return;
         }
         let Some(p) = self.peers.iter_mut().find(|p| p.id == id) else {
@@ -231,7 +263,7 @@ impl Live {
         live.room.lock().unwrap().view_only = monitor.is_none();
         *live.pending.lock().unwrap() = Some((monitor, f));
         let l = live.clone();
-        thread::spawn(move || {
+        spawn_media(move || {
             if let Err(e) = produce(&l, screen, f) {
                 l.fail(format!("Falha no vídeo · {e:#}"));
             }
@@ -253,11 +285,11 @@ impl Live {
         }
         self.published.store(true, Release);
         let l = self.clone();
-        thread::spawn(move || audio::mixer(l));
+        spawn_media(move || audio::mixer(l));
         net::run(self.clone(), net::Role::Host(monitor, format));
         if monitor.is_some() {
             let l = self.clone();
-            thread::spawn(move || {
+            spawn_media(move || {
                 while !l.done() {
                     if control::emergency() && l.room.lock().unwrap().revoke() {
                         l.warn("Controle remoto revogado por F8.".into());
@@ -336,6 +368,17 @@ fn bitrate_bounds_and_recovery_over_a_long_session() {
 }
 
 fn produce(l: &Live, screen: Target, f: Format) -> Result<()> {
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            unsafe { RoUninitialize() };
+        }
+    }
+    unsafe {
+        RoInitialize(RO_INIT_MULTITHREADED)?;
+    }
+    let _apartment = Apartment;
     let _media = Media::start()?;
     f.validate()?;
     let mut cap = Capture::new(screen.clone()).context("Captura do Windows")?;
@@ -344,6 +387,7 @@ fn produce(l: &Live, screen: Target, f: Format) -> Result<()> {
     let mut frame = Vec::new();
     let (w, h) = (f.w, f.h);
     let mut last = Instant::now();
+    let mut refreshed = false;
     let mut last_view = last - Duration::from_secs(1);
     let mut last_key = last;
     let mut stats = last;
@@ -356,11 +400,24 @@ fn produce(l: &Live, screen: Target, f: Format) -> Result<()> {
         if !preview && encoder.is_none() {
             encoder = Some(Codec::new(f, true).context("Codificador H.264 do Windows")?);
             frame.clear();
+            last = Instant::now();
+            refreshed = false;
         }
         let watching = l.video.receiver_count() > 0;
+        let had_frame = !frame.is_empty();
         let new = cap.read(w, h, &mut frame)?;
+        if had_frame && frame.is_empty() {
+            last = Instant::now();
+            refreshed = false;
+        }
         if new {
             last = Instant::now();
+            refreshed = false;
+        } else if !refreshed
+            && last.elapsed() >= Duration::from_millis(if frame.is_empty() { 600 } else { 6000 })
+        {
+            cap.refresh().context("Atualização da captura")?;
+            refreshed = true;
         }
         ensure!(
             last.elapsed() < Duration::from_secs(10),

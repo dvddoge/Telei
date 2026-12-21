@@ -1,8 +1,10 @@
 # Telei · Constelação
 
-A execução padrão usa o núcleo do Telei para compartilhar um monitor ou uma janela do Windows. Um servidor social opcional conecta perfis, amizades, mensagens, comunidades e chamadas. Siga o [guia de cadastro, conversas e chamadas](../README.md#fase-2--sistema-de-usuários). O microfone do mixer envia áudio do anfitrião aos espectadores. O microfone da chamada é independente e começa desligado.
+Entre na conta Telei ou crie uma. **Amigos** reúne os perfis e pedidos de amizade. O proprietário de cada servidor gerencia o acesso e cria canais de voz para até oito participantes. A voz e o compartilhamento de tela ficam nesses canais. O servidor privado opcional usa contas próprias. Veja o [guia de conta e compilação](../README.md#conta-telei-na-constelação).
 
 ## Como executar
+
+Na versão padrão, **Configurações → Sincronização opcional** permite usar uma conta Supabase existente para copiar o perfil e as preferências manualmente. Veja [configuração, limites e preparação das tabelas](../README.md#supabase-opcional). O login no servidor de amigos e o uso local continuam independentes.
 
 Use o PowerShell na raiz do repositório com Rust estável para Windows MSVC (1.92 ou superior), as ferramentas C++ do Visual Studio e o SDK do Windows. A Constelação usa DirectX 12 ou Vulkan.
 
@@ -20,24 +22,28 @@ Use o mesmo pacote nos dois PCs. O [roteiro de teste](TESTE-DOIS-PCS.txt) descre
 .\constelacao\empacotar.ps1
 ```
 
-O script cria um ZIP em `dist` com o executável, o roteiro e o utilitário de registro CSV, verifica o conteúdo e imprime o SHA-256 do executável. No outro PC, extraia o pacote e abra o aplicativo. Caso falte `VCRUNTIME140.dll`, instale o [Redistribuível Visual C++ x64 da Microsoft](https://learn.microsoft.com/pt-br/cpp/windows/latest-supported-vc-redist?view=msvc-170). Evite misturar versões.
+O script cria um ZIP em `dist` com o executável, a DLL `vcruntime140.dll`, o roteiro e o utilitário de registro CSV, verifica o conteúdo e imprime o SHA-256 do executável. No outro PC, extraia os quatro arquivos juntos e abra o aplicativo. Evite misturar versões.
 
 ## Compartilhar ou assistir
 
-1. Na tela inicial, clique em **Convidar** e depois em **Transmitir tela**. Em uma conversa, use **Compartilhar tela**.
-2. Selecione uma janela ou um monitor. Use **Atualizar** se a fonte ainda não aparecer. Ajuste a qualidade e escolha as fontes de áudio. O mixer começa desligado. O áudio do sistema e a seleção de aplicativos são mutuamente exclusivos. O áudio por aplicativo depende do suporte do Windows. Se a captura de um aplicativo falhar, a faixa será desativada.
-3. Confira a prévia local. O modo monitor mostra toda a tela. Em modo janela, a faixa **Sistema** ainda transmite o áudio do PC inteiro. Feche conteúdo privado e silencie as notificações. Clique em **Iniciar transmissão** e, depois que a sala estiver disponível, em **Copiar convite**. Compartilhe o código `telei1-…` em particular. Ele inclui endereços de rede. Uma conexão pode usar um relay.
-4. No outro computador, abra **Usar convite**, informe seu nome, cole o convite e clique em **Entrar na sala**. Confira o código de identificação com o anfitrião por outro meio. Em **Ver espectadores**, o anfitrião pode aceitar ou recusar o pedido.
-5. O aceite inicial permite apenas assistir. O modo janela é exclusivo para visualização. Ao transmitir um monitor, em **Permissões**, o anfitrião pode conceder mouse e teclado separadamente a uma pessoa de confiança. O teclado pode operar outras janelas do computador. Quem assiste precisa ativar o controle e pode usar Esc para pausar. O anfitrião pode revogar com F8 mesmo com a janela minimizada.
-6. **Parar transmissão** encerra a sessão e invalida o convite. Navegar para o Início mantém a transmissão do anfitrião. Sair da visualização desconecta o espectador.
+1. Em **Amigos → Adicionar amigo**, procure pelo nome público. A outra pessoa aceita em **Pedidos**.
+2. Use **Criar servidor** e, como proprietário, **Convidar ao servidor**. O acesso é liberado imediatamente. Cada pessoa escolhe quando entrar no canal de voz. O microfone começa desligado.
+3. Entrem no mesmo canal. Clique em **Transmitir tela**, escolha uma janela ou monitor e confira a prévia. A faixa **Sistema** envia todo o som do PC, inclusive ao compartilhar uma janela.
+4. Clique em **Iniciar transmissão**. No outro PC, use **Assistir** no cartão de quem transmite. A conexão pode usar um retransmissor.
+5. Confira a identificação do espectador antes de aprovar o pedido. Compartilhar uma janela permite somente visualização. Ao transmitir o monitor, o controle remoto exige autorização separada. **F8** revoga o controle.
+6. Encerre a transmissão para continuar apenas com a voz. Sair do canal encerra a transmissão.
 
 ### Janelas e conexão
 
-A prévia e a transmissão compartilham a sessão nativa de captura. Redimensionar a janela preserva a proporção dentro do vídeo negociado. Minimizar, ocultar ou fechar a fonte encerra a captura. Para retomá-la, restaure a janela, escolha a fonte e inicie outra transmissão. A aplicação não troca automaticamente para uma tela inteira.
+A prévia e a transmissão mantêm o mesmo objeto de captura do Windows. Se uma janela estática deixar de gerar quadros, o Telei renova a sessão nesse objeto. Redimensionar a janela preserva a proporção dentro do vídeo negociado. Minimizar, ocultar ou fechar a fonte encerra a captura. Para retomá-la, restaure a janela, escolha a fonte e inicie outra transmissão. A aplicação não troca automaticamente para uma tela inteira.
+
+O anfitrião pode aprovar novos espectadores durante o controle remoto. Só uma pessoa por vez pode controlar a tela. Ao encerrar a transmissão, todas as faixas do mixer desligam e os ganhos configurados são mantidos. Se a saída do espectador falhar, o Telei tenta reabrir a saída padrão a cada dois segundos. Na chamada social, uma falha na saída também desliga o microfone. Confira o dispositivo e clique em **Ouvir** para retomar a escuta. Ative o microfone novamente quando quiser falar.
 
 No PC que assiste, abra **Conexão** para conferir rota, RTT, resolução e quadros recebidos. No anfitrião, **Ver espectadores** mostra a rota de cada conexão. **Conexão** dá acesso às estatísticas de envio e ao alvo de bitrate. Se a rede cair, o espectador pode reconectar automaticamente, mas o anfitrião precisará aprovar a entrada e o controle novamente.
 
 ## Demonstração local
+
+O modo `--demo` preserva o protótipo histórico. As conversas e os convites fictícios abaixo só aparecem nesse modo. Para conferir as telas atuais com dados de exemplo, use `--qa-conta`.
 
 Para explorar os dados fictícios e as cenas animadas sem transmitir, use o modo de demonstração. Os modos `--qa`, `--fluxos` e `--filme` também usam a demonstração.
 
@@ -109,4 +115,4 @@ cargo test --locked --lib loopback -- --ignored --nocapture
 cargo test --locked --manifest-path constelacao/Cargo.toml --target-dir target -- --ignored --test-threads=1
 ```
 
-Os convites de demonstração só são válidos em `--demo`. Os convites de vídeo usam o prefixo `telei1-` e os códigos do servidor social usam `social1-`. Consulte os [testes de desempenho](../DESEMPENHO.md) e as [instruções de distribuição](DISTRIBUICAO.md).
+Os convites de demonstração só são válidos em `--demo`. A presença da tela é anunciada dentro do canal. O código `social1-` dá acesso ao servidor privado opcional. Consulte os [testes de desempenho](../DESEMPENHO.md) e as [instruções de distribuição](DISTRIBUICAO.md).

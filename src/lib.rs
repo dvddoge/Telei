@@ -6,6 +6,7 @@ pub mod control;
 pub mod input;
 mod net;
 pub mod session;
+pub mod supabase;
 
 /// Test binaries must not advertise a relay or play captured audio back to the host.
 pub const LOCAL_TEST: bool = cfg!(any(test, feature = "local-test"));

@@ -2,6 +2,17 @@
 
 O ZIP serve para testes portáteis. Para instalar com atualizações automáticas, use o **Telei.appinstaller** publicado pelo responsável pela versão junto ao MSIX assinado. O Windows precisa do Instalador de Aplicativo, do Windows 10 build 19041 ou superior e de confiança no certificado do editor. O aplicativo precisa dos componentes de mídia do Windows e de DirectX 12 ou Vulkan.
 
+## ZIP portátil para distribuição manual
+
+Na raiz do Telei, use PowerShell 7. A primeira linha compila a versão normal com o cache local em uma saída separada. A segunda empacota o executável dessa saída, a DLL redistribuível e o guia de uso. Execute a segunda linha somente se a compilação for bem-sucedida.
+
+```powershell
+cargo build --release --frozen --offline --manifest-path constelacao/Cargo.toml --target-dir target/telei-conta-ativa --bin telei-constelacao
+.\constelacao\zip-portatil.ps1 -DiretorioTarget target/telei-conta-ativa
+```
+
+O pacote e o arquivo de soma SHA-256 ficam em `dist\portatil`. O script não substitui um ZIP existente. O pacote não inclui credenciais, configuração de projeto, assinatura digital ou atualização automática.
+
 ## Compilar e verificar
 
 Na raiz do repositório, use PowerShell 7, Rust MSVC estável, as ferramentas C++ x64 e os arquivos redistribuíveis do Visual Studio, além do SDK do Windows com MakeAppx e SignTool.
@@ -11,7 +22,7 @@ Na raiz do repositório, use PowerShell 7, Rust MSVC estável, as ferramentas C+
 .\constelacao\instalador.ps1
 ```
 
-O primeiro script compila em modo release e compara o SHA-256 de cada arquivo do ZIP com o original. O ZIP leva o executável, o roteiro e o script de registro dos testes. O parâmetro `-SemCompilar` reaproveita o executável já compilado. Use-o somente depois de conferir que o binário corresponde ao código atual.
+O primeiro script compila em modo release e compara o SHA-256 de cada arquivo do ZIP com o original. O ZIP leva o executável, a DLL vcruntime140.dll, o roteiro e o script de registro dos testes. Os dois pacotes usam o [mesmo runtime x64](runtime.ps1) da pasta de redistribuição do Visual Studio. O parâmetro `-SemCompilar` reaproveita o executável já compilado. Use-o somente depois de conferir que o binário corresponde ao código atual.
 
 O segundo script usa o mesmo executável. Inclui a DLL `vcruntime140.dll` da pasta de redistribuição x64 do Visual Studio, gera os três tamanhos do ícone do Telei e usa o MakeAppx para montar e extrair o MSIX. Confere os hashes dos arquivos extraídos e a correspondência dos dados de identidade entre os dois manifestos. Mantenha o Visual Studio atualizado ao gerar novas versões com o [runtime local](https://learn.microsoft.com/en-us/cpp/windows/deployment-in-visual-cpp?view=msvc-170).
 

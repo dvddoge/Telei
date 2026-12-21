@@ -57,6 +57,7 @@ pub struct Bridge {
 impl Bridge {
     pub fn configure(&mut self, m: &mut Model) {
         m.real = true;
+        m.voice = None;
         m.people.truncate(1);
         m.people[0].name = "Visitante".into();
         m.groups.truncate(1);
@@ -179,7 +180,10 @@ impl Bridge {
         });
     }
 
-    fn join(&mut self, ctx: &Context, m: &mut Model) {
+    pub fn request(&mut self, ctx: &Context, m: &mut Model, route: String) {
+        if self.active() || m.voice.is_none() {
+            return;
+        }
         let name = self.name.trim();
         if name.is_empty()
             || name.chars().count() > 24
@@ -187,11 +191,11 @@ impl Bridge {
                 .chars()
                 .all(|c| c.is_alphanumeric() || " ._-".contains(c))
         {
-            m.error = "Use um nome de 1 a 24 letras ou números.".into();
+            m.notify("Use um nome de 1 a 24 letras ou números.");
             return;
         }
-        match Live::join(ctx, &m.field, name.to_owned()) {
-            Err(e) => m.error = e.to_string(),
+        match Live::join(ctx, &route, name.to_owned()) {
+            Err(_) => m.notify("Não foi possível conectar a essa tela."),
             Ok(live) => {
                 self.clear();
                 self.failure.clear();
@@ -200,7 +204,6 @@ impl Bridge {
                     role: Role::Viewer,
                     live,
                 });
-                m.field.clear();
                 m.connection = Connection::Ready;
                 m.guest = Guest::Idle;
                 m.act(Action::Go(Page::Watch));
@@ -217,20 +220,32 @@ impl Bridge {
         (!invite.is_empty()).then_some(invite)
     }
 
-    pub fn copy(&self, ctx: &Context, m: &mut Model) {
-        let Some(invite) = self.invitation() else {
-            m.notify("Preparando o convite…");
-            return;
-        };
-        ctx.copy_text(invite);
-        m.notify("Convite copiado. Compartilhe em particular.");
+    pub fn end_channel(&mut self, m: &mut Model) {
+        if self.active() {
+            self.clear();
+        }
+        if m.live.is_some() {
+            m.act(Action::Stop);
+        }
+        if m.page == Page::Watch || m.page == Page::Call {
+            m.act(Action::Go(Page::Home));
+        }
+        m.panel = None;
+        m.focus = None;
+        m.voice = None;
+        m.guest = Guest::Idle;
+        for t in &mut m.studio.tracks {
+            t.on = false;
+        }
     }
 
     fn decide(&self, m: &mut Model, i: usize, permission: Permission) {
         let Some(session) = &self.session else { return };
         let id = self.viewers[i].id;
         let mut room = session.live.room.lock().unwrap();
-        if room.controller().is_some_and(|c| c != id) && permission != Permission::Denied {
+        if matches!(permission, Permission::Allowed(g) if g.any())
+            && room.controller().is_some_and(|c| c != id)
+        {
             m.error = "Antes, revogue o controle atual com F8.".into();
             return;
         }
@@ -269,21 +284,14 @@ impl Bridge {
                     {
                         s.role = Role::Host;
                         m.act(Action::Publish);
-                        m.act(Action::Open(Panel::Invite));
+                        m.notify("Transmissão iniciada no canal");
                     }
                 } else {
                     m.notify("Aguarde a prévia da fonte.")
                 }
                 return;
             }
-            Action::Watch | Action::Open(Panel::Join) if self.active() => {
-                m.notify("Encerre a sessão atual primeiro.");
-                return;
-            }
-            Action::Watch if panel == Some(Panel::Join) => {
-                self.join(ctx, m);
-                return;
-            }
+            Action::Watch | Action::Open(Panel::Join) => return,
             Action::Open(Panel::Source) if self.active() && role != Some(Role::Preview) => return,
             Action::Open(Panel::Source) if m.voice.is_none() || !m.connected() => return,
             Action::ChooseSource(i) if i >= self.targets.len() => return,
@@ -339,9 +347,6 @@ impl Bridge {
             Action::Use if !self.grant.any() || !self.ready() => return,
             Action::Interrupt | Action::Retry if self.active() => return,
             _ => m.act(a),
-        }
-        if panel == Some(Panel::Join) && m.panel != panel {
-            m.field.clear();
         }
         if let Some(session) = &self.session {
             match session.role {
@@ -584,6 +589,7 @@ mod tests {
         let mut m = Model::demo();
         let mut b = Bridge::default();
         b.configure(&mut m);
+        m.voice = Some((0, 0));
         m.act(Action::Publish);
         let (live, _) = Live::new(&ctx, b.channels(&m.studio));
         b.session = Some(Session {
@@ -605,6 +611,24 @@ mod tests {
         b.dispatch(&ctx, &mut m, Action::Apply(0));
         let controller = live.room.lock().unwrap().controller();
         assert_eq!(controller, Some(50));
+        live.room
+            .lock()
+            .unwrap()
+            .peers
+            .push(peer(52, Permission::Pending));
+        b.poll(&ctx, &mut m);
+        b.dispatch(&ctx, &mut m, Action::Admit(1));
+        b.poll(&ctx, &mut m);
+        assert_eq!(m.access[1], Access::Watching(Rights::default()));
+        b.dispatch(&ctx, &mut m, Action::Open(Panel::Access(1)));
+        b.dispatch(&ctx, &mut m, Action::Keyboard);
+        b.dispatch(&ctx, &mut m, Action::Apply(1));
+        {
+            let mut room = live.room.lock().unwrap();
+            assert_eq!(room.controller(), Some(50));
+            assert!(!room.peers[1].rights().any());
+            room.remove(52);
+        }
         b.poll(&ctx, &mut m);
         b.dispatch(&ctx, &mut m, Action::Revoke);
         let controller = live.room.lock().unwrap().controller();
@@ -628,6 +652,8 @@ mod tests {
         assert!(track.on && track.gain == 42 && track.source == Source::System);
         b.dispatch(&ctx, &mut m, Action::Stop);
         assert!(live.done() && !b.active() && m.live.is_none());
+        assert!(m.studio.tracks.iter().all(|t| !t.on));
+        assert_eq!(m.studio.tracks[0].gain, 42);
     }
 
     #[test]
@@ -636,10 +662,11 @@ mod tests {
         let mut m = Model::demo();
         let mut b = Bridge::default();
         b.configure(&mut m);
-        b.dispatch(&ctx, &mut m, Action::Watch);
-        m.field = CODE.into();
-        b.dispatch(&ctx, &mut m, Action::Watch);
-        assert!(!m.error.is_empty() && !b.active());
+        m.voice = Some((0, 0));
+        b.dispatch(&ctx, &mut m, Action::Open(Panel::Join));
+        assert!(m.panel.is_none());
+        b.request(&ctx, &mut m, CODE.into());
+        assert!(m.toast.is_some() && !b.active());
         m.act(Action::Go(Page::Watch));
         let (live, mut rx) = Live::new(&ctx, vec![]);
         b.session = Some(Session {
@@ -691,6 +718,7 @@ mod tests {
         let (mut host, mut viewer) = (Bridge::default(), Bridge::default());
         let (mut h, mut v) = (Model::demo(), Model::demo());
         host.configure(&mut h);
+        h.voice = Some((0, 0));
         viewer.configure(&mut v);
         macro_rules! until {
             ($condition:expr) => {{
@@ -724,12 +752,12 @@ mod tests {
         host.dispatch(&ctx, &mut h, Action::Open(Panel::Preview));
         until!(host.ready());
         host.dispatch(&ctx, &mut h, Action::Publish);
-        assert_eq!(h.panel, Some(Panel::Invite));
+        assert_eq!(h.panel, None);
+        assert_eq!(h.page, Page::Call);
         until!(host.invite_ready);
         crate::hub::tests::during_call(host.invitation().unwrap(), |ticket| {
-            viewer.dispatch(&ctx, &mut v, Action::Open(Panel::Join));
-            v.field = ticket;
-            viewer.dispatch(&ctx, &mut v, Action::Watch);
+            v.voice = Some((0, 0));
+            viewer.request(&ctx, &mut v, ticket);
             assert_eq!(v.page, Page::Watch);
             until!(h.access[0] == Access::Pending);
             assert!(!viewer.ready());
@@ -759,6 +787,7 @@ mod tests {
         let mut m = Model::demo();
         let mut b = Bridge::default();
         b.configure(&mut m);
+        m.voice = Some((0, 0));
         b.dispatch(&ctx, &mut m, Action::Open(Panel::Source));
         assert!(!b.targets.is_empty());
         b.dispatch(&ctx, &mut m, Action::Open(Panel::Preview));

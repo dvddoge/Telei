@@ -51,7 +51,46 @@ impl App {
             },
         );
     }
-    fn home(&mut self, ui: &mut Ui, b: Rect) {
+    pub(crate) fn orbit_avatar(
+        &self,
+        ui: &mut Ui,
+        orbit_center: Pos2,
+        radial: Vec2,
+        slim: bool,
+        n: usize,
+        id: u64,
+        name: &str,
+        world: usize,
+        level: f32,
+    ) -> bool {
+        let theta = [3.69, 5.14, 0.17, 1.51, 2.89, 5.82][n];
+        let a = orbit_pos(
+            orbit_center,
+            radial,
+            -0.247,
+            theta + 0.024 * (0.44 * self.clock + n as f32).sin(),
+        );
+        let size = if slim { 31. } else { 41. };
+        let res = hit(
+            ui,
+            center(a.x, a.y, size + 9., size + 9.),
+            ("star", id),
+            name,
+        );
+        let t = hover(&res);
+        let p = ui.painter();
+        gleam(p, a, size, COLORS[world], 0.24 + 0.45 * t);
+        p.circle(
+            a,
+            size * 0.5 + 3. + t * 2.,
+            BG,
+            Stroke::new(1.35f32, alpha(COLORS[world], 0.77)),
+        );
+        self.art.avatar(p, a.x, a.y, size + t * 4., world, level);
+        res.on_hover_text(name).clicked()
+    }
+
+    pub(crate) fn home(&mut self, ui: &mut Ui, b: Rect) {
         let p = ui.painter().clone();
         let (x, y, w) = (b.left(), b.top(), b.width());
         let slim = w < 732.;
@@ -60,7 +99,9 @@ impl App {
         let time = self.clock;
         let room = self.m.voice.unwrap_or((0, 0));
         let featured = room == (0, 0);
-        let crew = if self.m.voice.is_some() {
+        let crew = if self.m.real {
+            Vec::new()
+        } else if self.m.voice.is_some() {
             self.m.members()
         } else {
             vec![1, 2, 3, 4, 5]
@@ -93,29 +134,22 @@ impl App {
             2.71 - time * 0.05,
             alpha(lit, 0.48),
         );
+        if self.m.real {
+            self.online_studio(ui, a, orbit_center, radial);
+            return;
+        }
         for (n, &i) in crew.iter().enumerate() {
-            let theta = [3.69, 5.14, 0.17, 1.51, 2.89, 5.82][n];
-            let a = orbit_pos(
+            if self.orbit_avatar(
+                ui,
                 orbit_center,
                 radial,
-                -0.247,
-                theta + 0.024 * (0.44 * time + n as f32).sin(),
-            );
-            let world = self.m.people[i].avatar;
-            let v = self.levels[i][1];
-            let size = if slim { 31. } else { 41. };
-            let hitbox = center(a.x, a.y, size + 9., size + 9.);
-            let res = hit(ui, hitbox, ("star", i), self.m.name(i));
-            let t = hover(&res);
-            gleam(&p, a, size, COLORS[world], 0.24 + 0.45 * t);
-            p.circle(
-                a,
-                size * 0.5 + 3. + t * 2.,
-                BG,
-                Stroke::new(1.35f32, alpha(COLORS[world], 0.77)),
-            );
-            self.art.avatar(&p, a.x, a.y, size + t * 4., world, v);
-            if res.on_hover_text(self.m.name(i)).clicked() {
+                slim,
+                n,
+                i as u64,
+                self.m.name(i),
+                self.m.people[i].avatar,
+                self.levels[i][1],
+            ) {
                 self.act(Action::Go(Page::Profile(i)))
             }
         }
@@ -174,19 +208,7 @@ impl App {
         }
         let top = a.bottom() + 42.;
         let sw = if slim { w } else { w * 0.527 };
-        title(
-            &p,
-            x,
-            top,
-            sw,
-            if self.m.real {
-                "Assistir por convite"
-            } else {
-                "Transmitindo agora"
-            },
-            23.,
-            FG,
-        );
+        title(&p, x, top, sw, "Transmitindo agora", 23., FG);
         let stream = r(x, top + 30., sw, if slim { 185. } else { 227. });
         self.stream(&p, stream, 2);
         let footer = r(x, stream.bottom() - 54., sw, 54.);
@@ -520,39 +542,7 @@ impl App {
         ) {
             self.act(Action::Open(Panel::Add))
         }
-        let tab = |ui: &mut Ui, i: usize, count: usize, txt: &str| {
-            let a = r(x + i as f32 * 120., y + 61., 113., 38.);
-            let res = hit(ui, a, ("tab", i), txt);
-            let v = ui.ctx().animate_bool_with_time(
-                res.id.with("on"),
-                self.friend_tab == i,
-                ui.style().animation_time,
-            );
-            let col = mix(DIM, FG, v.max(hover(&res)));
-            text(&p, a.left() + 2., a.center().y, txt, bold(15.), col);
-            tag(
-                &p,
-                center(a.right() - 32., a.center().y, 25., 21.),
-                &count.to_string(),
-                if self.friend_tab == i { IRIS } else { SOFT },
-            );
-            if v > 0.01 {
-                p.rect_filled(
-                    r(a.left(), a.bottom() + 3., (a.width() - 17.) * v, 2.5),
-                    2,
-                    IRIS,
-                );
-            }
-            res.clicked()
-        };
-        let one = tab(ui, 0, total, "Todos");
-        let two = tab(ui, 1, online, "Online");
-        if one {
-            self.friend_tab = 0
-        }
-        if two {
-            self.friend_tab = 1
-        }
+        friend_tabs(ui, x, y + 61., total, online, &mut self.friend_tab);
         if self.friend_tab == 1 {
             ids.retain(|&i| i != 5)
         }
@@ -1025,6 +1015,29 @@ impl App {
             y += 65.;
         }
     }
+    pub(crate) fn community_scene(&mut self, p: &Painter, main: Rect) {
+        let w = main.width();
+        let x = main.left();
+        let slim = w <= 795.;
+        self.sky
+            .scene(p, main, 0, 19., Scene::Planet, [0.8, 1.14], 0.95);
+        gradient(p, main, 19., rgb(0x180f31), CLEAR, true);
+        let at = pos2(main.left() + w * 0.758, main.center().y + 7.);
+        route(
+            p,
+            r(
+                x + w * 0.417,
+                main.top() + 8.,
+                w * 0.53,
+                main.height() - 30.,
+            ),
+            self.clock,
+            IRIS,
+        );
+        satellite(p, at, if slim { 169. } else { 235. }, self.clock, IRIS);
+        card(p, main, 19, CLEAR, alpha(IRIS, 0.38));
+    }
+
     fn explore(&mut self, ui: &mut Ui, b: Rect) {
         let p = ui.painter().clone();
         let w = b.width();
@@ -1044,23 +1057,7 @@ impl App {
             self.act(Action::Open(Panel::NewGroup))
         }
         let main = r(x, y + 70., w, if slim { 176. } else { 215. });
-        self.sky
-            .scene(&p, main, 0, 19., Scene::Planet, [0.8, 1.14], 0.95);
-        gradient(&p, main, 19., rgb(0x180f31), CLEAR, true);
-        let at = pos2(main.left() + w * 0.758, main.center().y + 7.);
-        route(
-            &p,
-            r(
-                x + w * 0.417,
-                main.top() + 8.,
-                w * 0.53,
-                main.height() - 30.,
-            ),
-            self.clock,
-            IRIS,
-        );
-        satellite(&p, at, if slim { 169. } else { 235. }, self.clock, IRIS);
-        card(&p, main, 19, CLEAR, alpha(IRIS, 0.38));
+        self.community_scene(&p, main);
         let y = main.center().y;
         solid(&p, x + 45., y - 47., ic::PLANET, 37., IRIS);
         title(&p, x + 75., y - 47., w / 2., "Órbita", 31., FG);
@@ -1169,7 +1166,7 @@ impl App {
             }
         }
     }
-    fn settings(&mut self, ui: &mut Ui, b: Rect) {
+    pub(crate) fn preferences_header(&mut self, ui: &mut Ui, b: Rect) {
         let p = ui.painter().clone();
         let w = b.width();
         let x = b.left();
@@ -1188,7 +1185,11 @@ impl App {
         }
         y += 66.;
         let a = r(x, y, w, 128.);
-        let i = self.m.people[0].avatar;
+        let i = if self.m.real {
+            self.online.identity().1
+        } else {
+            self.m.people[0].avatar
+        };
         let c = COLORS[i];
         self.sky
             .scene(&p, a, i, 18., Scene::Planet, [0.71, 1.6], 1.23);
@@ -1199,8 +1200,20 @@ impl App {
         card(&p, a, 18, CLEAR, alpha(c, 0.43));
         let at = pos2(x + 69., y + 63.);
         orbit(&p, at, vec2(58., 37.), -0.43, self.clock * 0.22, c);
-        self.floating(&p, at, 117., 0);
+        self.sky.paint(
+            &p,
+            center(at.x, at.y, 117., 117.),
+            i,
+            0.,
+            0.,
+            self.levels[0],
+            [0., 1., 0., 2.],
+        );
         eyebrow(&p, x + 142., y + 45., "MEU PERFIL", c);
+        if self.m.real {
+            self.online_profile_banner(ui, a);
+            return;
+        }
         title(&p, x + 141., y + 78., w - 326., self.m.name(0), 26., FG);
         if btn(
             ui,
@@ -1212,7 +1225,14 @@ impl App {
         ) {
             self.act(Action::Open(Panel::Edit))
         }
-        y += 149.;
+    }
+
+    fn settings(&mut self, ui: &mut Ui, b: Rect) {
+        self.preferences_header(ui, b);
+        let p = ui.painter().clone();
+        let w = b.width();
+        let x = b.left();
+        let mut y = b.top() + 215.;
         for (k, (title, detail, sym, action)) in [
             (
                 "Movimento reduzido",
@@ -1529,5 +1549,49 @@ impl App {
             edit.request_focus();
             self.act(Action::Send(t))
         }
+    }
+}
+
+pub(crate) fn friend_tabs(
+    ui: &mut Ui,
+    x: f32,
+    y: f32,
+    total: usize,
+    online: usize,
+    selected: &mut usize,
+) {
+    let p = ui.painter().clone();
+    let tab = |ui: &mut Ui, i: usize, count: usize, txt: &str| {
+        let a = r(x + i as f32 * 120., y, 113., 38.);
+        let res = hit(ui, a, ("tab", i), txt);
+        let v = ui.ctx().animate_bool_with_time(
+            res.id.with("on"),
+            *selected == i,
+            ui.style().animation_time,
+        );
+        let col = mix(DIM, FG, v.max(hover(&res)));
+        text(&p, a.left() + 2., a.center().y, txt, bold(15.), col);
+        tag(
+            &p,
+            center(a.right() - 32., a.center().y, 25., 21.),
+            &count.to_string(),
+            if *selected == i { IRIS } else { SOFT },
+        );
+        if v > 0.01 {
+            p.rect_filled(
+                r(a.left(), a.bottom() + 3., (a.width() - 17.) * v, 2.5),
+                2,
+                IRIS,
+            );
+        }
+        res.clicked()
+    };
+    let one = tab(ui, 0, total, "Todos");
+    let two = tab(ui, 1, online, "Online");
+    if one {
+        *selected = 0
+    }
+    if two {
+        *selected = 1
     }
 }

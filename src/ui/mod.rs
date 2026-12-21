@@ -210,11 +210,9 @@ impl Studio {
             self.tracks = l.tracks.lock().unwrap().clone();
             let room = l.room.lock().unwrap();
             if self.dialog.is_none()
-                && room.controller().is_none()
-                && room
-                    .peers
-                    .iter()
-                    .any(|p| p.status() == Access::Pending || p.request)
+                && room.peers.iter().any(|p| {
+                    p.status() == Access::Pending || (p.request && room.controller().is_none())
+                })
             {
                 self.dialog = Some(Dialog::People);
                 ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(

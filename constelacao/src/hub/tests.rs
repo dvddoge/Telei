@@ -40,7 +40,7 @@ fn view(c: &mut Client, predicate: impl Fn(&View) -> bool) -> View {
 }
 
 /// Keep the social call active while the bridge establishes an independent
-/// video session. Only synthetic PCM travels over the voice transport.
+/// video session. Only scoped screen availability and synthetic PCM travel over the call.
 pub(crate) fn during_call(ticket: String, watch: impl FnOnce(String)) {
     let dir = Temp::create();
     let mut server = Server::open(dir.0.clone()).unwrap();
@@ -62,40 +62,139 @@ pub(crate) fn during_call(ticket: String, watch: impl FnOnce(String)) {
     view(&mut guest, |v| v.incoming == [a]);
     guest.send(Command::Accept(a)).unwrap();
     view(&mut host, |v| v.friends == [b]);
-    for (client, peer) in [(&host, b), (&guest, a)] {
-        client
-            .send(Command::Chat(Chat::Read(Room::Direct(peer))))
-            .unwrap();
-        client
-            .send(Command::Chat(Chat::Join(Room::Direct(peer))))
-            .unwrap();
+    host.send(Command::Chat(Chat::CreateGroup("Órbita".into())))
+        .unwrap();
+    let g = view(&mut host, |v| !v.chat.groups.is_empty())
+        .chat
+        .groups
+        .remove(0);
+    let room = Room::Channel(g.channels[0].0);
+    host.send(Command::Chat(Chat::AddMember(g.id, b))).unwrap();
+    view(&mut guest, |v| !v.chat.groups.is_empty());
+    for client in [&host, &guest] {
+        client.send(Command::Chat(Chat::Join(room))).unwrap();
     }
     let call = view(&mut host, |v| v.chat.calls.len() == 2);
-    host.send(Command::Chat(Chat::Invite(Room::Direct(b), ticket)))
-        .unwrap();
-    let inbox = view(&mut guest, |v| {
-        v.chat.messages.iter().any(|m| m.invite.is_some())
+    let after = view(&mut guest, |v| v.chat.calls.len() == 2);
+    assert!(after.chat.messages.is_empty());
+    let generation = call.chat.speakers[&a];
+    let bus = guest.audio();
+    let announce = |s| {
+        host.audio()
+            .send(comms::stage::packet(generation, false, s).unwrap())
+    };
+    let received = wait(|| {
+        announce(Some(ticket.as_str()));
+        bus.stage.snapshot(a, generation).1
     });
-    let received = inbox
-        .chat
-        .messages
-        .into_iter()
-        .find(|m| m.from == a && m.room == Room::Direct(a))
-        .unwrap();
-    watch(received.invite.unwrap());
-    host.send(Command::Chat(Chat::RevokeInvites)).unwrap();
-    let after = view(&mut guest, |v| {
-        v.chat.messages.is_empty() && v.chat.calls.len() == 2
+    assert_eq!(ticket, received);
+    watch(received);
+    wait(|| {
+        announce(None);
+        bus.stage.snapshot(a, generation).1.is_none().then_some(())
     });
+    host.audio().discard_pending();
+    guest.audio().discard_pending();
     // Voice still flows in both directions after ending screen sharing.
     for (sender, receiver, id, profile) in [(&guest, &host, b, &after), (&host, &guest, a, &call)] {
         let packet = profile.chat.test_packet(id);
         let (author, bytes) = wait(|| {
             sender.audio().send(packet.clone());
-            receiver.audio().recv()
+            receiver
+                .audio()
+                .recv()
+                .filter(|(_, p)| p.len() == packet.len())
         });
         assert_eq!((author, bytes), (id, packet));
     }
+}
+
+#[test]
+fn group_removal_stops_messages_and_audio_on_the_wire() {
+    let dir = Temp::create();
+    let mut server = Server::open(dir.0.clone()).unwrap();
+    let code = wait(|| server.poll()).unwrap();
+    let open = |name: &str| {
+        let mut c = Client::open(
+            dir.0.clone(),
+            code.clone(),
+            name.into(),
+            Some((name.into(), 0)),
+        )
+        .unwrap();
+        let id = view(&mut c, |_| true).me;
+        (c, id)
+    };
+    let (mut host, a) = open("Ana");
+    let (mut remaining, b) = open("Bruno");
+    let (mut removed, c) = open("Caio");
+    for (user, id) in [(&mut remaining, b), (&mut removed, c)] {
+        host.send(Command::Request(id)).unwrap();
+        view(user, |v| v.incoming.contains(&a));
+        user.send(Command::Accept(a)).unwrap();
+        view(&mut host, |v| v.friends.contains(&id));
+    }
+    let chat = |user: &Client, cmd| user.send(Command::Chat(cmd)).unwrap();
+    chat(&host, Chat::CreateGroup("Teste".into()));
+    let group = view(&mut host, |v| !v.chat.groups.is_empty())
+        .chat
+        .groups
+        .remove(0);
+    let room = Room::Channel(group.channels[0].0);
+    for id in [b, c] {
+        chat(&host, Chat::AddMember(group.id, id));
+    }
+    for client in [&mut remaining, &mut removed] {
+        view(client, |v| !v.chat.groups.is_empty());
+    }
+    for client in [&host, &remaining, &removed] {
+        chat(client, Chat::Read(room));
+        chat(client, Chat::Join(room));
+    }
+    chat(&host, Chat::Send(room, "antes".into()));
+    let full = |v: &View| v.chat.calls.len() == 3 && v.chat.messages.len() == 1;
+    let packet = view(&mut host, full).chat.test_packet(a);
+    let old = view(&mut removed, full).chat.test_packet(c);
+    view(&mut remaining, full);
+    for client in [&remaining, &removed] {
+        let received = wait(|| {
+            host.audio().send(packet.clone());
+            client.audio().recv()
+        });
+        assert_eq!(received, (a, packet.clone()));
+    }
+    chat(&host, Chat::RemoveMember(group.id, c));
+    let after = view(&mut removed, |v| v.chat.groups.is_empty());
+    assert!(after.chat.calls.is_empty() && after.chat.messages.is_empty());
+    let mut fresh = packet;
+    fresh[8] = 42;
+    chat(&host, Chat::Send(room, "depois".into()));
+    view(&mut remaining, |v| {
+        v.chat.calls.len() == 2 && v.chat.messages.iter().any(|m| m.text == "depois")
+    });
+    // Force a new snapshot, independent of whether the removed user's chat changed.
+    host.send(Command::Away(true)).unwrap();
+    let after = view(&mut removed, |v| {
+        v.users
+            .iter()
+            .any(|u| u.id == a && u.presence == Presence::Away)
+    });
+    assert!(after.chat.unread.is_empty() && after.chat.messages.is_empty());
+    let mut delivered = false;
+    for _ in 0..20 {
+        host.audio().send(fresh.clone());
+        removed.audio().send(old.clone());
+        thread::sleep(Duration::from_millis(20));
+        while let Some((sender, bytes)) = remaining.audio().recv() {
+            assert_eq!(sender, a);
+            delivered |= bytes == fresh;
+        }
+        while let Some((_, bytes)) = removed.audio().recv() {
+            assert_ne!(bytes, fresh);
+        }
+        assert!(host.audio().recv().is_none());
+    }
+    assert!(delivered);
 }
 
 #[test]
