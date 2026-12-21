@@ -7,6 +7,7 @@ mod comms;
 mod demo;
 mod hub;
 mod illustration;
+mod local;
 mod model;
 mod motion;
 mod online;
@@ -41,6 +42,7 @@ struct App {
     m: Model,
     bridge: bridge::Bridge,
     online: online::Online,
+    local: Option<local::Local>,
     cmd: Option<Action>,
     sky: sky::Sky,
     art: Art,
@@ -85,6 +87,10 @@ impl App {
             m.act(Action::Go(Page::Home))
         }
         let sky = sky::Sky::new(cc.wgpu_render_state.as_ref().unwrap());
+        let local = local::Local::open(&mut m);
+        if m.reduced {
+            ctx.style_mut(|s| s.animation_time = 0.);
+        }
         let art = Art::load(ctx);
         let dialogue = Arc::new(audio::Dialogue::new());
         let sound = audio::Sound::start(dialogue.clone(), true);
@@ -92,6 +98,7 @@ impl App {
             motion: Default::default(),
             m,
             bridge,
+            local,
             online: Default::default(),
             sky,
             art,
@@ -272,6 +279,9 @@ impl App {
         if self.m.real {
             self.online.sync(&mut self.m, &mut self.bridge);
         }
+        if let Some(local) = &mut self.local {
+            local.update(&mut self.m, !self.bridge.failure.is_empty());
+        }
         if !self.m.paused && !self.m.reduced {
             self.clock += (now - self.previous).min(0.08) as f32;
         }
@@ -355,6 +365,11 @@ impl App {
     }
 }
 impl eframe::App for App {
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        if let Some(local) = &mut self.local {
+            local.finish(&self.m);
+        }
+    }
     fn raw_input_hook(&mut self, _: &Context, raw: &mut RawInput) {
         if let Some(rev) = &self.review {
             rev.input(raw)
