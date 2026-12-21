@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, TransportAddr,
-    endpoint::{Connection, RecvStream, SendStream, presets},
+    endpoint::{Connection, ConnectionError, RecvStream, SendStream, presets},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -220,15 +220,18 @@ async fn serve(
     let (access, mut permission) = watch::channel(Access::Pending);
     {
         let mut room = l.room.lock().unwrap();
-        ensure!(!l.done() && room.peers.len() < 6);
-        room.peers.push(Peer {
-            id,
-            name,
-            fingerprint: fingerprint(c.remote_id()),
-            link: quality(c),
-            access,
-            request: false,
-        });
+        ensure!(!l.done());
+        room.admit_request(
+            c.remote_id(),
+            Peer {
+                id,
+                name,
+                fingerprint: fingerprint(c.remote_id()),
+                link: quality(c),
+                access,
+                request: false,
+            },
+        )?;
     }
     write(&mut tx, &Access::Pending).await?;
     tokio::select! {
@@ -304,6 +307,7 @@ async fn send_video(c: &Connection, l: &Live) -> Result<()> {
         let (idr, data) = match frames.recv().await {
             Ok(frame) => frame,
             Err(broadcast::error::RecvError::Lagged(_)) => {
+                l.congested.store(true, Relaxed);
                 if let Some(mut s) = current.take() {
                     let _ = s.reset(1u32.into());
                 }
@@ -328,6 +332,7 @@ async fn send_video(c: &Connection, l: &Live) -> Result<()> {
         match sent {
             Ok(done) => done?,
             Err(_) => {
+                l.congested.store(true, Relaxed);
                 let _ = s.reset(1u32.into());
                 current = None;
                 l.refresh.store(true, Release);
@@ -345,14 +350,62 @@ async fn guest(
     mut commands: mpsc::Receiver<Command>,
 ) -> Result<()> {
     *l.fingerprint.lock().unwrap() = fingerprint(ep.id());
-    let c = timeout(Duration::from_secs(20), ep.connect(t.addr, ALPN))
-        .await
-        .context("Sala indisponível. Confira o convite e a rede.")??;
+    let mut playing = false;
+    const RETRIES: usize = 3;
+    for attempt in 0..=RETRIES {
+        if attempt > 0 {
+            *l.link.lock().unwrap() = format!("Reconectando… {attempt}/{RETRIES}");
+            l.warn("Conexão perdida. O anfitrião precisa aprovar sua entrada novamente.".into());
+            tokio::time::sleep(Duration::from_secs(1 << (attempt - 1))).await;
+        }
+        let c = match timeout(Duration::from_secs(20), ep.connect(t.addr.clone(), ALPN)).await {
+            Ok(Ok(c)) => c,
+            _ if attempt > 0 && attempt < RETRIES => continue,
+            _ => bail!("Sala indisponível. Confira o convite e a rede."),
+        };
+        let result = watch_guest(&c, &l, &t, &name, &mut commands, &mut playing).await;
+        let was_approved = matches!(
+            *l.status.lock().unwrap(),
+            Access::Allowed(_) | Access::ViewOnly
+        );
+        clear_guest(&l, &mut commands);
+        // Never retry a refusal, explicit removal, invalid stream or normal shutdown.
+        let transient = matches!(
+            c.close_reason(),
+            Some(ConnectionError::TimedOut | ConnectionError::Reset)
+        ) || result
+            .as_ref()
+            .is_err_and(|e| e.is::<tokio::time::error::Elapsed>());
+        if !was_approved || !transient || l.done() || attempt == RETRIES {
+            return result;
+        }
+        c.close(0u32.into(), b"reconnect");
+    }
+    unreachable!()
+}
+
+fn clear_guest(l: &Live, commands: &mut mpsc::Receiver<Command>) {
+    *l.status.lock().unwrap() = Access::Pending;
+    *l.audio.lock().unwrap() = Default::default();
+    *l.frame.lock().unwrap() = None;
+    l.stats.lock().unwrap().clear();
+    while commands.try_recv().is_ok() {}
+}
+
+async fn watch_guest(
+    c: &Connection,
+    l: &Arc<Live>,
+    t: &Ticket,
+    name: &str,
+    commands: &mut mpsc::Receiver<Command>,
+    playing: &mut bool,
+) -> Result<()> {
     let (mut tx, mut rx) = c.open_bi().await?;
     write(&mut tx, &(t.secret, name)).await?;
-    let _: Access = timeout(Duration::from_secs(10), read(&mut rx))
+    let initial: Access = timeout(Duration::from_secs(10), read(&mut rx))
         .await?
         .context("Convite recusado ou sala cheia")?;
+    ensure!(initial == Access::Pending, "Resposta inválida da sala");
     *l.link.lock().unwrap() = "Aguardando aprovação".into();
     let approval: Access = read(&mut rx)
         .await
@@ -368,8 +421,10 @@ async fn guest(
     ));
     let f: Format = read(&mut rx).await?;
     f.validate()?;
+    while commands.try_recv().is_ok() {}
     *l.status.lock().unwrap() = approval;
-    if !crate::LOCAL_TEST {
+    if !crate::LOCAL_TEST && !*playing {
+        *playing = true;
         let play = l.clone();
         thread::spawn(move || {
             if let Err(e) = audio::play(play.clone()) {
@@ -401,48 +456,63 @@ async fn guest(
     };
     let stats = async {
         while !l.done() {
-            *l.link.lock().unwrap() = quality(&c);
+            *l.link.lock().unwrap() = quality(c);
             tokio::time::sleep(Duration::from_millis(600)).await;
         }
         Ok(())
     };
-    tokio::select! {r=updates=>r,r=control=>r,r=receive=>r,r=stats=>r,r=receive_video(&c,&l,f)=>r}
+    tokio::select! {r=updates=>r,r=control=>r,r=receive=>r,r=stats=>r,r=receive_video(c,l,f)=>r}
 }
 async fn receive_video(c: &Connection, l: &Arc<Live>, f: Format) -> Result<()> {
     let (send, mut recv) = mpsc::channel::<Vec<u8>>(3);
-    let show = l.clone();
+    // Per-connection channel. A decoder finishing after a disconnect cannot
+    // replace a new session's frame or stop the next connection.
+    let (output, mut decoded) = mpsc::channel::<Result<Vec<u8>>>(1);
     thread::spawn(move || {
         let run = || -> Result<()> {
             let _media = Media::start()?;
             let mut dec = Codec::new(f, false)?;
-            let mut epoch = Instant::now();
-            let mut count = 0;
             while let Some(bytes) = recv.blocking_recv() {
-                if show.done() {
+                if let Some(rgba) = dec.decompress(&bytes)?
+                    && output.blocking_send(Ok(rgba)).is_err()
+                {
                     break;
-                }
-                if let Some(rgba) = dec.decompress(&bytes)? {
-                    show.show(f.w, f.h, &rgba);
-                    count += 1;
-                    if epoch.elapsed() >= Duration::from_secs(1) {
-                        *show.stats.lock().unwrap() = format!(
-                            "{} × {}   ·   {:.0} fps",
-                            f.w,
-                            f.h,
-                            count as f32 / epoch.elapsed().as_secs_f32()
-                        );
-                        epoch = Instant::now();
-                        count = 0;
-                    }
                 }
             }
             Ok(())
         };
         let mut run = run;
         if let Err(e) = run() {
-            show.fail(format!("Decodificação · {e:#}"));
+            let _ = output.blocking_send(Err(e.context("Decodificação")));
         }
     });
+    let display = async {
+        let mut epoch = Instant::now();
+        let mut count = 0;
+        while !l.done() {
+            // Even static sources send a keyframe every second.
+            let rgba = timeout(Duration::from_secs(10), decoded.recv())
+                .await
+                .context("Sem vídeo do anfitrião")?
+                .context("Decodificador encerrado")??;
+            l.show(f.w, f.h, &rgba);
+            count += 1;
+            if epoch.elapsed() >= Duration::from_secs(1) {
+                *l.stats.lock().unwrap() = format!(
+                    "{} × {}   ·   {:.0} fps",
+                    f.w,
+                    f.h,
+                    count as f32 / epoch.elapsed().as_secs_f32()
+                );
+                epoch = Instant::now();
+                count = 0;
+            }
+        }
+        Ok(())
+    };
+    tokio::select! {r=display=>r, r=read_video(c,l,send)=>r}
+}
+async fn read_video(c: &Connection, l: &Live, send: mpsc::Sender<Vec<u8>>) -> Result<()> {
     while !l.done() {
         let mut s = c.accept_uni().await?;
         let mut size = [0; 4];

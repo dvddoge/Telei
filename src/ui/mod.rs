@@ -187,6 +187,18 @@ impl Studio {
         if let Some(msg) = l.notice.lock().unwrap().take() {
             self.notify(msg);
         }
+        if self.page == Page::Watch && *l.status.lock().unwrap() == Access::Pending {
+            self.texture = None;
+            self.control = false;
+            self.asked = None;
+            self.modifiers = Default::default();
+            self.prev = Default::default();
+            if self.full {
+                self.full = false;
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            }
+            return;
+        }
         if let Some(frame) = l.frame.lock().unwrap().take() {
             if let Some(t) = self.texture.as_mut() {
                 t.set(frame, TextureOptions::LINEAR);
@@ -247,13 +259,7 @@ impl Studio {
             let r = center(x, 36., 132., 59.);
             let b = hit(ui, r, label, label);
             let active = self.page == page;
-            let tint = if active {
-                WHITE
-            } else if b.hovered() {
-                WHITE
-            } else {
-                SOFT
-            };
+            let tint = if active || b.hovered() { WHITE } else { SOFT };
             let x0 = x - if i == 0 { 55. } else { 43. };
             glyph(
                 &p,

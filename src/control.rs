@@ -218,14 +218,12 @@ pub fn virtual_key(k: eframe::egui::Key) -> Option<u16> {
             let s = k.name();
             if s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric() {
                 s.as_bytes()[0].to_ascii_uppercase() as u16
-            } else if let Some(n) = s
-                .strip_prefix('F')
-                .and_then(|s| s.parse::<u16>().ok())
-                .filter(|n| *n <= 12 && *n != 8)
-            {
-                111 + n
             } else {
-                return None;
+                let n = s
+                    .strip_prefix('F')
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .filter(|n| *n <= 12 && *n != 8)?;
+                111 + n
             }
         }
     })

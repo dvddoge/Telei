@@ -148,3 +148,97 @@ fn bogus_dimensions() {
         );
     }
 }
+
+#[test]
+fn stalled_video_requires_new_approval_and_drops_control() -> anyhow::Result<()> {
+    use super::{
+        codec::{self, Codec, Media},
+        net,
+    };
+    let _media = Media::start()?;
+    let f = Format {
+        w: 640,
+        h: 360,
+        fps: 30,
+        mbps: 4,
+    };
+    let mut encoder = Codec::new(f, true)?;
+    let pixels = [12, 35, 90, 255].repeat((f.w * f.h) as usize);
+    let mut frames = Vec::new();
+    for i in 0..8 {
+        for bytes in encoder.compress(&pixels, i == 0)? {
+            frames.push((codec::is_idr(&bytes), bytes::Bytes::from(bytes)));
+        }
+    }
+    assert!(frames.iter().any(|(idr, _)| *idr));
+    let ctx = egui::Context::default();
+    // Real QUIC transport, synthetic frames. No desktop, microphone or OS input.
+    let (host, _) = Live::new(&ctx, vec![]);
+    net::run(host.clone(), net::Role::Host(None, f));
+    until(|| !host.invite.lock().unwrap().is_empty(), &[&host]);
+    let viewer = Live::join(&ctx, &host.invite.lock().unwrap(), "Teste".into())?;
+    let active = [&*host, &*viewer];
+    let peer = || {
+        until(|| host.room.lock().unwrap().peers.len() == 1, &active);
+        let room = host.room.lock().unwrap();
+        assert_eq!(room.peers[0].status(), Access::Pending);
+        assert!(room.controller().is_none());
+        room.peers[0].id
+    };
+    let approve = |id| {
+        host.room
+            .lock()
+            .unwrap()
+            .decide(id, Access::Allowed(Grant::default()));
+        until(|| host.video.receiver_count() == 1, &active);
+        for frame in &frames {
+            host.video.send(frame.clone()).unwrap();
+            thread::sleep(Duration::from_millis(34));
+        }
+        until(|| viewer.frame.lock().unwrap().is_some(), &active);
+    };
+    let first = peer();
+    approve(first);
+    host.sound.send(bytes::Bytes::from_static(&[0; 964]))?;
+    until(|| viewer.audio.lock().unwrap().received(), &active);
+    host.room.lock().unwrap().decide(
+        first,
+        Access::Allowed(Grant {
+            mouse: true,
+            ..Default::default()
+        }),
+    );
+    until(
+        || matches!(*viewer.status.lock().unwrap(), Access::Allowed(g) if g.mouse),
+        &active,
+    );
+
+    // No further frames arrive despite the open control stream.
+    until(
+        || *viewer.status.lock().unwrap() == Access::Pending,
+        &active,
+    );
+    until(
+        || {
+            host.room
+                .lock()
+                .unwrap()
+                .peers
+                .iter()
+                .all(|p| p.id != first)
+        },
+        &active,
+    );
+    let second = peer();
+    assert_ne!(first, second);
+    assert!(viewer.frame.lock().unwrap().is_none());
+    assert!(!viewer.audio.lock().unwrap().received());
+    assert_eq!(host.video.receiver_count(), 0);
+    assert_eq!(*viewer.status.lock().unwrap(), Access::Pending);
+    approve(second);
+    assert!(matches!(*viewer.status.lock().unwrap(), Access::Allowed(g) if !g.any()));
+    host.room.lock().unwrap().decide(second, Access::Denied);
+    until(|| viewer.done(), &[&host]);
+    host.end();
+    Ok(())
+}

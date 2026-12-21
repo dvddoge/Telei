@@ -55,8 +55,10 @@ pub fn typeface(ctx: &Context) {
         }
     }
     ctx.set_fonts(fonts);
-    let mut style = Style::default();
-    style.visuals = Visuals::dark();
+    let mut style = Style {
+        visuals: Visuals::dark(),
+        ..Default::default()
+    };
     style.visuals.panel_fill = BG;
     style.visuals.window_fill = PANEL;
     style.visuals.override_text_color = Some(WHITE);

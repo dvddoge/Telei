@@ -55,8 +55,20 @@ pub struct Room {
     pub device: Device,
     epoch: u64,
     view_only: bool,
+    // Match the full endpoint ID, never the abbreviated code shown by the UI.
+    endpoints: std::collections::HashMap<iroh::EndpointId, u64>,
 }
 impl Room {
+    pub(crate) fn admit_request(&mut self, endpoint: iroh::EndpointId, peer: Peer) -> Result<()> {
+        // A half-open connection might still occupy a slot after a network change.
+        if let Some(&old) = self.endpoints.get(&endpoint) {
+            self.remove(old);
+        }
+        ensure!(self.peers.len() < 6, "Sala cheia");
+        self.endpoints.insert(endpoint, peer.id);
+        self.peers.push(peer);
+        Ok(())
+    }
     pub fn controller(&self) -> Option<u64> {
         self.peers.iter().find(|p| p.rights().any()).map(|p| p.id)
     }
@@ -93,6 +105,7 @@ impl Room {
             self.device.release();
         }
         self.peers.retain(|p| p.id != id);
+        self.endpoints.retain(|_, v| *v != id);
     }
     pub fn revoke(&mut self) -> bool {
         if let Some(id) = self.controller() {
@@ -131,6 +144,7 @@ pub struct Live {
     pub sound: broadcast::Sender<Bytes>,
     pub video: broadcast::Sender<(bool, Bytes)>,
     pub refresh: AtomicBool,
+    pub(crate) congested: AtomicBool,
     pub audio: Mutex<audio::Buffer>,
     pub volume: AtomicU8,
     pub commands: mpsc::Sender<Command>,
@@ -157,6 +171,7 @@ impl Live {
                 frame: Default::default(),
                 stats: Default::default(),
                 refresh: true.into(),
+                congested: false.into(),
                 sound: broadcast::channel(10).0,
                 video: broadcast::channel(5).0,
                 audio: Default::default(),
@@ -178,6 +193,7 @@ impl Live {
         let mut room = self.room.lock().unwrap();
         room.revoke();
         room.peers.clear();
+        room.endpoints.clear();
         self.ctx.request_repaint();
     }
     pub fn fail(&self, err: impl ToString) {
@@ -259,11 +275,72 @@ impl Live {
         Ok(live)
     }
 }
+// All viewers share an encoder. Downshift on sustained backpressure from any
+// route, and probe upward slowly after eight stable one-second intervals.
+struct Bitrate {
+    ceiling: u32,
+    target: u32,
+    stable: u8,
+    slow: u8,
+}
+impl Bitrate {
+    fn new(ceiling: u32) -> Self {
+        Self {
+            ceiling,
+            target: ceiling,
+            stable: 0,
+            slow: 0,
+        }
+    }
+
+    fn sample(&mut self, congested: bool) -> bool {
+        let before = self.target;
+        if congested {
+            self.stable = 0;
+            self.slow += 1;
+            if self.slow == 2 {
+                self.slow = 0;
+                self.target = (self.target * 3 / 4).max(1);
+            }
+        } else {
+            self.slow = 0;
+            self.stable += 1;
+            if self.stable == 8 {
+                self.stable = 0;
+                self.target = (self.target + (self.ceiling / 10).max(1)).min(self.ceiling);
+            }
+        }
+        self.target != before
+    }
+}
+
+#[test]
+fn bitrate_bounds_and_recovery_over_a_long_session() {
+    for limit in [1, 4, 18, 50, 60] {
+        let mut rate = Bitrate::new(limit);
+        assert!(!rate.sample(true));
+        assert!(!rate.sample(false));
+        for _ in 0..60 {
+            rate.sample(true);
+        }
+        assert_eq!(rate.target, 1);
+        for _ in 0..7 {
+            assert!(!rate.sample(false));
+        }
+        assert_eq!(rate.sample(false), limit > 1);
+        for _ in 0..86_400 {
+            rate.sample(false);
+        }
+        assert_eq!(rate.target, limit);
+    }
+}
+
 fn produce(l: &Live, screen: Target, f: Format) -> Result<()> {
     let _media = Media::start()?;
     f.validate()?;
     let mut cap = Capture::new(screen.clone()).context("Captura do Windows")?;
     let mut encoder = None;
+    let mut rate = Bitrate::new(f.mbps);
     let mut frame = Vec::new();
     let (w, h) = (f.w, f.h);
     let mut last = Instant::now();
@@ -299,7 +376,7 @@ fn produce(l: &Live, screen: Target, f: Format) -> Result<()> {
                 let (pw, ph) = (w as usize / step, h as usize / step);
                 let mut rgba = Vec::with_capacity(pw * ph * 4);
                 for row in frame.chunks_exact(w as usize * 4).step_by(step).take(ph) {
-                    for p in row.chunks_exact(4).step_by(step).take(pw) {
+                    for p in row.as_chunks::<4>().0.iter().step_by(step).take(pw) {
                         rgba.extend([p[2], p[1], p[0], 255]);
                     }
                 }
@@ -323,11 +400,23 @@ fn produce(l: &Live, screen: Target, f: Format) -> Result<()> {
         if stats.elapsed() >= Duration::from_secs(1) {
             screen.check()?;
             let seconds = stats.elapsed().as_secs_f32();
+            let congested = l.congested.swap(false, Relaxed);
+            if watching && rate.sample(congested) {
+                // A new transform guarantees the requested rate even when the
+                // driver lacks live reconfiguration. Restart on a fresh GOP.
+                let format = Format {
+                    mbps: rate.target,
+                    ..f
+                };
+                encoder = Some(Codec::new(format, true).context("Ajuste de bitrate H.264")?);
+                l.refresh.store(true, Release);
+            }
             *l.stats.lock().unwrap() = if watching {
                 format!(
-                    "{:.0} fps   ·   {:.1} Mb/s",
+                    "{:.0} fps   ·   {:.1} Mb/s   ·   alvo {} Mb/s",
                     frames as f32 / seconds,
-                    bytes as f32 * 8e-6 / seconds
+                    bytes as f32 * 8e-6 / seconds,
+                    rate.target
                 )
             } else {
                 String::new()

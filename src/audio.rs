@@ -150,13 +150,19 @@ fn capture(source: &Source, q: Arc<Mutex<VecDeque<f32>>>, stop: &AtomicBool) -> 
                 break;
             }
             let mut q = q.lock().unwrap();
-            q.extend(bytes[..got as usize * 8].chunks_exact(4).map(|v| {
-                if info.flags.silent {
-                    0.
-                } else {
-                    f32::from_le_bytes(v.try_into().unwrap())
-                }
-            }));
+            q.extend(
+                bytes[..got as usize * 8]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&v| {
+                        if info.flags.silent {
+                            0.
+                        } else {
+                            f32::from_le_bytes(v)
+                        }
+                    }),
+            );
             let extra = q.len().saturating_sub(SAMPLES * 4);
             q.drain(..extra);
         }
@@ -223,7 +229,7 @@ pub fn mixer(live: Arc<Live>) {
         }
         drop(tracks);
         if !taps.is_empty() && live.sound.receiver_count() > 0 {
-            for part in mix.chunks_exact(SAMPLES / 2) {
+            for part in mix.as_chunks::<{ SAMPLES / 2 }>().0 {
                 let mut packet = Vec::with_capacity(964);
                 packet.extend(seq.to_le_bytes());
                 seq = seq.wrapping_add(1);
@@ -306,7 +312,7 @@ pub fn play(live: Arc<Live>) -> Result<()> {
         }
         drop(audio);
         let gain = live.volume.load(Relaxed) as i32;
-        for v in buf.chunks_exact_mut(2) {
+        for v in buf.as_chunks_mut::<2>().0 {
             let value = i16::from_le_bytes([v[0], v[1]]) as i32;
             v.copy_from_slice(&((value * gain / 100) as i16).to_le_bytes());
         }

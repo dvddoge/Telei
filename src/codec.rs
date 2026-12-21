@@ -271,6 +271,57 @@ pub fn is_idr(data: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Inventory only. Advertising an MFT does not prove it supports our input
+    // geometry, rate, low-latency mode or the required driver.
+    #[test]
+    fn encoder_inventory() -> Result<()> {
+        let _media = Media::start()?;
+        for (label, category, flags, major, subtype) in [
+            (
+                "H.264 hardware",
+                MFT_CATEGORY_VIDEO_ENCODER,
+                MFT_ENUM_FLAG_HARDWARE,
+                MFMediaType_Video,
+                MFVideoFormat_H264,
+            ),
+            (
+                "Opus",
+                MFT_CATEGORY_AUDIO_ENCODER,
+                MFT_ENUM_FLAG_ALL,
+                MFMediaType_Audio,
+                MFAudioFormat_Opus,
+            ),
+        ] {
+            let out = MFT_REGISTER_TYPE_INFO {
+                guidMajorType: major,
+                guidSubtype: subtype,
+            };
+            let mut list = std::ptr::null_mut();
+            let mut count = 0;
+            unsafe {
+                MFTEnumEx(category, flags, None, Some(&out), &mut list, &mut count)?;
+                eprintln!("{label}: {count} MFT");
+                // The enumerator transfers one COM reference per entry and
+                // a CoTaskMem allocation to the caller.
+                for i in 0..count {
+                    let Some(item) = list.add(i as usize).read() else {
+                        continue;
+                    };
+                    let mut buf = [0; 512];
+                    let mut len = 0;
+                    if item
+                        .GetString(&MFT_FRIENDLY_NAME_Attribute, &mut buf, Some(&mut len))
+                        .is_ok()
+                    {
+                        eprintln!("  {}", String::from_utf16_lossy(&buf[..len as usize]));
+                    }
+                }
+                CoTaskMemFree(Some(list.cast()));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn video_roundtrip() -> Result<()> {
         let _media = Media::start()?;
@@ -287,6 +338,10 @@ mod tests {
         let mut decoded = 0;
         let mut keys = 0;
         for i in 0..18 {
+            if i == 9 {
+                // The viewer keeps the decoder across a host bitrate change.
+                enc = Codec::new(Format { mbps: 8, ..f }, true)?;
+            }
             for data in enc.compress(&pixels, i == 9)? {
                 keys += is_idr(&data) as usize;
                 if let Some(buf) = dec.decompress(&data)? {

@@ -429,6 +429,46 @@ impl Capture {
     }
 }
 
+fn resize(src: &[u8], w: u32, h: u32, pitch: usize, out: &mut [u8], tw: u32, th: u32) {
+    fn coord(i: u32, src: u32, dst: u32) -> (usize, usize, u32) {
+        let n = ((2 * i + 1) as u64 * src as u64 * 128 / dst as u64).saturating_sub(128) as u32;
+        (
+            (n / 256) as usize,
+            (n / 256 + 1).min(src - 1) as usize,
+            n % 256,
+        )
+    }
+    // Keep the negotiated H.264 canvas fixed when a window changes aspect ratio.
+    let scale = (tw as f64 / w as f64).min(th as f64 / h as f64);
+    let cw = ((w as f64 * scale).round() as u32).clamp(1, tw);
+    let ch = ((h as f64 * scale).round() as u32).clamp(1, th);
+    let (left, top) = (((tw - cw) / 2) as usize, ((th - ch) / 2) as usize);
+    if (cw, ch) != (tw, th) {
+        for pixel in out.as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&[0, 0, 0, 255]);
+        }
+    }
+    let cols: Vec<_> = (0..cw).map(|i| coord(i, w, cw)).collect();
+    for (y, row) in out
+        .chunks_exact_mut(tw as usize * 4)
+        .skip(top)
+        .take(ch as usize)
+        .enumerate()
+    {
+        let row = &mut row[left * 4..];
+        let (a, b, t) = coord(y as u32, h, ch);
+        let top = &src[a * pitch..];
+        let bottom = &src[b * pitch..];
+        for (px, &(l, r, u)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&cols) {
+            for i in 0..3 {
+                let blend = |v: &[u8]| v[l * 4 + i] as u32 * (256 - u) + v[r * 4 + i] as u32 * u;
+                px[i] = ((blend(top) * (256 - t) + blend(bottom) * t) >> 16) as u8;
+            }
+            px[3] = 255;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,45 +498,5 @@ mod tests {
         resize(&src, 2, 4, 8, &mut dst, 4, 4);
         assert_eq!(&dst[16..20], &[0, 0, 0, 255]);
         assert_eq!(&dst[20..24], &[17, 33, 55, 255]);
-    }
-}
-
-fn resize(src: &[u8], w: u32, h: u32, pitch: usize, out: &mut [u8], tw: u32, th: u32) {
-    fn coord(i: u32, src: u32, dst: u32) -> (usize, usize, u32) {
-        let n = ((2 * i + 1) as u64 * src as u64 * 128 / dst as u64).saturating_sub(128) as u32;
-        (
-            (n / 256) as usize,
-            (n / 256 + 1).min(src - 1) as usize,
-            n % 256,
-        )
-    }
-    // Keep the negotiated H.264 canvas fixed when a window changes aspect ratio.
-    let scale = (tw as f64 / w as f64).min(th as f64 / h as f64);
-    let cw = ((w as f64 * scale).round() as u32).clamp(1, tw);
-    let ch = ((h as f64 * scale).round() as u32).clamp(1, th);
-    let (left, top) = (((tw - cw) / 2) as usize, ((th - ch) / 2) as usize);
-    if (cw, ch) != (tw, th) {
-        for pixel in out.chunks_exact_mut(4) {
-            pixel.copy_from_slice(&[0, 0, 0, 255]);
-        }
-    }
-    let cols: Vec<_> = (0..cw).map(|i| coord(i, w, cw)).collect();
-    for (y, row) in out
-        .chunks_exact_mut(tw as usize * 4)
-        .skip(top)
-        .take(ch as usize)
-        .enumerate()
-    {
-        let row = &mut row[left * 4..];
-        let (a, b, t) = coord(y as u32, h, ch);
-        let top = &src[a * pitch..];
-        let bottom = &src[b * pitch..];
-        for (px, &(l, r, u)) in row.chunks_exact_mut(4).zip(&cols) {
-            for i in 0..3 {
-                let blend = |v: &[u8]| v[l * 4 + i] as u32 * (256 - u) + v[r * 4 + i] as u32 * u;
-                px[i] = ((blend(top) * (256 - t) + blend(bottom) * t) >> 16) as u8;
-            }
-            px[3] = 255;
-        }
     }
 }

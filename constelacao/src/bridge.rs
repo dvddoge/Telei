@@ -465,6 +465,15 @@ impl Bridge {
             Role::Viewer => {
                 self.code = live.fingerprint.lock().unwrap().clone();
                 let status = *live.status.lock().unwrap();
+                if status == Permission::Pending {
+                    self.frame = None;
+                    self.modifiers = Default::default();
+                    self.grant = Grant::default();
+                    m.guest = Guest::Idle;
+                    if matches!(m.panel, Some(Panel::Controls | Panel::Access(_))) {
+                        m.panel = None;
+                    }
+                }
                 self.view_only = status == Permission::ViewOnly;
                 let grant = match status {
                     Permission::Allowed(g) => g,
@@ -625,6 +634,8 @@ mod tests {
             role: Role::Viewer,
             live: live.clone(),
         });
+        // The host must first approve viewing. Pending sessions discard stale frames.
+        *live.status.lock().unwrap() = Permission::Allowed(Grant::default());
         live.show(1, 1, &[1, 2, 3, 255]);
         b.poll(&ctx, &mut m);
         b.dispatch(&ctx, &mut m, Action::Ask);
@@ -648,6 +659,14 @@ mod tests {
         ));
         b.dispatch(&ctx, &mut m, Action::Volume(26));
         assert_eq!(live.volume.load(Acquire), 26);
+        b.dispatch(&ctx, &mut m, Action::Use);
+        assert_eq!(m.guest, Guest::Using);
+        *live.status.lock().unwrap() = Permission::Pending;
+        b.poll(&ctx, &mut m);
+        assert!(!b.ready() && !b.grant.any());
+        assert_eq!(m.guest, Guest::Idle);
+        b.dispatch(&ctx, &mut m, Action::Ask);
+        assert!(rx.try_recv().is_err());
         b.dispatch(&ctx, &mut m, Action::ExitViewer);
         assert!(live.done() && !b.ready() && !b.active());
     }
