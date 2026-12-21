@@ -1,6 +1,49 @@
 # Telei · Constelação
 
-Abra **Telei-Constelacao-02.exe** no Windows. A edição 02 começa no Início, com a chamada Black Hole ativa na comunidade Órbita. Clique em **Voltar à chamada** para ver os seis mundos em movimento. O símbolo do Telei e a casa levam ao Início. Em uma janela compacta, abra o menu no canto superior esquerdo. A edição anterior continua em `Telei-Constelacao.exe`.
+A execução padrão usa o núcleo do Telei para compartilhar um monitor ou uma janela do Windows. As chamadas em grupo, os perfis, as mensagens e as comunidades continuam locais e simulados. O microfone do mixer envia áudio em uma direção, do anfitrião para os espectadores.
+
+## Como executar
+
+Use o PowerShell na raiz do repositório com Rust estável para Windows MSVC (1.92 ou superior), as ferramentas C++ do Visual Studio e o SDK do Windows. A Constelação usa DirectX 12 ou Vulkan.
+
+```powershell
+cargo run --release --locked --manifest-path constelacao/Cargo.toml --target-dir target
+```
+
+Com esse comando, o executável fica em `target\release\telei-constelacao.exe`. A interface original continua disponível com `cargo run --release --locked` na raiz.
+
+## Testar em dois computadores
+
+Use o mesmo pacote nos dois PCs. O [roteiro de teste](TESTE-DOIS-PCS.txt) descreve o que verificar na rede local e pela internet. Para recriar o ZIP, execute na raiz do projeto com PowerShell e o ambiente de compilação instalado.
+
+```powershell
+.\constelacao\empacotar.ps1
+```
+
+O script cria um ZIP em `dist` com o executável e o roteiro, verifica o conteúdo e imprime o SHA-256 do executável. No outro PC, extraia o pacote e abra o aplicativo. Caso falte `VCRUNTIME140.dll`, instale o [Redistribuível Visual C++ x64 da Microsoft](https://learn.microsoft.com/pt-br/cpp/windows/latest-supported-vc-redist?view=msvc-170). O modo de janela utiliza uma nova autorização de visualização. Evite misturar esta versão com uma anterior.
+
+## Compartilhar ou assistir
+
+1. Na tela inicial, clique em **Convidar** e depois em **Transmitir tela**. Também é possível usar **Voltar à chamada** e abrir o estúdio pela barra inferior.
+2. Selecione uma janela ou um monitor. Use **Atualizar** se a fonte ainda não aparecer. Ajuste a qualidade e escolha as fontes de áudio. O mixer começa desligado. O áudio do sistema e a seleção de aplicativos são mutuamente exclusivos. O áudio por aplicativo depende do suporte do Windows. Se a captura de um aplicativo falhar, a faixa será desativada.
+3. Confira a prévia local. O modo monitor mostra toda a tela. Em modo janela, a faixa **Sistema** ainda transmite o áudio do PC inteiro. Feche conteúdo privado e silencie as notificações. Clique em **Iniciar transmissão** e, depois que a sala estiver disponível, em **Copiar convite**. Compartilhe o código `telei1-…` em particular. Ele inclui endereços de rede. Uma conexão pode usar um relay.
+4. No outro computador, abra **Usar convite**, informe seu nome, cole o convite e clique em **Entrar na sala**. Confira o código de identificação com o anfitrião por outro meio. Em **Ver espectadores**, o anfitrião pode aceitar ou recusar o pedido.
+5. O aceite inicial permite apenas assistir. O modo janela é exclusivo para visualização. Ao transmitir um monitor, em **Permissões**, o anfitrião pode conceder mouse e teclado separadamente a uma pessoa de confiança. O teclado pode operar outras janelas do computador. Quem assiste precisa ativar o controle e pode usar Esc para pausar. O anfitrião pode revogar com F8 mesmo com a janela minimizada.
+6. **Parar transmissão** encerra a sessão e invalida o convite. Navegar para o Início mantém a transmissão do anfitrião. Sair da visualização desconecta o espectador.
+
+### Janelas e conexão
+
+A prévia e a transmissão compartilham a sessão nativa de captura. Redimensionar a janela preserva a proporção dentro do vídeo negociado. Minimizar, ocultar ou fechar a fonte encerra a captura. Para retomá-la, restaure a janela, escolha a fonte e inicie outra transmissão. A aplicação não troca automaticamente para uma tela inteira.
+
+No PC que assiste, abra **Conexão** para conferir rota, RTT, resolução e quadros recebidos. No anfitrião, **Ver espectadores** mostra a rota de cada conexão. O menu **Mais opções** da chamada dá acesso às estatísticas de envio.
+
+## Demonstração local
+
+Para explorar os dados fictícios e as cenas animadas sem transmitir, use o modo de demonstração. Os modos `--qa`, `--fluxos` e `--filme` também usam a demonstração.
+
+```powershell
+cargo run --release --locked --manifest-path constelacao/Cargo.toml --target-dir target -- --demo
+```
 
 ## Como explorar a edição 02
 
@@ -53,23 +96,17 @@ O modo `--fluxos` envia eventos de ponteiro e teclado à fila local do egui e co
 
 O modo opcional `--filme` executa um percurso guiado a 60 fps e grava `Constelacao-02.mp4` na pasta de trabalho, substituindo o arquivo com esse nome. O percurso usa apenas os quadros da janela do Telei e tem relógio próprio. A exportação requer FFmpeg com libx264 no PATH. O aplicativo funciona sem o codificador.
 
-## Onde integrar o backend
+## Integração com o núcleo
 
-| Camada | Responsabilidade |
-| --- | --- |
-| `src/demo.rs` | Pessoas, comunidades, mensagens e dados iniciais que serão substituídos |
-| `src/model.rs` | Estado da sessão, ações, transições, convites, mixer e direitos por pessoa |
-| `src/main.rs` | Entrada, despacho de ações, áudio local e ciclo de atualização |
-| `src/shell.rs`, `social.rs`, `call.rs`, `dialogs.rs` | Navegação, páginas, participantes, visualização e formulários |
-| `src/studio.rs` | Fonte, qualidade, mixagem e prévia da transmissão |
-| `src/paint.rs`, `motion.rs`, `illustration.rs` | Tipografia, componentes, foco, ilustrações vetoriais, iluminação e animação interrompível |
-| `src/qa.rs`, `reel.rs` | Testes interativos, capturas da superfície gráfica e exportação do vídeo |
-| `src/sky.rs`, `shader.rs` | Cenas procedurais por componente, com shaders escritos em Rust via rusSL |
+O pacote da raiz expõe uma biblioteca em `../src/lib.rs`. A aplicação original e a Constelação compartilham captura, codec H.264, áudio WASAPI, transporte Iroh, controle e sessões. Em `src/bridge.rs`, as ações do estúdio e do espectador são convertidas em operações de `Live`. O estado de cada espectador é atualizado a partir de `Room`. Os dados sociais de `src/demo.rs` não autorizam espectadores.
 
-A aplicação original continua em `../src` e não é carregada nesta build. A integração deverá ligar as ações aos contratos abaixo e atualizar o estado com respostas reais.
+Os testes abaixo devem ser executados na raiz, em uma sessão interativa do Windows. Os testes marcados como ignorados usam uma janela branca temporária ou capturam um monitor. Os testes de transmissão do monitor incluem áudio do sistema. Usam clientes na mesma máquina, com relay e reprodução desativados. A mídia fica em memória.
 
-- `capture.rs` enumera monitores. O caminho atual recebe `Display`. A captura de uma janela individual ainda exige um novo tipo de origem. A prévia e o vídeo de demonstração devem ser substituídos pelos quadros da sessão.
-- `codec.rs` e `audio.rs` recebem os parâmetros de vídeo e as faixas por processo. A seleção local deve ser resolvida para entradas reais de `Source` e `Track`.
-- `session.rs` coordena `Live::host`, `Live::join`, `Access` e `Room`. A interface deve refletir o estado confirmado pelo anfitrião. A admissão como espectador precede qualquer liberação de controle.
-- `control.rs` trata as capacidades de `Grant`, a época de autorização e a liberação dos dispositivos. Na demonstração, F8 é local à janela. A implementação existente do anfitrião monitora a tecla de emergência na sessão real.
-- `net.rs` aceita convites reais pelo contrato de `Ticket`. Os códigos locais `TELEI-DEMO-LUNA` e `TELEI-DEMO-SALA` pertencem somente à demonstração. Perfis, amizades, comunidades, presença, mensagens, chamadas de grupo e persistência precisarão dos respectivos serviços.
+```powershell
+cargo test --locked
+cargo test --locked --manifest-path constelacao/Cargo.toml --target-dir target
+cargo test --locked --lib loopback -- --ignored --nocapture
+cargo test --locked --manifest-path constelacao/Cargo.toml --target-dir target -- --ignored --test-threads=1
+```
+
+A reconexão automática e os serviços sociais e de voz em grupo continuam pendentes. Os convites de demonstração só são válidos em `--demo`.
