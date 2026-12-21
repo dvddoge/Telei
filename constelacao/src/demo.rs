@@ -106,6 +106,7 @@ impl Model {
                 });
         }
         Self {
+            real: false,
             page: Page::Call,
             group: Some(0),
             voice: Some((0, 0)),

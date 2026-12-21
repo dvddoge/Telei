@@ -24,7 +24,14 @@ impl App {
                 ic::USER_CIRCLE,
                 if i == 0 { "Meu perfil" } else { "Perfil" }.into(),
             ),
-            Page::Watch => (ic::MONITOR_PLAY, "Tela de Luna".into()),
+            Page::Watch => (
+                ic::MONITOR_PLAY,
+                if self.m.real {
+                    "Transmissão".into()
+                } else {
+                    "Tela de Luna".into()
+                },
+            ),
             Page::Chat(Thread::Channel((g, c))) => (ic::HASH, self.m.groups[g].text[c].clone()),
             Page::Chat(Thread::Direct(i)) => (ic::CHAT_CIRCLE, self.m.name(i).to_owned()),
         }
@@ -297,7 +304,12 @@ impl App {
             }
             right -= 159.;
         } else {
-            tag(&p, r(right - 55., y - 12., 55., 24.), "DEMO", IRIS);
+            tag(
+                &p,
+                r(right - 55., y - 12., 55., 24.),
+                if self.m.real { "P2P" } else { "DEMO" },
+                IRIS,
+            );
             right -= 65.;
         }
         let left = x + offset + 38.;
@@ -484,7 +496,11 @@ impl App {
         } else if live {
             "Transmitindo"
         } else {
-            "Voz conectada"
+            if self.m.real {
+                "Chamada demo"
+            } else {
+                "Voz conectada"
+            }
         };
         let res = hit(
             ui,

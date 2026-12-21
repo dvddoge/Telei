@@ -174,7 +174,19 @@ impl App {
         }
         let top = a.bottom() + 42.;
         let sw = if slim { w } else { w * 0.527 };
-        title(&p, x, top, sw, "Transmitindo agora", 23., FG);
+        title(
+            &p,
+            x,
+            top,
+            sw,
+            if self.m.real {
+                "Assistir por convite"
+            } else {
+                "Transmitindo agora"
+            },
+            23.,
+            FG,
+        );
         let stream = r(x, top + 30., sw, if slim { 185. } else { 227. });
         self.stream(&p, stream, 2);
         let footer = r(x, stream.bottom() - 54., sw, 54.);
@@ -211,7 +223,14 @@ impl App {
         let live = r(x + 13., stream.top() + 12., 82., 24.);
         card(&p, live, 8, alpha(BG, 0.83), alpha(ROSE, 0.32));
         p.circle_filled(live.left_center() + vec2(13., 0.), 3., ROSE);
-        text(&p, x + 36., live.center().y, "AO VIVO", bold(11.), FG);
+        text(
+            &p,
+            x + 36.,
+            live.center().y,
+            if self.m.real { "DEMO" } else { "AO VIVO" },
+            bold(11.),
+            FG,
+        );
         if res.clicked() {
             self.act(Action::Watch)
         }
@@ -1275,7 +1294,11 @@ impl App {
             &p,
             x,
             y + 25.,
-            "Telei  ·  Constelação  ·  Demonstração local",
+            if self.m.real {
+                "Telei  ·  Transmissão real  ·  Social em demonstração"
+            } else {
+                "Telei  ·  Constelação  ·  Demonstração local"
+            },
             normal(13.),
             DIM,
         );

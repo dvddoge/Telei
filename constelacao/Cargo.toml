@@ -5,6 +5,8 @@ edition = "2024"
 publish = false
 
 [dependencies]
+telei = { path = ".." }
+raw-window-handle = "0.6"
 eframe = { version = "0.33.3", default-features = false, features = ["wgpu", "accesskit", "default_fonts"] }
 egui-phosphor = { version = "0.11", features = ["fill"] }
 wgpu = { version = "27", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12", "vulkan"] }
@@ -14,6 +16,10 @@ png = "0.17"
 wasapi = "0.28"
 anyhow = "1"
 windows = { version = "0.62", features = ["Win32_System_Com"] }
+
+[dev-dependencies]
+telei = { path = "..", features = ["local-test"] }
+tokio = { version = "1", features = ["sync"] }
 
 [profile.release]
 strip = true

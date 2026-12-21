@@ -1,11 +1,16 @@
 use anyhow::{Context, Result, ensure};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use windows::{
     Graphics::{
         Capture::*,
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
     },
     Win32::{
-        Foundation::{LPARAM, RECT},
+        Foundation::{HWND, LPARAM, RECT},
+        Graphics::Dwm::*,
         Graphics::{
             Direct3D::*,
             Direct3D11::*,
@@ -13,6 +18,7 @@ use windows::{
             Gdi::*,
         },
         System::WinRT::{Direct3D11::*, Graphics::Capture::IGraphicsCaptureItemInterop},
+        UI::WindowsAndMessaging::*,
     },
     core::{BOOL, Interface},
 };
@@ -51,24 +57,214 @@ pub fn displays() -> Vec<Display> {
     list
 }
 
-impl Display {
-    pub fn dimensions(self, limit: u32) -> (u32, u32) {
-        let factor = (limit as f64 / self.w.min(self.h).max(1) as f64)
-            .min(2560. / self.w.max(self.h).max(1) as f64)
-            .min(1.);
-        (
-            (self.w as f64 * factor).round() as u32 & !1,
-            (self.h as f64 * factor).round() as u32 & !1,
-        )
+/// A window is selected by native identity, never by its position in the list.
+/// Preview and broadcast share the same capture item even if the HWND is recycled.
+#[derive(Clone)]
+pub struct Window {
+    handle: isize,
+    pid: u32,
+    thread: u32,
+    closed: Arc<AtomicBool>,
+    pub title: String,
+    w: u32,
+    h: u32,
+}
+
+impl Window {
+    fn check(&self) -> Result<()> {
+        let hwnd = HWND(self.handle as _);
+        let mut pid = 0;
+        unsafe {
+            let thread = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            ensure!(
+                !self.closed.load(Ordering::Acquire)
+                    && thread == self.thread
+                    && pid == self.pid
+                    && IsWindowVisible(hwnd).as_bool(),
+                "A janela foi fechada ou ocultada. Selecione outra fonte."
+            );
+            ensure!(
+                !IsIconic(hwnd).as_bool(),
+                "Janela minimizada. Restaure-a e abra a prévia novamente."
+            );
+        }
+        Ok(())
+    }
+
+    fn bind(&self, factory: &IGraphicsCaptureItemInterop) -> Result<GraphicsCaptureItem> {
+        self.check()?;
+        let item: GraphicsCaptureItem = unsafe {
+            factory
+                .CreateForWindow(HWND(self.handle as _))
+                .context("O Windows não permite capturar esta janela")?
+        };
+        let closed = self.closed.clone();
+        item.Closed(&windows::Foundation::TypedEventHandler::new(move |_, _| {
+            closed.store(true, Ordering::Release);
+            Ok(())
+        }))?;
+        self.check()?;
+        Ok(item)
     }
 }
 
+#[derive(Clone)]
+pub enum Target {
+    Monitor(Display),
+    Window(Window),
+}
+
+impl From<Display> for Target {
+    fn from(d: Display) -> Self {
+        Self::Monitor(d)
+    }
+}
+
+impl Target {
+    pub fn monitor(&self) -> Option<Display> {
+        match self {
+            Self::Monitor(d) => Some(*d),
+            Self::Window(_) => None,
+        }
+    }
+    pub fn same_source(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Monitor(a), Self::Monitor(b)) => a.handle == b.handle,
+            (Self::Window(a), Self::Window(b)) => {
+                (a.handle, a.pid, a.thread) == (b.handle, b.pid, b.thread)
+            }
+            _ => false,
+        }
+    }
+    pub fn size(&self) -> (u32, u32) {
+        match self {
+            Self::Monitor(d) => (d.w, d.h),
+            Self::Window(w) => (w.w, w.h),
+        }
+    }
+    pub fn dimensions(&self, limit: u32) -> (u32, u32) {
+        let (w, h) = self.size();
+        dimensions(w, h, limit)
+    }
+    pub fn check(&self) -> Result<()> {
+        match self {
+            Self::Monitor(d) => {
+                ensure!(displays().contains(d), "Monitor desconectado ou alterado.")
+            }
+            Self::Window(w) => w.check()?,
+        }
+        Ok(())
+    }
+}
+
+pub fn targets() -> Vec<Target> {
+    let mut list: Vec<_> = displays().into_iter().map(Target::Monitor).collect();
+    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
+        if let Some(w) = describe(hwnd) {
+            unsafe {
+                (&mut *(data.0 as *mut Vec<Target>)).push(Target::Window(w));
+            }
+        }
+        BOOL(1)
+    }
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&mut list as *mut _ as isize));
+    }
+    list
+}
+
+fn describe(hwnd: HWND) -> Option<Window> {
+    unsafe {
+        let mut pid = 0;
+        let thread = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0
+            || thread == 0
+            || pid == std::process::id()
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || hwnd == GetShellWindow()
+            || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)
+                != 0
+        {
+            return None;
+        }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        );
+        let mut affinity = 0;
+        if cloaked != 0 || (GetWindowDisplayAffinity(hwnd, &mut affinity).is_ok() && affinity != 0)
+        {
+            return None;
+        }
+        let mut text = [0u16; 512];
+        let len = GetWindowTextW(hwnd, &mut text);
+        if len <= 0 {
+            return None;
+        }
+        let title = String::from_utf16_lossy(&text[..len as usize])
+            .trim()
+            .to_string();
+        let mut rect = RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut rect as *mut RECT).cast(),
+            size_of::<RECT>() as u32,
+        )
+        .is_err()
+        {
+            GetWindowRect(hwnd, &mut rect).ok()?;
+        }
+        let (w, h) = (
+            rect.right.checked_sub(rect.left)?,
+            rect.bottom.checked_sub(rect.top)?,
+        );
+        if title.is_empty() || w < 64 || h < 64 {
+            return None;
+        }
+        Some(Window {
+            handle: hwnd.0 as isize,
+            pid,
+            thread,
+            title,
+            w: w as u32,
+            h: h as u32,
+            closed: Default::default(),
+        })
+    }
+}
+
+impl Display {
+    pub fn dimensions(self, limit: u32) -> (u32, u32) {
+        dimensions(self.w, self.h, limit)
+    }
+}
+
+fn dimensions(w: u32, h: u32, limit: u32) -> (u32, u32) {
+    let factor = (limit as f64 / w.min(h).max(1) as f64)
+        .min(2560. / w.max(h).max(1) as f64)
+        .min((2560. * 1440. / (w as f64 * h as f64)).sqrt())
+        .min(1.);
+    (
+        (w as f64 * factor).round() as u32 & !1,
+        (h as f64 * factor).round() as u32 & !1,
+    )
+}
+
 pub struct Capture {
+    _item: GraphicsCaptureItem,
     session: GraphicsCaptureSession,
     pool: Direct3D11CaptureFramePool,
     staging: ID3D11Texture2D,
     ctx: ID3D11DeviceContext,
-    screen: Display,
+    target: Target,
+    runtime: IDirect3DDevice,
+    device: ID3D11Device,
+    size: (u32, u32),
 }
 impl Drop for Capture {
     fn drop(&mut self) {
@@ -77,11 +273,8 @@ impl Drop for Capture {
     }
 }
 impl Capture {
-    pub fn new(screen: Display) -> Result<Self> {
-        ensure!(
-            displays().contains(&screen),
-            "O monitor mudou. Selecione a tela de novo."
-        );
+    pub fn new(target: Target) -> Result<Self> {
+        target.check()?;
         unsafe {
             let (mut dev, mut ctx) = (None, None);
             D3D11CreateDevice(
@@ -100,26 +293,55 @@ impl Capture {
             let runtime: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dx)?.cast()?;
             let factory: IGraphicsCaptureItemInterop =
                 windows::core::factory::<GraphicsCaptureItem, _>()?;
-            let item: GraphicsCaptureItem =
-                factory.CreateForMonitor(HMONITOR(screen.handle as _))?;
-            let size = item.Size()?;
+            let item: GraphicsCaptureItem = match &target {
+                Target::Monitor(d) => factory.CreateForMonitor(HMONITOR(d.handle as _))?,
+                Target::Window(w) => w.bind(&factory)?,
+            };
+            let size = item.Size().context("Tamanho da fonte")?;
+            let native = (size.Width as u32, size.Height as u32);
             ensure!(
-                (size.Width as u32, size.Height as u32) == (screen.w, screen.h),
-                "A resolução do monitor mudou"
+                size.Width > 0 && size.Height > 0,
+                "Fonte sem imagem disponível."
             );
+            if let Target::Monitor(screen) = &target {
+                ensure!(
+                    native == (screen.w, screen.h),
+                    "A resolução do monitor mudou"
+                );
+            }
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &runtime,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
                 2,
                 size,
             )?;
-            let session = pool.CreateCaptureSession(&item)?;
+            let session = pool
+                .CreateCaptureSession(&item)
+                .context("Sessão de captura")?;
             session.SetIsCursorCaptureEnabled(true)?;
-            let mut texture = None;
+            let staging = Self::staging_texture(&dev, native)?;
+            session.StartCapture().context("Início da captura")?;
+            Ok(Self {
+                _item: item,
+                target,
+                runtime,
+                device: dev,
+                size: native,
+                session,
+                pool,
+                ctx: ctx.unwrap(),
+                staging,
+            })
+        }
+    }
+
+    fn staging_texture(dev: &ID3D11Device, (w, h): (u32, u32)) -> Result<ID3D11Texture2D> {
+        let mut texture = None;
+        unsafe {
             dev.CreateTexture2D(
                 &D3D11_TEXTURE2D_DESC {
-                    Width: screen.w,
-                    Height: screen.h,
+                    Width: w,
+                    Height: h,
                     MipLevels: 1,
                     ArraySize: 1,
                     Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -134,18 +356,14 @@ impl Capture {
                 None,
                 Some(&mut texture),
             )?;
-            session.StartCapture()?;
-            Ok(Self {
-                screen,
-                session,
-                pool,
-                ctx: ctx.unwrap(),
-                staging: texture.unwrap(),
-            })
         }
+        texture.context("Falha ao preparar a captura")
     }
 
-    pub fn read(&self, width: u32, height: u32, buf: &mut Vec<u8>) -> Result<bool> {
+    pub fn read(&mut self, width: u32, height: u32, buf: &mut Vec<u8>) -> Result<bool> {
+        if let Target::Window(w) = &self.target {
+            w.check()?;
+        }
         let Ok(mut frame) = self.pool.TryGetNextFrame() else {
             return Ok(false);
         };
@@ -153,11 +371,30 @@ impl Capture {
             frame = newer;
         }
         let size = frame.ContentSize()?;
-        let (w, h) = (self.screen.w, self.screen.h);
-        ensure!(
-            (size.Width as u32, size.Height as u32) == (w, h),
-            "A tela mudou de tamanho. Reinicie a transmissão."
-        );
+        let (w, h) = (size.Width as u32, size.Height as u32);
+        if (w, h) != self.size {
+            ensure!(
+                matches!(self.target, Target::Window(_)),
+                "A tela mudou de tamanho. Reinicie a transmissão."
+            );
+            ensure!(
+                size.Width > 0 && size.Height > 0,
+                "A janela não está visível."
+            );
+            // Release the old frame before reallocating the pool. Never copy its uninitialized margins.
+            frame.Close()?;
+            drop(frame);
+            self.pool.Recreate(
+                &self.runtime,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                2,
+                size,
+            )?;
+            self.staging = Self::staging_texture(&self.device, (w, h))?;
+            self.size = (w, h);
+            buf.clear();
+            return Ok(false);
+        }
         let surface: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
         let len = (width * height * 4) as usize;
         buf.resize(len, 0);
@@ -192,6 +429,38 @@ impl Capture {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn square_sources_obey_the_encoder_pixel_budget() {
+        let d = Display {
+            handle: 0,
+            x: 0,
+            y: 0,
+            w: 3000,
+            h: 3000,
+        };
+        let (w, h) = d.dimensions(2560);
+        assert_eq!(w, h);
+        assert!(w * h <= 2560 * 1440);
+    }
+
+    #[test]
+    fn changing_window_shape_preserves_aspect_and_clears_old_pixels() {
+        let src = [17, 33, 55, 255].repeat(8);
+        let mut dst = vec![99; 4 * 4 * 4];
+        resize(&src, 4, 2, 16, &mut dst, 4, 4);
+        assert_eq!(&dst[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&dst[16..20], &[17, 33, 55, 255]);
+        assert_eq!(&dst[60..64], &[0, 0, 0, 255]);
+        resize(&src, 2, 4, 8, &mut dst, 4, 4);
+        assert_eq!(&dst[16..20], &[0, 0, 0, 255]);
+        assert_eq!(&dst[20..24], &[17, 33, 55, 255]);
+    }
+}
+
 fn resize(src: &[u8], w: u32, h: u32, pitch: usize, out: &mut [u8], tw: u32, th: u32) {
     fn coord(i: u32, src: u32, dst: u32) -> (usize, usize, u32) {
         let n = ((2 * i + 1) as u64 * src as u64 * 128 / dst as u64).saturating_sub(128) as u32;
@@ -201,9 +470,25 @@ fn resize(src: &[u8], w: u32, h: u32, pitch: usize, out: &mut [u8], tw: u32, th:
             n % 256,
         )
     }
-    let cols: Vec<_> = (0..tw).map(|i| coord(i, w, tw)).collect();
-    for (y, row) in out.chunks_exact_mut(tw as usize * 4).enumerate() {
-        let (a, b, t) = coord(y as u32, h, th);
+    // Keep the negotiated H.264 canvas fixed when a window changes aspect ratio.
+    let scale = (tw as f64 / w as f64).min(th as f64 / h as f64);
+    let cw = ((w as f64 * scale).round() as u32).clamp(1, tw);
+    let ch = ((h as f64 * scale).round() as u32).clamp(1, th);
+    let (left, top) = (((tw - cw) / 2) as usize, ((th - ch) / 2) as usize);
+    if (cw, ch) != (tw, th) {
+        for pixel in out.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[0, 0, 0, 255]);
+        }
+    }
+    let cols: Vec<_> = (0..cw).map(|i| coord(i, w, cw)).collect();
+    for (y, row) in out
+        .chunks_exact_mut(tw as usize * 4)
+        .skip(top)
+        .take(ch as usize)
+        .enumerate()
+    {
+        let row = &mut row[left * 4..];
+        let (a, b, t) = coord(y as u32, h, ch);
         let top = &src[a * pitch..];
         let bottom = &src[b * pitch..];
         for (px, &(l, r, u)) in row.chunks_exact_mut(4).zip(&cols) {

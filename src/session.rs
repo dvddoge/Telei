@@ -1,6 +1,6 @@
 use crate::{
     audio::{self, Track},
-    capture::{self, Capture, Display},
+    capture::{Capture, Display, Target},
     codec::{self, Codec, Format, Media},
     control::{self, Action, Device, Grant},
     net,
@@ -23,6 +23,7 @@ pub enum Access {
     Pending,
     Allowed(Grant),
     Denied,
+    ViewOnly,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Command {
@@ -53,6 +54,7 @@ pub struct Room {
     pub peers: Vec<Peer>,
     pub device: Device,
     epoch: u64,
+    view_only: bool,
 }
 impl Room {
     pub fn controller(&self) -> Option<u64> {
@@ -72,7 +74,9 @@ impl Room {
             self.device.release();
         }
         self.epoch += 1;
-        let next = if let Access::Allowed(mut grant) = access {
+        let next = if self.view_only && matches!(access, Access::Allowed(_)) {
+            Access::ViewOnly
+        } else if let Access::Allowed(mut grant) = access {
             if p.status() == Access::Pending && grant.any() {
                 return;
             }
@@ -115,6 +119,8 @@ impl Room {
 }
 pub struct Live {
     stop: AtomicBool,
+    pending: Mutex<Option<(Option<Display>, Format)>>,
+    published: AtomicBool,
     pub failure: Mutex<Option<String>>,
     pub notice: Mutex<Option<String>>,
     pub invite: Mutex<String>,
@@ -141,6 +147,8 @@ impl Live {
             Arc::new(Self {
                 ctx: ctx.clone(),
                 stop: false.into(),
+                pending: Default::default(),
+                published: false.into(),
                 failure: Default::default(),
                 notice: Default::default(),
                 invite: Default::default(),
@@ -196,23 +204,43 @@ impl Live {
     }
     pub fn host(
         ctx: &egui::Context,
-        screen: Display,
+        screen: impl Into<Target>,
         f: Format,
         tracks: Vec<Track>,
         preview: bool,
     ) -> Arc<Self> {
+        let screen = screen.into();
+        let monitor = screen.monitor();
         let (live, _) = Self::new(ctx, tracks);
+        live.room.lock().unwrap().view_only = monitor.is_none();
+        *live.pending.lock().unwrap() = Some((monitor, f));
         let l = live.clone();
         thread::spawn(move || {
-            if let Err(e) = produce(&l, screen, f, preview) {
+            if let Err(e) = produce(&l, screen, f) {
                 l.fail(format!("Falha no vídeo · {e:#}"));
             }
         });
         if !preview {
-            let l = live.clone();
-            thread::spawn(move || audio::mixer(l));
-            net::run(live.clone(), net::Role::Host(screen, f));
-            let l = live.clone();
+            live.publish();
+        }
+        live
+    }
+
+    /// Promote the existing preview. The capture item stays on its original
+    /// Windows worker and is released there before COM shuts down.
+    pub fn publish(self: &Arc<Self>) -> bool {
+        let Some((monitor, format)) = self.pending.lock().unwrap().take() else {
+            return false;
+        };
+        if self.done() {
+            return false;
+        }
+        self.published.store(true, Release);
+        let l = self.clone();
+        thread::spawn(move || audio::mixer(l));
+        net::run(self.clone(), net::Role::Host(monitor, format));
+        if monitor.is_some() {
+            let l = self.clone();
             thread::spawn(move || {
                 while !l.done() {
                     if control::emergency() && l.room.lock().unwrap().revoke() {
@@ -222,7 +250,7 @@ impl Live {
                 }
             });
         }
-        live
+        true
     }
     pub fn join(ctx: &egui::Context, ticket: &str, name: String) -> Result<Arc<Self>> {
         let ticket = net::Ticket::read(ticket)?;
@@ -231,15 +259,11 @@ impl Live {
         Ok(live)
     }
 }
-fn produce(l: &Live, screen: Display, f: Format, preview: bool) -> Result<()> {
+fn produce(l: &Live, screen: Target, f: Format) -> Result<()> {
     let _media = Media::start()?;
     f.validate()?;
-    let cap = Capture::new(screen).context("Captura do Windows")?;
-    let mut encoder = if preview {
-        None
-    } else {
-        Some(Codec::new(f, true).context("Codificador H.264 do Windows")?)
-    };
+    let mut cap = Capture::new(screen.clone()).context("Captura do Windows")?;
+    let mut encoder = None;
     let mut frame = Vec::new();
     let (w, h) = (f.w, f.h);
     let mut last = Instant::now();
@@ -251,6 +275,11 @@ fn produce(l: &Live, screen: Display, f: Format, preview: bool) -> Result<()> {
     let period = Duration::from_secs_f64(1. / f.fps as f64);
     let mut due = Instant::now();
     while !l.done() {
+        let preview = !l.published.load(Acquire);
+        if !preview && encoder.is_none() {
+            encoder = Some(Codec::new(f, true).context("Codificador H.264 do Windows")?);
+            frame.clear();
+        }
         let watching = l.video.receiver_count() > 0;
         let new = cap.read(w, h, &mut frame)?;
         if new {
@@ -258,7 +287,7 @@ fn produce(l: &Live, screen: Display, f: Format, preview: bool) -> Result<()> {
         }
         ensure!(
             last.elapsed() < Duration::from_secs(10),
-            "Sem novos quadros do monitor"
+            "Sem novos quadros da fonte"
         );
         if !frame.is_empty()
             && (new
@@ -292,10 +321,7 @@ fn produce(l: &Live, screen: Display, f: Format, preview: bool) -> Result<()> {
             }
         }
         if stats.elapsed() >= Duration::from_secs(1) {
-            ensure!(
-                capture::displays().contains(&screen),
-                "Monitor desconectado ou alterado"
-            );
+            screen.check()?;
             let seconds = stats.elapsed().as_secs_f32();
             *l.stats.lock().unwrap() = if watching {
                 format!(

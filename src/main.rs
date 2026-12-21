@@ -1,10 +1,5 @@
 #![cfg_attr(not(feature = "qa"), windows_subsystem = "windows")]
-mod audio;
-mod capture;
-mod codec;
-mod control;
-mod net;
-mod session;
+use telei::{audio, capture, codec, control, session};
 mod ui;
 use eframe::egui;
 fn main() -> eframe::Result<()> {
@@ -25,5 +20,3 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| Ok(Box::new(ui::Studio::new(cc)))),
     )
 }
-#[cfg(test)]
-mod tests;

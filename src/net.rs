@@ -64,7 +64,7 @@ impl Ticket {
     }
 }
 pub enum Role {
-    Host(Display, Format),
+    Host(Option<Display>, Format),
     Guest(Ticket, String, mpsc::Receiver<Command>),
 }
 pub fn run(l: Arc<Live>, role: Role) {
@@ -80,11 +80,25 @@ pub fn run(l: Arc<Live>, role: Role) {
                 return;
             }
         };
-        let result=rt.block_on(async{
-            tokio::select!{
-                r=async{match role{Role::Host(d,f)=>host(l.clone(),d,f).await,Role::Guest(t,n,rx)=>guest(l.clone(),t,n,rx).await}}=>r,
-                _=async{while !l.done(){tokio::time::sleep(Duration::from_millis(20)).await;}}=>Ok(())
-            }
+        let result = rt.block_on(async {
+            let ep = endpoint(matches!(role, Role::Host(..))).await?;
+            let result = tokio::select! {
+                r = async {
+                    match role {
+                        Role::Host(d, f) => host(&ep, l.clone(), d, f).await,
+                        Role::Guest(t, n, rx) => guest(&ep, l.clone(), t, n, rx).await,
+                    }
+                } => r,
+                _ = async {
+                    while !l.done() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                } => Ok(()),
+            };
+            // Flush connection close packets before the runtime drops its sockets.
+            // Otherwise a departing controller can occupy the slot until QUIC times out.
+            let _ = timeout(Duration::from_secs(2), ep.close()).await;
+            result
         });
         if let Err(e) = result {
             l.fail(format!("{e:#}"));
@@ -130,7 +144,7 @@ async fn read<T: DeserializeOwned>(r: &mut RecvStream) -> Result<T> {
     Ok(postcard::from_bytes(&data)?)
 }
 async fn endpoint(server: bool) -> Result<Endpoint> {
-    let builder = Endpoint::builder(presets::Minimal).relay_mode(if cfg!(test) {
+    let builder = Endpoint::builder(presets::Minimal).relay_mode(if crate::LOCAL_TEST {
         RelayMode::Disabled
     } else {
         RelayMode::Default
@@ -143,12 +157,9 @@ async fn endpoint(server: bool) -> Result<Endpoint> {
     .bind()
     .await?)
 }
-async fn host(l: Arc<Live>, display: Display, f: Format) -> Result<()> {
+async fn host(ep: &Endpoint, l: Arc<Live>, display: Option<Display>, f: Format) -> Result<()> {
     let mut secret = [0u8; 24];
     getrandom::fill(&mut secret).map_err(|_| anyhow!("Falha ao gerar convite"))?;
-    let ep = endpoint(true)
-        .await
-        .context("Não foi possível abrir a sala")?;
     let slots = Arc::new(Semaphore::new(8));
     let mut seq = 0u64;
     let mut ticker = tokio::time::interval(Duration::from_millis(500));
@@ -157,7 +168,7 @@ async fn host(l: Arc<Live>, display: Display, f: Format) -> Result<()> {
             _=ticker.tick()=>{
                 let a=ep.addr();
                 let online=a.relay_urls().next().is_some();
-                if online || cfg!(test) || l.since.elapsed()>Duration::from_secs(5){
+                if online || crate::LOCAL_TEST || l.since.elapsed()>Duration::from_secs(5){
                     let addrs=a.relay_urls().cloned().map(TransportAddr::Relay)
                         .chain(a.ip_addrs().filter(|a|!a.ip().is_loopback()).copied().map(TransportAddr::Ip)).take(12);
                     let mut addr=EndpointAddr::from_parts(ep.id(),addrs);
@@ -187,7 +198,7 @@ async fn serve(
     l: &Arc<Live>,
     c: &Connection,
     id: u64,
-    display: Display,
+    display: Option<Display>,
     f: Format,
     secret: [u8; 24],
 ) -> Result<()> {
@@ -226,14 +237,14 @@ async fn serve(
         _=c.closed()=>bail!("Saiu")
     };
     let state = *permission.borrow_and_update();
-    ensure!(matches!(state, Access::Allowed(_)));
+    ensure!(matches!(state, Access::Allowed(_) | Access::ViewOnly));
     write(&mut tx, &state).await?;
     write(&mut tx, &f).await?;
     let update = async {
         loop {
             permission.changed().await?;
             let next = *permission.borrow_and_update();
-            ensure!(matches!(next, Access::Allowed(_)));
+            ensure!(matches!(next, Access::Allowed(_) | Access::ViewOnly));
             write(&mut tx, &next).await?;
         }
         #[allow(unreachable_code)]
@@ -253,7 +264,9 @@ async fn serve(
             if l.done() {
                 break;
             }
-            l.room.lock().unwrap().command(id, display, cmd);
+            if let Some(monitor) = display {
+                l.room.lock().unwrap().command(id, monitor, cmd);
+            }
         }
         Ok(())
     };
@@ -325,12 +338,12 @@ async fn send_video(c: &Connection, l: &Live) -> Result<()> {
 }
 
 async fn guest(
+    ep: &Endpoint,
     l: Arc<Live>,
     t: Ticket,
     name: String,
     mut commands: mpsc::Receiver<Command>,
 ) -> Result<()> {
-    let ep = endpoint(false).await?;
     *l.fingerprint.lock().unwrap() = fingerprint(ep.id());
     let c = timeout(Duration::from_secs(20), ep.connect(t.addr, ALPN))
         .await
@@ -346,16 +359,17 @@ async fn guest(
         .context("Entrada recusada ou convite encerrado")?;
     ensure!(matches!(
         approval,
-        Access::Allowed(Grant {
-            mouse: false,
-            keys: false,
-            ..
-        })
+        Access::ViewOnly
+            | Access::Allowed(Grant {
+                mouse: false,
+                keys: false,
+                ..
+            })
     ));
     let f: Format = read(&mut rx).await?;
     f.validate()?;
     *l.status.lock().unwrap() = approval;
-    if !cfg!(test) {
+    if !crate::LOCAL_TEST {
         let play = l.clone();
         thread::spawn(move || {
             if let Err(e) = audio::play(play.clone()) {

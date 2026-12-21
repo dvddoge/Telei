@@ -25,7 +25,21 @@ impl App {
             Controls => (
                 "Controle remoto",
                 ic::SHIELD_CHECK,
-                if self.m.live.is_none() { 158. } else { 246. },
+                if self.m.live.is_none() {
+                    158.
+                } else if !self.m.real {
+                    246.
+                } else {
+                    246f32.max(
+                        120. + 80.
+                            * self
+                                .m
+                                .access
+                                .iter()
+                                .filter(|a| **a != crate::model::Access::Outside)
+                                .count() as f32,
+                    )
+                },
             ),
             Access(_) => ("Permissões de controle", ic::CURSOR_CLICK, 246.),
             Devices => ("Voz e áudio", ic::HEADPHONES, 216.),
@@ -43,6 +57,7 @@ impl App {
                 if voice { ic::SPEAKER_HIGH } else { ic::HASH },
                 132.,
             ),
+            Invite if self.m.real => ("Convite da transmissão", ic::LINK, 171.),
             Invite => (
                 "Convidar amigos",
                 ic::USER_PLUS,
@@ -111,6 +126,28 @@ impl App {
                 match panel{
                     Source|Preview|Quality=>unreachable!("etapas tratadas no estúdio"),
                     Mixer|MixSettings=>self.mixer(u,a.shrink2(vec2(3.,11.))),
+                    Invite if self.m.real && self.m.live.is_none()=>{
+                        paragraph(&p,x,y+18.,w-4.,"Inicie uma transmissão para gerar um convite privado. Para assistir à tela de outra pessoa, use o convite que ela enviou.",SOFT);
+                        if btn(u,r(x,y+100.,186.,42.),"join-stream",ic::LINK,"Usar convite",Quiet){
+                            self.act(Action::Open(Join));
+                        }
+                        footer=if self.m.voice.is_some() && self.m.connected() {
+                            ("Transmitir tela",Action::Open(Source),Primary)
+                        }else{
+                            ("Abrir chamada",Action::Voice(self.m.voice.unwrap_or((0,0))),Primary)
+                        };
+                    }
+                    Invite if self.m.real=>{
+                        text(&p,x,y+17.,format!("Transmissão  ·  {}",self.bridge.link),bold(16.),MINT);
+                        paragraph(&p,x,y+43.,w-4.,"Envie o convite em particular. Ele contém endereços de rede. Confira o código com a pessoa antes de aceitar.",SOFT);
+                        if !self.bridge.invite_ready {
+                            text(&p,x,y+126.,"Preparando convite…",normal(14.),SOFT);
+                            u.ctx().request_repaint_after(Duration::from_millis(100));
+                        } else if btn(u,r(x,y+105.,203.,43.),"copy",ic::COPY,"Copiar convite",Primary){
+                            self.bridge.copy(u.ctx(),&mut self.m);
+                        }
+                        footer=("Ver espectadores",Action::Open(Controls),Quiet);
+                    }
                     People|Invite=>{
                         let inviting=panel==Invite;
                         let ids:Vec<_>=if inviting{self.m.people.iter().enumerate().filter(|(_,v)|v.friend).map(|(i,_)|i).collect()}else{self.m.members()};
@@ -142,32 +179,39 @@ impl App {
                             text(&p,x+84.,y+49.,"Você decide quem pode controlar.",normal(14.),SOFT);
                             paragraph(&p,x+2.,y+89.,w-5.,"As permissões aparecem ao transmitir. Aceite a pessoa como espectadora antes de liberar o controle. F8 revoga os dois acessos.",SOFT);
                         }else{
-                            paragraph(&p,x+2.,y,w-4.,"Confira o código por voz. Só uma pessoa pode controlar por vez. F8 revoga mouse e teclado.",SOFT);
+                            paragraph(&p,x+2.,y,w-4.,if self.bridge.view_only {"Confira o código por voz antes de aceitar. Janelas permitem somente visualização."}else{"Confira o código por voz. Só uma pessoa pode controlar por vez. F8 revoga mouse e teclado."},SOFT);
                             let mut cy=y+90.;
                             for (i,a) in self.m.access.into_iter().enumerate(){
                                 if a==crate::model::Access::Outside{continue}
-                                self.art.avatar(&p,x+24.,cy,39.,self.m.people[i].avatar,0.);
-                                text(&p,x+56.,cy-12.,self.m.name(i),bold(15.),FG);
+                                let peer=&self.bridge.viewers[i];
+                                let peer_id=peer.id;
+                                if self.m.real {icon(&p,x+24.,cy,ic::USER,20.,IRIS)} else {self.art.avatar(&p,x+24.,cy,39.,self.m.people[i].avatar,0.);}
+                                fit(&p,x+56.,cy-12.,w-270.,if self.m.real{&peer.name}else{self.m.name(i)},bold(15.),FG);
                                 let watch=if let crate::model::Access::Watching(g)=a{g.label()}else{"Quer assistir"};
-                                text(&p,x+56.,cy+12.,format!("{watch}   ·   {}4-2A",i+3),normal(13.),SOFT);
+                                let info=if self.m.real {format!("{}   ·   {}",peer.fingerprint,if peer.request{"Pediu controle"}else{watch})} else {format!("{watch}   ·   {}4-2A",i+3)};
+                                fit(&p,x+56.,cy+12.,w-270.,&info,normal(13.),SOFT);
                                 let pending=a==crate::model::Access::Pending;
-                                if btn(u,r(end-111.,cy-19.,109.,38.),("admit",i),"",if pending{"Aceitar"}else{"Permissões"},if pending{Primary}else{Quiet}){
+                                if self.m.real && !pending {
+                                    fit(&p,x+56.,cy+31.,w-270.,&peer.route,normal(11.),DIM);
+                                }
+                                if (pending || !self.bridge.view_only) && btn(u,r(end-111.,cy-19.,109.,38.),("admit",i,peer.id),"",if pending{"Aceitar"}else{"Permissões"},if pending{Primary}else{Quiet}){
                                     self.act(if pending{Action::Admit(i)}else{Action::Open(Access(i))})
                                 }
-                                if btn(u,r(end-210.,cy-19.,94.,38.),("reject",i),"",if pending{"Recusar"}else{"Remover"},Ghost){self.act(Action::Refuse(i))}
-                                line(&p,x,cy+35.,w);cy+=74.;
+                                if btn(u,r(end-210.,cy-19.,94.,38.),("reject",i,peer_id),"",if pending{"Recusar"}else{"Remover"},Ghost){self.act(Action::Refuse(i))}
+                                if self.m.real {line(&p,x,cy+43.,w);cy+=80.;} else {line(&p,x,cy+35.,w);cy+=74.;}
                             }
                             if cy==y+90.{mid(&p,a.center().x,y+109.,"Aguardando espectadores",bold(17.),DIM);}
                             if let Some(i)=self.m.controller(){
-                                text(&p,x,y+228.,format!("{} tem controle",self.m.name(i)),bold(14.),ROSE);
+                                text(&p,x,y+height-18.,format!("{} tem controle",if self.m.real {&self.bridge.viewers[i].name}else{self.m.name(i)}),bold(14.),ROSE);
                                 footer=("Revogar tudo  ·  F8",Action::Revoke,Danger);
                             }else{footer=("Convidar",Action::Open(Invite),Quiet)}
                         }
                     }
                     Access(i)=>{
-                        self.art.avatar(&p,x+27.,y+26.,42.,self.m.people[i].avatar,0.);
-                        text(&p,x+64.,y+16.,self.m.name(i),bold(16.),FG);
-                        text(&p,x+64.,y+39.,format!("Espectador   ·   Código {}4-2A",i+3),normal(13.),SOFT);
+                        let peer=&self.bridge.viewers[i];
+                        if self.m.real {icon(&p,x+27.,y+26.,ic::USER,23.,IRIS)}else{self.art.avatar(&p,x+27.,y+26.,42.,self.m.people[i].avatar,0.);}
+                        text(&p,x+64.,y+16.,if self.m.real {&peer.name}else{self.m.name(i)},bold(16.),FG);
+                        text(&p,x+64.,y+39.,if self.m.real{format!("Espectador   ·   Código {}",peer.fingerprint)}else{format!("Espectador   ·   Código {}4-2A",i+3)},normal(13.),SOFT);
                         for (k,label) in ["Mouse","Teclado"].into_iter().enumerate(){
                             let cy=y+92.+k as f32*54.;
                             icon(&p,x+18.,cy,if k==0{ic::MOUSE}else{ic::KEYBOARD},20.,IRIS);
@@ -176,7 +220,7 @@ impl App {
                             if switch(u,end-25.,cy,label,val){self.act(if k==0{Action::Mouse}else{Action::Keyboard})}
                             line(&p,x,cy+26.,w);
                         }
-                        paragraph(&p,x+2.,y+191.,w-5.,"O teclado atua na janela em foco, inclusive em outra tela. Nesta demonstração, nenhum comando é enviado.",SOFT);
+                        paragraph(&p,x+2.,y+191.,w-5.,if self.m.real {"O controle é real. O teclado atua na janela em foco, inclusive em outra tela. F8 revoga o acesso."}else{"O teclado atua na janela em foco, inclusive em outra tela. Nesta demonstração, nenhum comando é enviado."},SOFT);
                         let revoking=self.m.controller()==Some(i)&&!self.m.rights.any();
                         footer=(if revoking{"Revogar controle"}else if self.m.rights.any(){"Autorizar controle"}else{"Só assistir"},Action::Apply(i),if revoking{Danger}else{Primary});
                     }
@@ -209,7 +253,7 @@ impl App {
                         self.art.avatar(&p,x+42.,y+37.,64.,self.m.people[0].avatar,0.8);
                         text(&p,x+94.,y+21.,"Usar a entrada padrão do Windows?",bold(16.),FG);
                         text(&p,x+94.,y+49.,"As vozes de demonstração serão pausadas.",normal(13.),SOFT);
-                        paragraph(&p,x+2.,y+88.,w-5.,"O personagem reage à sua voz neste computador. O áudio não é salvo nem enviado. Pressione Esc para desligar.",SOFT);
+                        paragraph(&p,x+2.,y+88.,w-5.,if self.m.real {"O teste é local. O microfone do mixer é independente e, quando ligado, envia sua voz aos espectadores."}else{"O personagem reage à sua voz neste computador. O áudio não é salvo nem enviado. Pressione Esc para desligar."},SOFT);
                         footer=("Ativar teste local",Action::Mic,Primary);back=Some("Cancelar");
                     }
                     Help=>{
@@ -217,6 +261,17 @@ impl App {
                             let cy=y+17.+i as f32*38.5;
                             text(&p,x+3.,cy,label,normal(14.),FG);
                             tag(&p,center(end-61.,cy,116.,27.),key,IRIS);
+                        }
+                    }
+                    Link if self.bridge.active()=>{
+                        text(&p,x,y+20.,&self.bridge.link,bold(18.),MINT);
+                        fit(&p,x,y+99.,w-6.,if self.bridge.stats.is_empty() {"Aguardando vídeo…"}else{&self.bridge.stats},normal(14.),SOFT);
+                        if self.m.page==Page::Watch {
+                            text(&p,x,y+60.,format!("Seu código  ·  {}",self.bridge.code),bold(15.),FG);
+                            text(&p,x,y+135.,if self.bridge.view_only {"Janela  ·  Somente visualização"} else {"Compare o código com o anfitrião. Esc pausa o controle."},normal(13.),SOFT);
+                        }else{
+                            text(&p,x,y+60.,if self.bridge.view_only {"Janela  ·  Somente visualização"}else{"Monitor inteiro"},normal(14.),FG);
+                            footer=("Espectadores",Action::Open(Controls),Primary);
                         }
                     }
                     Link=>{
@@ -229,6 +284,18 @@ impl App {
                             footer=if failed{("Reconectar",Action::Retry,Primary)}else{("Simular falha",Action::Interrupt,Danger)};
                             back=Some("Cancelar");
                         }
+                    }
+                    Join if self.m.real=>{
+                        text(&p,x,y+12.,"Seu nome",bold(14.),FG);
+                        let name=input(u,r(x,y+27.,w,42.),"viewer-name",&mut self.bridge.name,"Como vão reconhecer você?",24);
+                        text(&p,x,y+93.,"Convite da transmissão",bold(14.),FG);
+                        let area=r(x,y+110.,w,44.);
+                        card(&p,area,12,rgb(0x12101e),LINE);
+                        let edit=u.put(area.shrink2(vec2(12.,9.)),TextEdit::singleline(&mut self.m.field)
+                            .id(Id::new("field")).hint_text("telei1-…").font(normal(15.)).frame(false).password(true).char_limit(2056).desired_width(w-24.));
+                        if edit.changed() || name.changed(){self.m.error.clear()}
+                        if edit.lost_focus() && u.input(|i|i.key_pressed(Key::Enter)){ self.act(Action::Watch) }
+                        footer=("Entrar na sala",Action::Watch,Primary);
                     }
                     NewGroup|Channel(_)|Add|Edit|Join=>{
                         let (label,hint)=match panel{
@@ -284,7 +351,7 @@ impl App {
             }else if let Some(label)=back{
                 if btn(ui,center(x+58.,cy,116.,42.),"back",ic::ARROW_LEFT,label,Ghost){self.act(Action::Back)}
             }else{
-                tag(&p,r(x,cy-13.,68.,26.),"DEMO",IRIS);
+                tag(&p,r(x,cy-13.,68.,26.),if self.m.real && (matches!(panel,Invite|Join|MixSettings|Controls|Access(_)|End|Mixer) || (panel==Link && self.bridge.active())) {"P2P"}else{"DEMO"},IRIS);
             }
             let width=if footer.0=="Concluir"{126.}else{196.};
             if btn(ui,r(end-width,cy-22.,width,44.),"continue","",footer.0,footer.2){self.act(footer.1)}

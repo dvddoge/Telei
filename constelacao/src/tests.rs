@@ -1,6 +1,22 @@
 use crate::model::{Action::*, *};
 
 #[test]
+fn live_sessions_never_invent_viewers_or_grant_by_timeout() {
+    let mut m = Model::demo();
+    m.real = true;
+    m.act(Publish);
+    assert!(m.live.is_some());
+    assert_eq!(m.access, [Access::Outside; 6]);
+    m.act(Stop);
+    m.act(Watch);
+    assert_eq!(m.panel, Some(Panel::Join));
+    m.act(Go(Page::Watch));
+    m.act(Ask);
+    m.step(90.);
+    assert_ne!(m.guest, Guest::Granted);
+}
+
+#[test]
 fn private_defaults_and_consent() {
     let mut m = Model::demo();
     assert!(m.muted && !m.mic && m.controller().is_none());
@@ -101,12 +117,12 @@ fn tracks_and_quality() {
         m.act(Track(t))
     }
     assert_eq!(
-        m.studio.tracks.map(|t| t.on),
+        m.studio.tracks.iter().map(|t| t.on).collect::<Vec<_>>(),
         [false, true, true, false, true]
     );
     m.act(Track(0));
     assert_eq!(
-        m.studio.tracks.map(|t| t.on),
+        m.studio.tracks.iter().map(|t| t.on).collect::<Vec<_>>(),
         [true, true, false, false, false]
     );
     m.studio.res = 1440;

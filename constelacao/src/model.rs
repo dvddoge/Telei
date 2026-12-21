@@ -105,9 +105,9 @@ pub struct Message {
     pub heart: bool,
     pub stream: Option<usize>,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Track {
-    pub name: &'static str,
+    pub name: String,
     pub on: bool,
     pub gain: u8,
 }
@@ -117,7 +117,7 @@ pub struct Studio {
     pub res: u32,
     pub fps: u32,
     pub rate: u32,
-    pub tracks: [Track; 5],
+    pub tracks: Vec<Track>,
 }
 pub const SOURCES: [(&str, &str, usize); 4] = [
     ("Tela 1", "2560 × 1440", 0),
@@ -161,13 +161,13 @@ impl Default for Studio {
             res: 1080,
             fps: 60,
             rate: 18,
-            tracks: ["Sistema", "Microfone", "Horizonte", "Nebulosa", "Navegador"].map(|name| {
-                Track {
-                    name,
+            tracks: ["Sistema", "Microfone", "Horizonte", "Nebulosa", "Navegador"]
+                .map(|name| Track {
+                    name: name.into(),
                     on: false,
                     gain: 85,
-                }
-            }),
+                })
+                .into(),
         }
     }
 }
@@ -223,6 +223,7 @@ pub enum Action {
     Grid,
 }
 pub struct Model {
+    pub real: bool,
     pub page: Page,
     pub panel: Option<Panel>,
     pub group: Option<usize>,
@@ -294,7 +295,7 @@ impl Model {
         {
             self.connection = Connection::Ready;
         }
-        if matches!(self.guest,Guest::Asked(end) if end<=now) && self.connected() {
+        if !self.real && matches!(self.guest,Guest::Asked(end) if end<=now) && self.connected() {
             self.guest = Guest::Granted;
             self.notify("Luna autorizou o mouse na demonstração");
         }
@@ -534,7 +535,9 @@ impl Model {
                     self.notify(format!("Convite simulado para {}", self.name(i)))
                 }
             }
-            ChooseSource(i) if self.live.is_none() && i < SOURCES.len() => self.studio.source = i,
+            ChooseSource(i) if self.live.is_none() && (self.real || i < SOURCES.len()) => {
+                self.studio.source = i
+            }
             Resolution(v) if self.live.is_none() && [720, 1080, 1440].contains(&v) => {
                 self.studio.res = v;
                 self.studio.recommend()
@@ -556,8 +559,10 @@ impl Model {
             Keyboard => self.rights.keys ^= true,
             Publish if self.voice.is_some() && self.connected() && self.live.is_none() => {
                 self.live = Some(self.time);
-                self.access[1] = Access::Pending;
-                self.access[2] = Access::Watching(Rights::default());
+                if !self.real {
+                    self.access[1] = Access::Pending;
+                    self.access[2] = Access::Watching(Rights::default());
+                }
                 self.go(Page::Call);
                 self.focus = None;
             }
@@ -566,6 +571,7 @@ impl Model {
                 self.panel = None;
                 self.notify("Transmissão encerrada e acessos revogados")
             }
+            Admit(_) | Refuse(_) | Apply(_) if self.real => {}
             Admit(i) if self.live.is_some() && self.access[i] == Access::Pending => {
                 self.access[i] = Access::Watching(Rights::default())
             }
@@ -599,6 +605,7 @@ impl Model {
                     "Nenhuma permissão ativa"
                 })
             }
+            Watch if self.real => self.show(Panel::Join),
             Watch => {
                 if self.panel == Some(Panel::Join)
                     && self.field.trim().eq_ignore_ascii_case(ROOM_CODE)
@@ -651,7 +658,7 @@ impl Model {
                 self.connection = Connection::Ready;
                 self.panel = None
             }
-            Track(i) => self.studio.toggle(i),
+            Track(i) if i < self.studio.tracks.len() => self.studio.toggle(i),
             Mic if self.mic => self.mic = false,
             Mic if self.panel == Some(Panel::Mic) && self.voice.is_some() && self.connected() => {
                 self.go(Page::Call);

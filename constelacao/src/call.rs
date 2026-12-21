@@ -25,7 +25,11 @@ impl App {
             let sh = (stage.height() * 0.20).clamp(66., 126.);
             let view = stage.with_max_y(stage.bottom() - sh - gap);
             if self.m.live.is_some() {
-                self.stream(&p, view, self.m.studio.source);
+                if self.m.real {
+                    self.bridge.picture(&p, view);
+                } else {
+                    self.stream(&p, view, self.m.studio.source);
+                }
                 let cnt = self
                     .m
                     .access
@@ -33,7 +37,14 @@ impl App {
                     .filter(|s| matches!(s, Access::Watching(_)))
                     .count();
                 let lbl = if let Some(i) = self.m.controller() {
-                    format!("{} controla  ·  F8 revoga", self.m.name(i))
+                    format!(
+                        "{} controla  ·  F8 revoga",
+                        if self.m.real {
+                            &self.bridge.viewers[i].name
+                        } else {
+                            self.m.name(i)
+                        }
+                    )
                 } else {
                     format!("{} assistindo", cnt)
                 };
@@ -44,7 +55,11 @@ impl App {
                     &p,
                     box1.left() + 27.,
                     box1.center().y,
-                    "AO VIVO  ·  DEMO",
+                    if self.m.real {
+                        "AO VIVO"
+                    } else {
+                        "AO VIVO  ·  DEMO"
+                    },
                     bold(12.),
                     FG,
                 );
@@ -73,7 +88,13 @@ impl App {
                 if res.clicked() {
                     self.act(Action::Open(Panel::Controls))
                 }
-                if self.m.access.contains(&Access::Pending) {
+                if let Some(i) = self
+                    .m
+                    .access
+                    .iter()
+                    .enumerate()
+                    .position(|(i, a)| *a == Access::Pending || self.bridge.viewers[i].request)
+                {
                     let tile = r(
                         view.left() + 14.,
                         view.bottom() - 60.,
@@ -81,13 +102,31 @@ impl App {
                         46.,
                     );
                     card(&p, tile, 12, alpha(BG, 0.94), rgb(0x675184));
-                    self.art
-                        .avatar(&p, tile.left() + 26., tile.center().y, 27., 1, 0.);
-                    text(
+                    if self.m.real {
+                        icon(&p, tile.left() + 26., tile.center().y, ic::USER, 18., IRIS)
+                    } else {
+                        self.art
+                            .avatar(&p, tile.left() + 26., tile.center().y, 27., 1, 0.);
+                    }
+                    let peer = &self.bridge.viewers[i];
+                    fit(
                         &p,
                         tile.left() + 49.,
                         tile.center().y,
-                        "Luna quer assistir",
+                        tile.width() - 160.,
+                        &if self.m.real {
+                            format!(
+                                "{} {}",
+                                peer.name,
+                                if peer.request {
+                                    "pediu controle"
+                                } else {
+                                    "quer assistir"
+                                }
+                            )
+                        } else {
+                            "Luna quer assistir".into()
+                        },
                         bold(13.),
                         FG,
                     );
@@ -636,41 +675,49 @@ impl App {
             COLORS[3],
             0.10,
         );
-        self.stream(&p, view, 2);
-        let plate = r(view.left() + 14., view.top() + 14., 178., 31.);
-        card(&p, plate, 10, alpha(BG, 0.82), alpha(FG, 0.18));
-        status(
-            &p,
-            pos2(plate.left() + 17., plate.center().y),
-            self.clock,
-            ROSE,
-        );
-        text(
-            &p,
-            plate.left() + 31.,
-            plate.center().y,
-            "AO VIVO   ·   1080p 60",
-            bold(12.),
-            FG,
-        );
-        if self.m.guest == Guest::Using {
-            card(&p, view, 14, CLEAR, MINT);
-            if let Some(pos) = ui
-                .input(|i| i.pointer.hover_pos())
-                .filter(|pos| view.contains(*pos))
-            {
-                p.circle_stroke(pos, 14., Stroke::new(1.8f32, MINT));
+        if self.m.real {
+            let frame = self.bridge.picture(&p, view);
+            if self.m.guest == Guest::Using && !self.drawer && self.m.panel.is_none() {
+                self.bridge.forward(ui, frame);
+                card(&p, frame, 3, CLEAR, MINT);
             }
-            let area = center(view.center().x, view.bottom() - 34., 258., 34.);
-            card(&p, area, 12, alpha(BG, 0.91), LINE);
-            mid(
+        } else {
+            self.stream(&p, view, 2);
+            let plate = r(view.left() + 14., view.top() + 14., 178., 31.);
+            card(&p, plate, 10, alpha(BG, 0.82), alpha(FG, 0.18));
+            status(
                 &p,
-                area.center().x,
-                area.center().y,
-                "Mouse simulado  ·  Esc para pausar",
-                bold(13.),
-                MINT,
+                pos2(plate.left() + 17., plate.center().y),
+                self.clock,
+                ROSE,
             );
+            text(
+                &p,
+                plate.left() + 31.,
+                plate.center().y,
+                "AO VIVO   ·   1080p 60",
+                bold(12.),
+                FG,
+            );
+            if self.m.guest == Guest::Using {
+                card(&p, view, 14, CLEAR, MINT);
+                if let Some(pos) = ui
+                    .input(|i| i.pointer.hover_pos())
+                    .filter(|pos| view.contains(*pos))
+                {
+                    p.circle_stroke(pos, 14., Stroke::new(1.8f32, MINT));
+                }
+                let area = center(view.center().x, view.bottom() - 34., 258., 34.);
+                card(&p, area, 12, alpha(BG, 0.91), LINE);
+                mid(
+                    &p,
+                    area.center().x,
+                    area.center().y,
+                    "Mouse simulado  ·  Esc para pausar",
+                    bold(13.),
+                    MINT,
+                );
+            }
         }
         let x = v.left();
         let y = v.bottom() - 38.;
@@ -683,7 +730,7 @@ impl App {
             false,
         );
         card(&p, r(x, y - 36., v.width(), 72.), 18, CLEAR, LINE);
-        if v.width() > 760. {
+        if v.width() > 760. && !self.m.real {
             let ux = v.center().x - 76.;
             self.art.avatar(&p, ux, y, 41., self.m.people[1].avatar, 0.);
             text(&p, ux + 30., y - 10., "Luna", bold(14.), FG);
@@ -693,7 +740,11 @@ impl App {
         if tool(
             ui,
             center(x + 30., y, 33., 36.),
-            "Som da transmissão simulada",
+            if self.m.real {
+                "Som da transmissão"
+            } else {
+                "Som da transmissão simulada"
+            },
             if self.m.volume == 0 {
                 ic::SPEAKER_SLASH
             } else {
@@ -726,21 +777,40 @@ impl App {
         let label = match self.m.guest {
             Guest::Idle => "Pedir controle",
             Guest::Asked(_) => "Pedido enviado",
+            Guest::Granted if self.m.real => {
+                match (self.bridge.grant.mouse, self.bridge.grant.keys) {
+                    (true, true) => "Usar mouse e teclas",
+                    (false, true) => "Usar teclado",
+                    _ => "Usar mouse",
+                }
+            }
             Guest::Granted => "Usar mouse",
-            Guest::Using => "Pausar controle",
+            Guest::Using => "Pausar  ·  Esc",
         };
-        if btn(
-            ui,
-            r(v.right() - 299., y - 22., 180., 44.),
-            "ask",
-            ic::CURSOR,
-            label,
-            if self.m.guest == Guest::Granted {
-                Primary
-            } else {
-                Quiet
-            },
-        ) {
+        if self.bridge.view_only {
+            fit(
+                &p,
+                v.right() - 298.,
+                y,
+                180.,
+                "Somente visualização",
+                bold(14.),
+                MINT,
+            );
+        } else if (!self.m.real || self.bridge.ready())
+            && btn(
+                ui,
+                r(v.right() - 299., y - 22., 180., 44.),
+                "ask",
+                ic::CURSOR,
+                label,
+                if self.m.guest == Guest::Granted {
+                    Primary
+                } else {
+                    Quiet
+                },
+            )
+        {
             self.act(if self.m.guest == Guest::Idle {
                 Action::Ask
             } else {

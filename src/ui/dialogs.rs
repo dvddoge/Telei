@@ -297,6 +297,12 @@ impl Studio {
                         }
                     });
                 }
+                Access::ViewOnly => {
+                    para(ui, "Janela · Somente visualização");
+                    if ui.button("Remover").clicked() {
+                        decision = Some((id, Access::Denied));
+                    }
+                }
                 Access::Denied => {}
             }
         }

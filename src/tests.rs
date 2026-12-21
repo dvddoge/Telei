@@ -10,6 +10,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[track_caller]
 fn until(mut check: impl FnMut() -> bool, lives: &[&Live]) {
     let now = Instant::now();
     loop {

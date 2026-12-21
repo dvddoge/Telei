@@ -2,6 +2,7 @@
 #![allow(clippy::too_many_arguments)]
 #[path = "../../design/movimento/src/audio.rs"]
 mod audio;
+mod bridge;
 mod demo;
 mod illustration;
 mod model;
@@ -35,6 +36,7 @@ use std::{
 struct App {
     motion: motion::Motion,
     m: Model,
+    bridge: bridge::Bridge,
     cmd: Option<Action>,
     sky: sky::Sky,
     art: Art,
@@ -61,6 +63,20 @@ impl App {
         let ctx = &cc.egui_ctx;
         setup(ctx);
         let mut m = Model::demo();
+        let mut bridge = bridge::Bridge::default();
+        if !review && !std::env::args().any(|s| s == "--demo" || s == "--filme") {
+            bridge.configure(&mut m);
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
+            if let Ok(handle) = cc.window_handle()
+                && let RawWindowHandle::Win32(h) = handle.as_raw()
+            {
+                unsafe {
+                    let _ =
+                        SetWindowDisplayAffinity(HWND(h.hwnd.get() as _), WDA_EXCLUDEFROMCAPTURE);
+                }
+            }
+        }
         if !review {
             m.act(Action::Go(Page::Home))
         }
@@ -71,6 +87,7 @@ impl App {
         Self {
             motion: Default::default(),
             m,
+            bridge,
             sky,
             art,
             sound,
@@ -102,7 +119,7 @@ impl App {
         {
             self.back = if old == Page::Watch { Page::Home } else { old }
         }
-        self.m.act(a);
+        self.bridge.dispatch(ctx, &mut self.m, a);
         if self.m.page != old {
             self.motion.page_in(self.previous);
         }
@@ -179,7 +196,7 @@ impl App {
             }
             return;
         }
-        if self.m.panel.is_some() {
+        if self.m.panel.is_some() || (self.m.real && self.m.guest == Guest::Using) {
             return;
         }
         if ctx.input(|i| i.modifiers.command) {
@@ -227,6 +244,7 @@ impl App {
             .as_ref()
             .map_or_else(|| self.begin.elapsed().as_secs_f64(), reel::Reel::time);
         self.m.step(now);
+        self.bridge.poll(ctx, &mut self.m);
         if !self.m.paused && !self.m.reduced {
             self.clock += (now - self.previous).min(0.08) as f32;
         }
@@ -265,7 +283,8 @@ impl App {
             .iter()
             .enumerate()
             .any(|(i, v)| v[1] > 0.01 && !members.contains(&i));
-        s.mute.store(self.m.muted || other_room, Release);
+        s.mute
+            .store(self.m.muted || other_room || self.bridge.active(), Release);
         for (i, v) in self.levels.iter_mut().enumerate() {
             if !members.contains(&i) {
                 *v = [0.; 4]
@@ -341,7 +360,13 @@ impl eframe::App for App {
 fn main() -> eframe::Result<()> {
     let review = std::env::args().any(|s| s == "--qa" || s == "--fluxos");
     let viewport = ViewportBuilder::default()
-        .with_title("Telei  ·  Constelação    —    Edição 02  ·  Demonstração local")
+        .with_title(
+            if review || std::env::args().any(|s| s == "--demo" || s == "--filme") {
+                "Telei  ·  Constelação  ·  Demonstração local"
+            } else {
+                "Telei  ·  Constelação"
+            },
+        )
         .with_icon(window_icon())
         .with_inner_size(if review { [1440., 900.] } else { [1320., 820.] })
         .with_min_inner_size([560., 520.]);
