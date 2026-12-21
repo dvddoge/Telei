@@ -1,6 +1,6 @@
 # Telei · Constelação
 
-A execução padrão usa o núcleo do Telei para compartilhar um monitor ou uma janela do Windows. As chamadas em grupo, os perfis, as mensagens e as comunidades continuam locais e simulados. O microfone do mixer envia áudio em uma direção, do anfitrião para os espectadores.
+A execução padrão usa o núcleo do Telei para compartilhar um monitor ou uma janela do Windows. Um servidor social opcional conecta perfis, amizades, mensagens, comunidades e chamadas. Siga o [guia de cadastro, conversas e chamadas](../README.md#fase-2--sistema-de-usuários). O microfone do mixer envia áudio do anfitrião aos espectadores. O microfone da chamada é independente e começa desligado.
 
 ## Como executar
 
@@ -20,11 +20,11 @@ Use o mesmo pacote nos dois PCs. O [roteiro de teste](TESTE-DOIS-PCS.txt) descre
 .\constelacao\empacotar.ps1
 ```
 
-O script cria um ZIP em `dist` com o executável e o roteiro, verifica o conteúdo e imprime o SHA-256 do executável. No outro PC, extraia o pacote e abra o aplicativo. Caso falte `VCRUNTIME140.dll`, instale o [Redistribuível Visual C++ x64 da Microsoft](https://learn.microsoft.com/pt-br/cpp/windows/latest-supported-vc-redist?view=msvc-170). O modo de janela utiliza uma nova autorização de visualização. Evite misturar esta versão com uma anterior.
+O script cria um ZIP em `dist` com o executável, o roteiro e o utilitário de registro CSV, verifica o conteúdo e imprime o SHA-256 do executável. No outro PC, extraia o pacote e abra o aplicativo. Caso falte `VCRUNTIME140.dll`, instale o [Redistribuível Visual C++ x64 da Microsoft](https://learn.microsoft.com/pt-br/cpp/windows/latest-supported-vc-redist?view=msvc-170). Evite misturar versões.
 
 ## Compartilhar ou assistir
 
-1. Na tela inicial, clique em **Convidar** e depois em **Transmitir tela**. Também é possível usar **Voltar à chamada** e abrir o estúdio pela barra inferior.
+1. Na tela inicial, clique em **Convidar** e depois em **Transmitir tela**. Em uma conversa, use **Compartilhar tela**.
 2. Selecione uma janela ou um monitor. Use **Atualizar** se a fonte ainda não aparecer. Ajuste a qualidade e escolha as fontes de áudio. O mixer começa desligado. O áudio do sistema e a seleção de aplicativos são mutuamente exclusivos. O áudio por aplicativo depende do suporte do Windows. Se a captura de um aplicativo falhar, a faixa será desativada.
 3. Confira a prévia local. O modo monitor mostra toda a tela. Em modo janela, a faixa **Sistema** ainda transmite o áudio do PC inteiro. Feche conteúdo privado e silencie as notificações. Clique em **Iniciar transmissão** e, depois que a sala estiver disponível, em **Copiar convite**. Compartilhe o código `telei1-…` em particular. Ele inclui endereços de rede. Uma conexão pode usar um relay.
 4. No outro computador, abra **Usar convite**, informe seu nome, cole o convite e clique em **Entrar na sala**. Confira o código de identificação com o anfitrião por outro meio. Em **Ver espectadores**, o anfitrião pode aceitar ou recusar o pedido.
@@ -35,7 +35,7 @@ O script cria um ZIP em `dist` com o executável e o roteiro, verifica o conteú
 
 A prévia e a transmissão compartilham a sessão nativa de captura. Redimensionar a janela preserva a proporção dentro do vídeo negociado. Minimizar, ocultar ou fechar a fonte encerra a captura. Para retomá-la, restaure a janela, escolha a fonte e inicie outra transmissão. A aplicação não troca automaticamente para uma tela inteira.
 
-No PC que assiste, abra **Conexão** para conferir rota, RTT, resolução e quadros recebidos. No anfitrião, **Ver espectadores** mostra a rota de cada conexão. O menu **Mais opções** da chamada dá acesso às estatísticas de envio.
+No PC que assiste, abra **Conexão** para conferir rota, RTT, resolução e quadros recebidos. No anfitrião, **Ver espectadores** mostra a rota de cada conexão. **Conexão** dá acesso às estatísticas de envio e ao alvo de bitrate. Se a rede cair, o espectador pode reconectar automaticamente, mas o anfitrião precisará aprovar a entrada e o controle novamente.
 
 ## Demonstração local
 
@@ -109,4 +109,4 @@ cargo test --locked --lib loopback -- --ignored --nocapture
 cargo test --locked --manifest-path constelacao/Cargo.toml --target-dir target -- --ignored --test-threads=1
 ```
 
-A reconexão automática e os serviços sociais e de voz em grupo continuam pendentes. Os convites de demonstração só são válidos em `--demo`.
+Os convites de demonstração só são válidos em `--demo`. Os convites de vídeo usam o prefixo `telei1-` e os códigos do servidor social usam `social1-`. Consulte os [testes de desempenho](../DESEMPENHO.md) e as [instruções de distribuição](DISTRIBUICAO.md).
