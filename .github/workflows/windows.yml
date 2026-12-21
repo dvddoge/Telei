@@ -1,0 +1,75 @@
+name: Pacotes Windows x64
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    environment: telei-release
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Preparar Rust MSVC
+        run: rustup update stable --no-self-update
+      - name: Testar o núcleo
+        run: cargo +stable test --release --locked
+      - name: Testar a Constelação
+        run: cargo +stable test --release --locked --manifest-path constelacao/Cargo.toml --target-dir target
+      - name: Compilar a Constelação e verificar o ZIP
+        run: .\constelacao\empacotar.ps1
+        env:
+          RUSTUP_TOOLCHAIN: stable
+      - name: Verificar o pacote sem assinatura
+        if: github.ref_type != 'tag' || vars.TELEI_SIGN != 'true'
+        run: .\constelacao\instalador.ps1
+      - name: Assinar e verificar a versão
+        if: github.ref_type == 'tag' && vars.TELEI_SIGN == 'true'
+        env:
+          TELEI_BASE_URI: ${{ vars.TELEI_BASE_URI }}
+          TELEI_TIMESTAMP_URI: ${{ vars.TELEI_TIMESTAMP_URI }}
+          TELEI_CERT_PFX: ${{ secrets.TELEI_CERT_PFX }}
+          TELEI_CERT_PASSWORD: ${{ secrets.TELEI_CERT_PASSWORD }}
+        run: |
+          if (-not $env:TELEI_BASE_URI -or -not $env:TELEI_TIMESTAMP_URI -or
+              -not $env:TELEI_CERT_PFX -or -not $env:TELEI_CERT_PASSWORD) {
+              throw 'Configure o endereco de publicacao, carimbo e certificado do ambiente telei-release.'
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP 'telei-release.pfx'
+          try {
+              [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:TELEI_CERT_PFX))
+              $password = ConvertTo-SecureString $env:TELEI_CERT_PASSWORD -AsPlainText -Force
+              $env:TELEI_CERT_PFX = $env:TELEI_CERT_PASSWORD = $null
+              $certs = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password
+              $cert = @($certs | Where-Object HasPrivateKey)
+              if ($cert.Count -ne 1) { throw 'Selecione um PFX com uma unica identidade.' }
+              .\constelacao\instalador.ps1 -BaseUri $env:TELEI_BASE_URI -Certificado $cert[0].Thumbprint -CarimboUri $env:TELEI_TIMESTAMP_URI
+          } finally {
+              if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx -Force }
+          }
+      - name: Calcular hashes dos artefatos
+        run: |
+          Get-ChildItem dist -File -Include *.msix,*.appinstaller,*.zip -Recurse |
+            Get-FileHash -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash)  $([IO.Path]::GetFileName($_.Path))" } |
+            Set-Content dist/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Telei-Windows-x64
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            dist/*.zip
+            dist/*.msix
+            dist/*.appinstaller
+            dist/SHA256SUMS.txt
