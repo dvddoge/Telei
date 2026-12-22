@@ -350,12 +350,11 @@ pub(super) fn entry(
         .with_max_x(b.right() - if password { 45. } else { 15. });
     let edit = ui.place(
         inner,
-        TextEdit::singleline(value)
+        text_field(value, hint)
             .id(id)
             .frame(false)
             .password(secret)
             .font(normal(15.))
-            .hint_text(RichText::new(hint).color(DIM))
             .char_limit(limit)
             .desired_width(inner.width())
             .vertical_align(Align::Center),

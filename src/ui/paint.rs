@@ -55,6 +55,7 @@ pub fn typeface(ctx: &Context) {
         }
     }
     ctx.set_fonts(fonts);
+    ctx.set_theme(Theme::Dark);
     let mut style = Style {
         visuals: Visuals::dark(),
         ..Default::default()
@@ -62,6 +63,7 @@ pub fn typeface(ctx: &Context) {
     style.visuals.panel_fill = BG;
     style.visuals.window_fill = PANEL;
     style.visuals.override_text_color = Some(WHITE);
+    style.visuals.weak_text_color = Some(Color32::from_rgb(195, 182, 232));
     style.visuals.selection.bg_fill = Color32::from_rgb(146, 62, 40);
     style.visuals.widgets.active.bg_stroke = Stroke::new(1.0f32, AMBER);
     style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0f32, AMBER);

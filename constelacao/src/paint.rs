@@ -8,8 +8,8 @@ pub const SIDE: Color32 = rgb(0x181624);
 pub const PANEL: Color32 = rgb(0x211e31);
 pub const LINE: Color32 = rgb(0x353046);
 pub const FG: Color32 = rgb(0xf8f7ff);
-pub const SOFT: Color32 = rgb(0xc3bed9);
-pub const DIM: Color32 = rgb(0xa29cb9);
+pub const SOFT: Color32 = rgb(0xe2dcfa);
+pub const DIM: Color32 = rgb(0xc3b6e8);
 pub const IRIS: Color32 = rgb(0xbca4ff);
 pub const MINT: Color32 = rgb(0x69e4c6);
 pub const ROSE: Color32 = rgb(0xff829e);
@@ -81,13 +81,23 @@ pub fn setup(ctx: &Context) {
             .insert(FontFamily::Name(key.into()), vec![key.into()]);
     }
     ctx.set_fonts(defs);
+    // The hand-painted surfaces stay dark even when Windows switches themes.
+    ctx.set_theme(Theme::Dark);
     ctx.style_mut(|s| {
         s.visuals = Visuals::dark();
         s.visuals.override_text_color = Some(FG);
+        s.visuals.weak_text_color = Some(DIM);
+        s.visuals.hyperlink_color = IRIS;
+        let widgets = &mut s.visuals.widgets;
+        widgets.noninteractive.fg_stroke.color = FG;
+        widgets.inactive.fg_stroke.color = FG;
+        widgets.hovered.fg_stroke.color = FG;
+        widgets.active.fg_stroke.color = FG;
+        widgets.open.fg_stroke.color = FG;
         s.visuals.panel_fill = BG;
         s.visuals.extreme_bg_color = BG;
         s.visuals.selection.bg_fill = rgb(0x7041c8);
-        s.visuals.selection.stroke = Stroke::new(1.0f32, IRIS);
+        s.visuals.selection.stroke = Stroke::new(1.0f32, FG);
         s.visuals.window_fill = PANEL;
         s.visuals.window_stroke = Stroke::new(1.0f32, rgb(0x49405e));
         s.visuals.window_corner_radius = 12.into();
@@ -450,6 +460,12 @@ pub fn switch(ui: &mut Ui, x: f32, y: f32, label: &str, value: bool) -> bool {
     );
     res.clicked()
 }
+pub fn text_field<'a>(value: &'a mut String, hint: &str) -> TextEdit<'a> {
+    TextEdit::singleline(value)
+        .text_color(FG)
+        .hint_text(RichText::new(hint).color(IRIS))
+}
+
 pub fn input(
     ui: &mut Ui,
     b: Rect,
@@ -474,11 +490,10 @@ pub fn input(
     let inner = b.shrink2(vec2(14., (b.height() - 22.) / 2.));
     ui.place(
         inner,
-        TextEdit::singleline(value)
+        text_field(value, hint)
             .id(key)
             .frame(false)
             .font(normal(15.))
-            .hint_text(RichText::new(hint).color(DIM))
             .char_limit(limit)
             .desired_width(inner.width())
             .vertical_align(Align::Center),

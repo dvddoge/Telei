@@ -187,8 +187,7 @@ impl App {
                 if stage == 3 && self.presets.editing() {
                     u.put(
                         r(x, y + 131., rw, 39.),
-                        TextEdit::singleline(&mut self.presets.name)
-                            .hint_text("Nome do preset")
+                        text_field(&mut self.presets.name, "Nome do preset")
                             .char_limit(32)
                             .font(bold(17.)),
                     );

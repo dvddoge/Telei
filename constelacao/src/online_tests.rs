@@ -142,3 +142,77 @@ fn only_server_owners_can_open_invites_for_the_selected_server() {
     net.view = Some(Arc::new(other));
     assert!(!net.can_invite(Page::Explore) && !net.can_invite(Page::Call));
 }
+
+#[test]
+fn field_colors_survive_system_theme_hover_and_focus() {
+    let ctx = Context::default();
+    setup(&ctx);
+    for theme in [Theme::Light, Theme::Dark] {
+        for state in 0..3 {
+            let pos = pos2(90., 125.);
+            let raw = RawInput {
+                screen_rect: Some(r(0., 0., 560., 520.)),
+                system_theme: Some(theme),
+                events: vec![Event::PointerMoved(if state == 0 {
+                    Pos2::ZERO
+                } else {
+                    pos
+                })],
+                ..Default::default()
+            };
+            let mut email = if state == 0 {
+                String::new()
+            } else {
+                "nome@exemplo.com".into()
+            };
+            let mut server = if state == 0 {
+                String::new()
+            } else {
+                "Servidor A".into()
+            };
+            let output = ctx.run(raw, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    access::entry(ui, "E-mail", "Seu e-mail", ic::USER, &mut email, 254, false);
+                    let response = input(
+                        ui,
+                        r(10., 100., 360., 48.),
+                        "field",
+                        &mut server,
+                        "Nome do servidor",
+                        24,
+                    );
+                    if state == 1 {
+                        response.request_focus();
+                    }
+                    if state == 2 {
+                        assert!(response.has_focus());
+                    }
+                });
+            });
+            let expected = if state == 0 {
+                ["Seu e-mail", "Nome do servidor"]
+            } else {
+                ["nome@exemplo.com", "Servidor A"]
+            };
+            for label in expected {
+                let text = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == label => Some(t),
+                        _ => None,
+                    })
+                    .expect("campo visível");
+                let color = text.galley.job.sections[0].format.color;
+                assert_eq!(
+                    color,
+                    if state == 0 { IRIS } else { FG },
+                    "{theme:?} {label}"
+                );
+            }
+            let style = ctx.style();
+            assert_eq!(style.visuals.widgets.hovered.text_color(), FG);
+            assert_eq!(style.visuals.widgets.active.text_color(), FG);
+        }
+    }
+}

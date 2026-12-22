@@ -667,8 +667,7 @@ fn primary(ui: &mut Ui, t: &str) -> bool {
 }
 fn field(ui: &mut Ui, buf: &mut String, hint: &str, limit: usize, password: bool) {
     ui.add(
-        TextEdit::singleline(buf)
-            .hint_text(hint)
+        text_field(buf, hint)
             .password(password)
             .char_limit(limit)
             .desired_width(ui.available_width().min(350.))

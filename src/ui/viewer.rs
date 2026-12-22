@@ -208,6 +208,7 @@ impl Studio {
             let field = ui.put(
                 b.shrink2(vec2(14., 10.)),
                 TextEdit::singleline(string)
+                    .text_color(WHITE)
                     .hint_text(hint)
                     .password(i == 1)
                     .char_limit(limit)
