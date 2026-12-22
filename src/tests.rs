@@ -65,7 +65,7 @@ fn loopback() {
         &[&host, &guest],
     );
     let first = host.room.lock().unwrap().peers[0].id;
-    assert_eq!(host.sound.receiver_count() + host.video.receiver_count(), 0);
+    until(|| guest.frame.lock().unwrap().is_some(), &[&host, &guest]);
     host.room.lock().unwrap().decide(first, Access::Denied);
     until(
         || guest.done() && host.room.lock().unwrap().peers.is_empty(),
@@ -83,12 +83,11 @@ fn loopback() {
     };
     let decide = |g| host.room.lock().unwrap().decide(id, Access::Allowed(g));
     decide(grant);
-    assert_eq!(host.room.lock().unwrap().peers[0].status(), Access::Pending);
+    assert!(!host.room.lock().unwrap().peers[0].rights().any());
     let start = Instant::now();
-    decide(Grant::default());
     until(|| guest.frame.lock().unwrap().is_some(), &[&host, &guest]);
     eprintln!(
-        "Primeiro quadro {w}×{h} depois do aceite: {:?} · {}",
+        "Primeiro quadro {w}×{h} após a entrada: {:?} · {}",
         start.elapsed(),
         guest.link.lock().unwrap()
     );
@@ -110,6 +109,11 @@ fn loopback() {
     );
     until(|| guest.audio.lock().unwrap().received(), &[&host, &guest]);
     assert!(host.notice.lock().unwrap().is_none());
+    guest.send(Command::Request);
+    until(
+        || host.room.lock().unwrap().peers[0].request,
+        &[&host, &guest],
+    );
     decide(grant);
     let guest2 = join();
     until(
@@ -158,7 +162,7 @@ fn bogus_dimensions() {
 }
 
 #[test]
-fn stalled_video_requires_new_approval_and_drops_control() -> anyhow::Result<()> {
+fn stalled_video_rejoins_without_control() -> anyhow::Result<()> {
     use super::{
         codec::{self, Codec, Media},
         net,
@@ -182,22 +186,33 @@ fn stalled_video_requires_new_approval_and_drops_control() -> anyhow::Result<()>
     let ctx = egui::Context::default();
     // Real QUIC transport, synthetic frames. No desktop, microphone or OS input.
     let (host, _) = Live::new(&ctx, vec![]);
-    net::run(host.clone(), net::Role::Host(None, f));
+    net::run(
+        host.clone(),
+        net::Role::Host(
+            Some(capture::Display {
+                handle: 0,
+                x: 0,
+                y: 0,
+                w: f.w,
+                h: f.h,
+            }),
+            f,
+        ),
+    );
     until(|| !host.invite.lock().unwrap().is_empty(), &[&host]);
     let viewer = Live::join(&ctx, &host.invite.lock().unwrap(), "Teste".into())?;
     let active = [&*host, &*viewer];
     let peer = || {
         until(|| host.room.lock().unwrap().peers.len() == 1, &active);
         let room = host.room.lock().unwrap();
-        assert_eq!(room.peers[0].status(), Access::Pending);
+        assert!(matches!(
+            room.peers[0].status(),
+            Access::ViewOnly | Access::Allowed(_)
+        ));
         assert!(room.controller().is_none());
         room.peers[0].id
     };
-    let approve = |id| {
-        host.room
-            .lock()
-            .unwrap()
-            .decide(id, Access::Allowed(Grant::default()));
+    let send_frames = || {
         until(|| host.video.receiver_count() == 1, &active);
         for frame in &frames {
             host.video.send(frame.clone()).unwrap();
@@ -206,9 +221,11 @@ fn stalled_video_requires_new_approval_and_drops_control() -> anyhow::Result<()>
         until(|| viewer.frame.lock().unwrap().is_some(), &active);
     };
     let first = peer();
-    approve(first);
+    send_frames();
     host.sound.send(bytes::Bytes::from_static(&[0; 964]))?;
     until(|| viewer.audio.lock().unwrap().received(), &active);
+    viewer.send(Command::Request);
+    until(|| host.room.lock().unwrap().peers[0].request, &active);
     host.room.lock().unwrap().decide(
         first,
         Access::Allowed(Grant {
@@ -241,9 +258,7 @@ fn stalled_video_requires_new_approval_and_drops_control() -> anyhow::Result<()>
     assert_ne!(first, second);
     assert!(viewer.frame.lock().unwrap().is_none());
     assert!(!viewer.audio.lock().unwrap().received());
-    assert_eq!(host.video.receiver_count(), 0);
-    assert_eq!(*viewer.status.lock().unwrap(), Access::Pending);
-    approve(second);
+    send_frames();
     assert!(matches!(*viewer.status.lock().unwrap(), Access::Allowed(g) if !g.any()));
     host.room.lock().unwrap().decide(second, Access::Denied);
     until(|| viewer.done(), &[&host]);

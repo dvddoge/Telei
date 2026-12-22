@@ -264,11 +264,13 @@ impl Studio {
         if g != self.prev {
             self.control = false;
             self.modifiers = Modifiers::default();
-            self.asked = None;
+            let requested = self.asked.take().is_some();
             if g.any() {
                 self.notify("Permissão recebida. Clique em Usar controle.");
             } else if self.prev.any() {
                 self.notify("O anfitrião revogou o controle.");
+            } else if requested {
+                self.notify("Pedido de controle recusado.");
             }
             self.prev = g;
         }

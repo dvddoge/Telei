@@ -37,6 +37,7 @@ pub struct Viewer {
 
 #[derive(Default)]
 pub struct Bridge {
+    permission: telei::permission_toast::PermissionToast,
     session: Option<Session>,
     pub targets: Vec<Target>,
     pub view_only: bool,
@@ -71,7 +72,7 @@ impl Bridge {
         self.sources = vec![Source::System, Source::Mic];
     }
 
-    fn programs(&mut self, m: &mut Model) {
+    pub fn programs(&mut self, m: &mut Model) {
         // Preserve selections by process identity, never by position in the new list.
         // WASAPI needs an MTA thread, while the window can already be in an STA.
         let Ok(Ok(apps)) = std::thread::spawn(media::programs).join() else {
@@ -137,6 +138,7 @@ impl Bridge {
     }
 
     fn clear(&mut self) {
+        self.permission = Default::default();
         self.session = None;
         self.frame = None;
         self.viewers = Default::default();
@@ -148,6 +150,14 @@ impl Bridge {
         self.stats.clear();
         self.view_only = false;
         self.invite_ready = false;
+    }
+
+    pub fn permission_toast(&mut self, ctx: &Context) {
+        if let Some(s) = &self.session
+            && s.role == Role::Host
+        {
+            self.permission.show(ctx, &s.live);
+        }
     }
 
     pub fn ready(&self) -> bool {
@@ -413,16 +423,8 @@ impl Bridge {
                 continue;
             };
             let v = &mut self.viewers[i];
-            if v.id == 0 || (p.request && !v.request) {
-                m.notify(format!(
-                    "{} {}",
-                    p.name,
-                    if p.request {
-                        "pediu controle"
-                    } else {
-                        "quer assistir"
-                    }
-                ));
+            if v.id == 0 {
+                m.notify(format!("{} está assistindo", p.name));
             }
             *v = Viewer {
                 id: p.id,
@@ -497,6 +499,13 @@ impl Bridge {
                     _ => Grant::default(),
                 };
                 if grant != self.grant {
+                    if grant.any() {
+                        m.notify("Controle autorizado. Use o botão de controle para começar.");
+                    } else if self.grant.any() {
+                        m.notify("Controle revogado.");
+                    } else if matches!(m.guest, Guest::Asked(_)) {
+                        m.notify("Pedido de controle recusado.");
+                    }
                     self.grant = grant;
                     self.modifiers = Default::default();
                     m.guest = if grant.any() {
@@ -504,9 +513,6 @@ impl Bridge {
                     } else {
                         Guest::Idle
                     };
-                }
-                if matches!(m.guest,Guest::Asked(t) if m.time>t+6.) {
-                    m.guest = Guest::Idle;
                 }
                 if !ctx.input(|i| i.focused) {
                     self.pause(m)
@@ -584,7 +590,7 @@ mod tests {
     }
 
     #[test]
-    fn host_admits_then_confirms_and_revokes_by_identity() {
+    fn host_confirms_and_revokes_by_identity() {
         let ctx = Context::default();
         let mut m = Model::demo();
         let mut b = Bridge::default();
@@ -600,10 +606,23 @@ mod tests {
             .lock()
             .unwrap()
             .peers
-            .push(peer(50, Permission::Pending));
-        b.poll(&ctx, &mut m);
-        assert_eq!(m.access[0], Access::Pending);
-        b.dispatch(&ctx, &mut m, Action::Admit(0));
+            .push(peer(50, Permission::Allowed(Grant::default())));
+        {
+            let mut room = live.room.lock().unwrap();
+            room.decide(
+                50,
+                Permission::Allowed(Grant {
+                    mouse: true,
+                    keys: true,
+                    epoch: 0,
+                }),
+            );
+            assert!(room.controller().is_none());
+            room.peers[0].request = true;
+            room.decide(50, Permission::Allowed(Grant::default()));
+            assert!(!room.peers[0].request && !room.peers[0].rights().any());
+            room.peers[0].request = true;
+        }
         b.poll(&ctx, &mut m);
         assert_eq!(m.access[0], Access::Watching(Rights::default()));
         b.dispatch(&ctx, &mut m, Action::Open(Panel::Access(0)));
@@ -615,9 +634,8 @@ mod tests {
             .lock()
             .unwrap()
             .peers
-            .push(peer(52, Permission::Pending));
-        b.poll(&ctx, &mut m);
-        b.dispatch(&ctx, &mut m, Action::Admit(1));
+            .push(peer(52, Permission::Allowed(Grant::default())));
+        live.room.lock().unwrap().peers[1].request = true;
         b.poll(&ctx, &mut m);
         assert_eq!(m.access[1], Access::Watching(Rights::default()));
         b.dispatch(&ctx, &mut m, Action::Open(Panel::Access(1)));
@@ -673,7 +691,7 @@ mod tests {
             role: Role::Viewer,
             live: live.clone(),
         });
-        // The host must first approve viewing. Pending sessions discard stale frames.
+        // Joining gives video but no input rights.
         *live.status.lock().unwrap() = Permission::Allowed(Grant::default());
         live.show(1, 1, &[1, 2, 3, 255]);
         b.poll(&ctx, &mut m);
@@ -681,7 +699,15 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Command::Request)));
         m.step(40.);
         b.poll(&ctx, &mut m);
+        assert!(matches!(m.guest, Guest::Asked(_)));
+        *live.status.lock().unwrap() = Permission::Allowed(Grant {
+            epoch: 1,
+            ..Default::default()
+        });
+        b.poll(&ctx, &mut m);
         assert_eq!(m.guest, Guest::Idle);
+        b.dispatch(&ctx, &mut m, Action::Ask);
+        assert!(matches!(rx.try_recv(), Ok(Command::Request)));
         *live.status.lock().unwrap() = Permission::Allowed(Grant {
             keys: true,
             mouse: false,
@@ -759,11 +785,10 @@ mod tests {
             v.voice = Some((0, 0));
             viewer.request(&ctx, &mut v, ticket);
             assert_eq!(v.page, Page::Watch);
-            until!(h.access[0] == Access::Pending);
-            assert!(!viewer.ready());
-            assert_eq!(host.viewers[0].fingerprint, viewer.code);
-            host.dispatch(&ctx, &mut h, Action::Admit(0));
             until!(viewer.ready());
+            assert_eq!(h.access[0], Access::Watching(Rights::default()));
+            assert!(!viewer.grant.any());
+            assert_eq!(host.viewers[0].fingerprint, viewer.code);
             viewer.dispatch(&ctx, &mut v, Action::Ask);
             until!(host.viewers[0].request);
             host.dispatch(&ctx, &mut h, Action::Open(Panel::Access(0)));

@@ -82,7 +82,7 @@ fn record(dir: &Path, event: Event) -> std::io::Result<()> {
 }
 
 pub struct Local {
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
     prefs: Preferences,
     last: Instant,
     state: Event,

@@ -1,6 +1,6 @@
 # Telei
 
-O Telei é um aplicativo em Rust para conversar por voz e compartilhar a tela nos canais de um servidor no Windows. Cada espectador precisa da aprovação de quem transmite.
+O Telei é um aplicativo em Rust para conversar por voz e compartilhar a tela nos canais de um servidor no Windows. Os participantes do canal podem assistir diretamente. O controle de mouse e teclado requer autorização de quem transmite.
 
 **Versão de teste para Windows x64.** Entre com sua conta Telei ou use um servidor privado. O modo `--demo` preserva o protótipo histórico com personagens e conversas fictícias. Ainda falta validar a mesma versão em dois computadores físicos, na rede local e pela internet.
 

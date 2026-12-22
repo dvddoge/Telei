@@ -71,6 +71,10 @@ pub struct Window {
 }
 
 impl Window {
+    pub fn identity(&self) -> (isize, u32, u32) {
+        (self.handle, self.pid, self.thread)
+    }
+
     fn check(&self) -> Result<()> {
         let hwnd = HWND(self.handle as _);
         let mut pid = 0;
@@ -125,9 +129,7 @@ impl Target {
     pub fn same_source(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Monitor(a), Self::Monitor(b)) => a.handle == b.handle,
-            (Self::Window(a), Self::Window(b)) => {
-                (a.handle, a.pid, a.thread) == (b.handle, b.pid, b.thread)
-            }
+            (Self::Window(a), Self::Window(b)) => a.identity() == b.identity(),
             _ => false,
         }
     }

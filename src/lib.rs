@@ -4,6 +4,7 @@ pub mod capture;
 pub mod codec;
 pub mod control;
 pub mod input;
+pub mod permission_toast;
 mod net;
 pub mod session;
 pub mod supabase;

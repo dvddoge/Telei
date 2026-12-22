@@ -356,12 +356,7 @@ impl App {
             }
             right -= 159.;
         } else if self.m.real && self.m.live.is_some() {
-            let pending = self
-                .m
-                .access
-                .iter()
-                .filter(|a| **a == Access::Pending)
-                .count();
+            let pending = self.bridge.viewers.iter().filter(|v| v.request).count();
             let title = if pending == 0 {
                 "Ao vivo".into()
             } else {

@@ -111,7 +111,9 @@ impl Room {
         let Some(p) = self.peers.iter_mut().find(|p| p.id == id) else {
             return;
         };
-        if p.status() == Access::Denied {
+        if p.status() == Access::Denied
+            || (matches!(access, Access::Allowed(g) if g.any()) && !p.request && !p.rights().any())
+        {
             return;
         }
         if p.rights().any() {
@@ -153,7 +155,7 @@ impl Room {
         };
         if let Access::Allowed(g) = p.status() {
             match cmd {
-                Command::Request => p.request = true,
+                Command::Request if !g.any() => p.request = true,
                 Command::Input(epoch, event) if g.any() => {
                     self.device.apply(display, g, epoch, event)
                 }

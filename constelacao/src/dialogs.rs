@@ -166,7 +166,7 @@ impl App {
                             text(&p,x+84.,y+49.,"Você decide quem pode controlar.",normal(14.),SOFT);
                             paragraph(&p,x+2.,y+89.,w-5.,"As permissões aparecem ao transmitir. Aceite a pessoa como espectadora antes de liberar o controle. F8 revoga os dois acessos.",SOFT);
                         }else{
-                            paragraph(&p,x+2.,y,w-4.,if self.bridge.view_only {"Confira o código por voz antes de aceitar. Janelas permitem somente visualização."}else{"Confira o código por voz. Só uma pessoa pode controlar por vez. F8 revoga mouse e teclado."},SOFT);
+                            paragraph(&p,x+2.,y,w-4.,if self.bridge.view_only {"Janelas permitem somente visualização."}else{"Confira o código por voz. Só uma pessoa pode controlar por vez. F8 revoga mouse e teclado."},SOFT);
                             let mut cy=y+90.;
                             for (i,a) in self.m.access.into_iter().enumerate(){
                                 if a==crate::model::Access::Outside{continue}
@@ -181,7 +181,7 @@ impl App {
                                 if self.m.real && !pending {
                                     fit(&p,x+56.,cy+31.,w-270.,&peer.route,normal(11.),DIM);
                                 }
-                                if (pending || !self.bridge.view_only) && btn(u,r(end-111.,cy-19.,109.,38.),("admit",i,peer.id),"",if pending{"Aceitar"}else{"Permissões"},if pending{Primary}else{Quiet}){
+                                if (!self.m.real || peer.request || self.m.controller()==Some(i)) && !self.bridge.view_only && btn(u,r(end-111.,cy-19.,109.,38.),("admit",i,peer.id),"",if pending{"Aceitar"}else{"Permissões"},if pending{Primary}else{Quiet}){
                                     self.act(if pending{Action::Admit(i)}else{Action::Open(Access(i))})
                                 }
                                 if btn(u,r(end-210.,cy-19.,94.,38.),("reject",i,peer_id),"",if pending{"Recusar"}else{"Remover"},Ghost){self.act(Action::Refuse(i))}

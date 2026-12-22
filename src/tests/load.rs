@@ -53,19 +53,19 @@ fn measure(f: Format, count: usize, seconds: u64) -> anyhow::Result<()> {
     }
     let lives: Vec<_> = sessions.0.iter().map(Arc::as_ref).collect();
     until(|| host.room.lock().unwrap().peers.len() == count, &lives);
-    assert_eq!(host.video.receiver_count(), 0);
     if count == 6 {
         let extra = Live::join(&ctx, &ticket, "Excedente".into())?;
         until(|| extra.done(), &lives);
         assert!(extra.frame.lock().unwrap().is_none());
     }
-    {
-        let mut room = host.room.lock().unwrap();
-        for i in 0..count {
-            let id = room.peers[i].id;
-            room.decide(id, Access::Allowed(Grant::default()));
-        }
-    }
+    assert!(
+        host.room
+            .lock()
+            .unwrap()
+            .peers
+            .iter()
+            .all(|p| !p.rights().any())
+    );
     until(|| host.video.receiver_count() == count, &lives);
     let viewers = &lives[1..];
     let width = f.w as usize;
@@ -229,8 +229,7 @@ fn measure(f: Format, count: usize, seconds: u64) -> anyhow::Result<()> {
     assert!(
         viewers
             .iter()
-            .all(|v| !v.done()
-                && matches!(*v.status.lock().unwrap(), Access::Allowed(g) if !g.any()))
+            .all(|v| !v.done() && *v.status.lock().unwrap() == Access::ViewOnly)
     );
     eprintln!("Target {} Mbps", rate.target);
     eprintln!("Encoder: {}", if enc.using_gpu() { "GPU" } else { "CPU" });

@@ -57,6 +57,7 @@ pub struct Studio {
     error: String,
     toast: Option<(String, Instant)>,
     full: bool,
+    permission: telei::permission_toast::PermissionToast,
     grant: Grant,
     control: bool,
     modifiers: Modifiers,
@@ -116,6 +117,7 @@ impl Studio {
             error: String::new(),
             toast: None,
             full: false,
+            permission: Default::default(),
             grant: Default::default(),
             control: false,
             modifiers: Default::default(),
@@ -157,6 +159,7 @@ impl Studio {
         self.full = false;
         self.control = false;
         self.prev = Default::default();
+        self.permission = Default::default();
         self.asked = None;
         self.texture = None;
         self.preview = false;
@@ -208,17 +211,6 @@ impl Studio {
         }
         if self.live() {
             self.tracks = l.tracks.lock().unwrap().clone();
-            let room = l.room.lock().unwrap();
-            if self.dialog.is_none()
-                && room.peers.iter().any(|p| {
-                    p.status() == Access::Pending || (p.request && room.controller().is_none())
-                })
-            {
-                self.dialog = Some(Dialog::People);
-                ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
-                    UserAttentionType::Informational,
-                ));
-            }
         }
     }
     fn sync_tracks(&self) {
@@ -409,6 +401,12 @@ impl eframe::App for Studio {
                 self.resize(ui, w, h);
             });
         self.dialogs(ctx);
+        if self.live()
+            && self.dialog.is_none()
+            && let Some(l) = &self.session
+        {
+            self.permission.show(ctx, l);
+        }
         if let Some((msg, when)) = &self.toast
             && when.elapsed() < Duration::from_secs(5)
         {

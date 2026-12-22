@@ -70,7 +70,7 @@ impl Studio {
                         ui.label(RichText::new("01    Prepare a tela").font(face(16.)));
                         para(ui,"Escolha um monitor inteiro e confira a prévia. O Telei tenta ocultar a própria janela da captura. Feche dados sensíveis e silencie notificações antes de transmitir.");
                         ui.label(RichText::new("02    Convide seus amigos").font(face(16.)));
-                        para(ui,"Inicie a transmissão e envie o convite em particular. No outro PC, abra Assistir e cole o convite. Antes de aceitar, compare o código mostrado nos dois computadores por voz.");
+                        para(ui,"Inicie a transmissão e envie o convite em particular. No outro PC, abra Assistir e cole o convite. Quem tem o convite pode assistir. Antes de permitir controle, compare o código mostrado nos dois computadores por voz.");
                         ui.label(RichText::new("03    Fique no controle").font(face(16.)));
                         para(ui,"Autorize apenas pessoas de confiança. Mouse e teclado dão acesso a outros programas do computador. Use F8 para retirar as permissões. Encerrar a transmissão invalida o convite.");
                         para(ui,"Uma conexão pode usar relays da n0. O convite inclui endereços de rede. RTT mede ida e volta de rede, sem incluir captura, decodificação ou exibição.");
@@ -262,17 +262,7 @@ impl Studio {
                     .font(face(15.)),
             );
             match peer.status() {
-                Access::Pending => {
-                    para(ui, "Quer assistir à sua tela.");
-                    ui.horizontal(|ui| {
-                        if ui.button(RichText::new("Aceitar").color(MINT)).clicked() {
-                            decision = Some((id, Access::Allowed(Grant::default())));
-                        }
-                        if ui.button("Recusar").clicked() {
-                            decision = Some((id, Access::Denied));
-                        }
-                    });
-                }
+                Access::Pending => para(ui, "Conectando…"),
                 Access::Allowed(g) => {
                     let label = match (g.mouse, g.keys) {
                         (true, true) => "Mouse e teclado",
@@ -283,7 +273,10 @@ impl Studio {
                     };
                     para(ui, &format!("{label}   ·   {}", peer.link));
                     ui.horizontal_wrapped(|ui| {
-                        if room.controller().is_none() && ui.button("Dar controle").clicked() {
+                        if peer.request
+                            && room.controller().is_none()
+                            && ui.button("Dar controle").clicked()
+                        {
                             self.grant = Default::default();
                             self.dialog = Some(Dialog::Grant(id));
                         }

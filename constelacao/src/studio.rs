@@ -85,6 +85,10 @@ impl App {
                 if close(u, right - 7., y + 35.) {
                     self.act(Action::Close)
                 }
+                if stage == 0 && self.presets.visible {
+                    self.preset_list(u, r(x, y, rw, h));
+                    return;
+                }
                 let step_w = (rw - 11.) / 4.;
                 let progress = if self.m.reduced {
                     stage as f32
@@ -156,7 +160,17 @@ impl App {
                         }
                     }
                 }
-                eyebrow(&p, x, y + 35., "TRANSMITIR TELA", IRIS);
+                eyebrow(
+                    &p,
+                    x,
+                    y + 35.,
+                    if self.presets.editing() {
+                        "CONFIGURAR PRESET"
+                    } else {
+                        "TRANSMITIR TELA"
+                    },
+                    IRIS,
+                );
                 if !wide {
                     let source = self.m.studio.source;
                     tag(
@@ -170,7 +184,17 @@ impl App {
                         },
                     );
                 }
-                title(&p, x, y + 151. + offset, rw, TITLES[stage], 25., FG);
+                if stage == 3 && self.presets.editing() {
+                    u.put(
+                        r(x, y + 131., rw, 39.),
+                        TextEdit::singleline(&mut self.presets.name)
+                            .hint_text("Nome do preset")
+                            .char_limit(32)
+                            .font(bold(17.)),
+                    );
+                } else {
+                    title(&p, x, y + 151. + offset, rw, TITLES[stage], 25., FG);
+                }
                 let body = r(x, y + 183. + offset, rw, h - 273.);
                 match stage {
                     0 => self.sources(u, body),
@@ -194,6 +218,22 @@ impl App {
                     && stage == 0
                     && self.bridge.targets.get(self.m.studio.source).is_none()
                 {
+                    return;
+                }
+                if stage == 3 && self.presets.editing() {
+                    if btn(
+                        u,
+                        r(right - 211., cy - 23., 211., 46.),
+                        "save-preset",
+                        ic::CHECK,
+                        "Salvar preset",
+                        Primary,
+                    ) {
+                        if self.presets.save_named(&mut self.m, &self.bridge) {
+                            self.presets.open();
+                            self.act(Action::Open(Panel::Source));
+                        }
+                    }
                     return;
                 }
                 if btn(
@@ -666,7 +706,7 @@ impl App {
             ),
             (
                 ic::LOCK_SIMPLE,
-                "Você aprova quem assiste",
+                "Quem está no canal pode assistir",
                 if self.bridge.selected_window(s) {
                     "Somente visualização".into()
                 } else {

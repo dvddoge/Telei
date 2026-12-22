@@ -223,7 +223,12 @@ async fn serve(
         Ok::<_, anyhow::Error>((tx, rx, name))
     })
     .await??;
-    let (access, mut permission) = watch::channel(Access::Pending);
+    let initial = if display.is_some() {
+        Access::Allowed(Grant::default())
+    } else {
+        Access::ViewOnly
+    };
+    let (access, mut permission) = watch::channel(initial);
     {
         let mut room = l.room.lock().unwrap();
         ensure!(!l.done());
@@ -240,25 +245,10 @@ async fn serve(
         )?;
     }
     tx.set_priority(10)?;
+    // Preserve the two-message handshake for existing viewers.
     write(&mut tx, &Access::Pending).await?;
-    tokio::select! {
-        r=permission.changed()=>r?,
-        _=tokio::time::sleep(Duration::from_secs(90))=>bail!("Tempo de aprovação esgotado"),
-        _=c.closed()=>bail!("Saiu")
-    };
-    let state = *permission.borrow_and_update();
-    // A fast grant can replace the approval before the watch receiver wakes.
-    // Keep the handshake view-only and send control as a separate update.
-    let approval = match state {
-        Access::Allowed(g) if g.any() => Access::Allowed(Grant::default()),
-        Access::Allowed(_) | Access::ViewOnly => state,
-        _ => bail!("Entrada recusada"),
-    };
-    write(&mut tx, &approval).await?;
+    write(&mut tx, &initial).await?;
     write(&mut tx, &f).await?;
-    if approval != state {
-        write(&mut tx, &state).await?;
-    }
     let update = async {
         loop {
             permission.changed().await?;
@@ -383,7 +373,7 @@ async fn guest(
     for attempt in 0..=RETRIES {
         if attempt > 0 {
             *l.link.lock().unwrap() = format!("Reconectando… {attempt}/{RETRIES}");
-            l.warn("Conexão perdida. O anfitrião precisa aprovar sua entrada novamente.".into());
+            l.warn("Conexão perdida. Reconectando sem controle remoto.".into());
             tokio::time::sleep(Duration::from_secs(1 << (attempt - 1))).await;
         }
         let c = match timeout(Duration::from_secs(20), ep.connect(t.addr.clone(), ALPN)).await {
@@ -434,7 +424,7 @@ async fn watch_guest(
         .await?
         .context("Convite recusado ou sala cheia")?;
     ensure!(initial == Access::Pending, "Resposta inválida da sala");
-    *l.link.lock().unwrap() = "Aguardando aprovação".into();
+    *l.link.lock().unwrap() = "Conectando à transmissão…".into();
     let approval: Access = read(&mut rx)
         .await
         .context("Entrada recusada ou convite encerrado")?;

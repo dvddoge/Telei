@@ -18,6 +18,7 @@ use illustration::Scene;
 use illustration::*;
 mod call;
 mod dialogs;
+mod presets;
 mod qa;
 mod reel;
 mod shell;
@@ -43,6 +44,7 @@ struct App {
     bridge: bridge::Bridge,
     online: online::Online,
     local: Option<local::Local>,
+    presets: presets::Presets,
     cmd: Option<Action>,
     sky: sky::Sky,
     art: Art,
@@ -97,6 +99,7 @@ impl App {
         });
         Self {
             motion: Default::default(),
+            presets: presets::Presets::load(local.as_ref(), &mut m),
             m,
             bridge,
             local,
@@ -135,7 +138,14 @@ impl App {
             ctx.request_repaint();
             return;
         }
+        let publishing = self.m.real && matches!(a, Action::Publish) && self.m.live.is_none();
         self.bridge.dispatch(ctx, &mut self.m, a);
+        if publishing && self.m.live.is_some() {
+            self.presets.remember(&mut self.m, &self.bridge);
+        }
+        if self.m.panel == Some(Panel::Source) && dialog.is_none() {
+            self.presets.open();
+        }
         if self.m.page != old {
             self.motion.page_in(self.previous);
         }
@@ -424,6 +434,9 @@ impl eframe::App for App {
         }
         if let Some(a) = self.cmd.take() {
             self.dispatch(ctx, a)
+        }
+        if self.m.panel.is_none() {
+            self.bridge.permission_toast(ctx);
         }
         self.toast(ctx);
         if let Some(film) = &mut self.reel {

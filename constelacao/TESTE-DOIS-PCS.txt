@@ -24,15 +24,13 @@ PC A | Anfitrião
    de Notas. Clique em Atualizar se a janela foi aberta depois do estúdio.
 4. Comece em 720p, 30 fps e 4 Mb/s. Deixe todas as faixas de áudio desligadas.
 5. Em Ver prévia, confirme que aparece apenas a janela escolhida.
-   Clique em Iniciar transmissão e aguarde o pedido da pessoa no PC B.
-6. Abra Ver espectadores. Compare por voz o código de identificação do PC B
-   antes de aceitar. Sem aprovação a pessoa não recebe áudio nem vídeo.
+   Clique em Iniciar transmissão.
+6. Abra Ver espectadores e confira a entrada automática do PC B.
 
 PC B | Espectador
 ------------------
-1. No cartão de quem transmite, clique em Assistir. Informe ao anfitrião
-   o código curto exibido.
-2. Após o aceite, confira se vê o texto e a indicação Somente visualização.
+1. No cartão de quem transmite, clique em Assistir.
+2. Confira se vê o texto e a indicação Somente visualização sem aprovação.
    Use o ícone Conexão no topo para ver a rota, o RTT e as medidas do vídeo.
    Direta e Relay são rotas possíveis. O RTT mede a ida e a volta dos dados
    na rede. A latência percebida do vídeo também inclui captura e exibição.

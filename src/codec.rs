@@ -59,6 +59,7 @@ pub struct Codec {
     hardware: Option<Hardware>,
     dxva: Option<IMFDXGIDeviceManager>,
     require_key: bool,
+    parameter_sets: Vec<u8>,
     fmt: Format,
     encode: bool,
     timestamp: i64,
@@ -127,6 +128,7 @@ impl Codec {
                 hardware,
                 dxva: None,
                 require_key: false,
+                parameter_sets: Vec::new(),
                 fmt: f,
                 encode,
                 timestamp: 0,
@@ -343,16 +345,20 @@ impl Codec {
 
     pub fn compress(&mut self, bgra: &[u8], force: bool) -> Result<Vec<Vec<u8>>> {
         let first = self.timestamp == 0;
-        let output = self.encode_frame(bgra, force);
-        if self.hardware.is_some()
-            && output.as_ref().map_or(true, |batch| {
-                batch.is_empty()
-                    || (first
-                        && !batch
-                            .iter()
-                            .any(|data| is_idr(data) && has_nal(data, 7) && has_nal(data, 8)))
-            })
-        {
+        let mut output = self.encode_frame(bgra, force);
+        if self.hardware.is_none() {
+            return output;
+        }
+        if output.as_mut().map_or(true, |batch| {
+            let mut key = false;
+            for data in batch.iter_mut().filter(|data| is_idr(data)) {
+                key = true;
+                if !prepare_keyframe(data, &mut self.parameter_sets) {
+                    return true;
+                }
+            }
+            batch.is_empty() || (first && !key)
+        }) {
             #[cfg(test)]
             eprintln!(
                 "GPU indisponível, alternando para CPU: {:?}",
@@ -481,6 +487,41 @@ fn without_padding(bytes: &[u8]) -> &[u8] {
     let clean = prefix.strip_suffix(&[0]).unwrap_or(prefix);
     if clean.is_empty() { bytes } else { clean }
 }
+// Some hardware encoders only send SPS/PPS at startup. New viewers start
+// at the next IDR and need those headers from this same encoder instance.
+fn prepare_keyframe(data: &mut Vec<u8>, headers: &mut Vec<u8>) -> bool {
+    let mut starts = data
+        .windows(4)
+        .enumerate()
+        .filter(|(_, s)| s[..3] == [0, 0, 1])
+        .map(|(i, s)| (i, s[3] & 31))
+        .peekable();
+    let mut sets = [None, None];
+    while let Some((start, kind)) = starts.next() {
+        if kind == 5 {
+            break;
+        }
+        if matches!(kind, 7 | 8) {
+            let end = starts.peek().map_or(data.len(), |&(i, _)| i);
+            sets[(kind - 7) as usize] = Some(&data[start + 3..end]);
+        }
+    }
+    match sets {
+        [Some(sps), Some(pps)] => {
+            headers.clear();
+            for set in [sps, pps] {
+                headers.extend_from_slice(&[0, 0, 0, 1]);
+                headers.extend_from_slice(set);
+            }
+        }
+        [None, None] if !headers.is_empty() => {
+            data.splice(..0, headers.iter().copied());
+        }
+        _ => return false,
+    }
+    true
+}
+
 pub fn is_idr(data: &[u8]) -> bool {
     has_nal(data, 5)
 }
@@ -492,6 +533,22 @@ fn has_nal(data: &[u8], kind: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn joining_viewer_gets_headers_from_this_encoder() {
+        let mut headers = Vec::new();
+        let mut key = vec![0, 0, 1, 0x65, 42];
+        assert!(!prepare_keyframe(&mut key, &mut headers));
+        let mut first = vec![0, 0, 0, 1, 0x67, 10, 0, 0, 1, 0x68, 20, 0, 0, 1, 0x65, 41];
+        assert!(prepare_keyframe(&mut first, &mut headers));
+        assert!(prepare_keyframe(&mut key, &mut headers));
+        assert_eq!(
+            key,
+            vec![
+                0, 0, 0, 1, 0x67, 10, 0, 0, 0, 1, 0x68, 20, 0, 0, 1, 0x65, 42
+            ]
+        );
+    }
+
     // Inventory only. Advertising an MFT does not prove it supports our input
     // geometry, rate, low-latency mode or the required driver.
     #[test]

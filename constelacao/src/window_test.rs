@@ -137,11 +137,6 @@ fn window_broadcast() {
         assert_eq!(v.page, Page::Watch);
         wait_for!({
             host.poll(&ctx, &mut h);
-            h.access[0] == Access::Pending
-        });
-        host.dispatch(&ctx, &mut h, Action::Admit(0));
-        wait_for!({
-            host.poll(&ctx, &mut h);
             viewer.poll(&ctx, &mut v);
             viewer.ready()
         });

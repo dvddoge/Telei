@@ -37,9 +37,11 @@ Compartilhar uma tela
 2. A faixa Sistema envia todo o som do computador, mesmo para uma
    janela. Desligue essa faixa para evitar eco durante a chamada.
 3. Clique em Iniciar transmissão. Os participantes do canal podem
-   usar Assistir no seu cartão. Confira a identificação do espectador
-   antes de aprovar o pedido. A janela permite apenas visualização.
-4. Ao compartilhar o monitor, conceda controle só a quem você conhece.
+   usar Assistir no seu cartão e entram diretamente. A janela permite
+   apenas visualização. Nas próximas transmissões, use a última
+   configuração ou crie um preset com nome.
+4. Ao compartilhar o monitor, confira o código por voz e escolha
+   mouse ou teclado no aviso antes de permitir o controle.
    F8 revoga o controle remoto. Para continuar falando sem enviar a
    tela, encerre apenas a transmissão.
 

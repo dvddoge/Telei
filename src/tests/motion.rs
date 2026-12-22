@@ -151,13 +151,14 @@ fn moving_window() -> anyhow::Result<()> {
         guests.push(Live::join(&ctx, &ticket, format!("Local {i}"))?);
     }
     until(|| host.room.lock().unwrap().peers.len() == count, &[&host]);
-    {
-        let mut room = host.room.lock().unwrap();
-        for i in 0..count {
-            let id = room.peers[i].id;
-            room.decide(id, Access::Allowed(Grant::default()));
-        }
-    }
+    assert!(
+        host.room
+            .lock()
+            .unwrap()
+            .peers
+            .iter()
+            .all(|p| !p.rights().any())
+    );
     until(
         || guests.iter().all(|g| g.frame.lock().unwrap().is_some()),
         &[&host],

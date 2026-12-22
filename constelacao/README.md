@@ -30,16 +30,22 @@ O script cria um ZIP em `dist` com o executável, a DLL `vcruntime140.dll`, o ro
 2. Use **Criar servidor** e, como proprietário, **Convidar ao servidor**. O acesso é liberado imediatamente. Cada pessoa escolhe quando entrar no canal de voz. O microfone começa desligado.
 3. Entrem no mesmo canal. Clique em **Transmitir tela**, escolha uma janela ou monitor e confira a prévia. A faixa **Sistema** envia todo o som do PC, inclusive ao compartilhar uma janela.
 4. Clique em **Iniciar transmissão**. No outro PC, use **Assistir** no cartão de quem transmite. A conexão pode usar um retransmissor.
-5. Confira a identificação do espectador antes de aprovar o pedido. Compartilhar uma janela permite somente visualização. Ao transmitir o monitor, o controle remoto exige autorização separada. **F8** revoga o controle.
+5. A entrada é direta. Para um pedido de controle, confira o código por voz e selecione mouse, teclado ou ambos no aviso antes de permitir. Recusar mantém a visualização. Compartilhar uma janela permite somente visualização. Ao transmitir o monitor, o controle remoto exige autorização separada. **F8** revoga o controle.
 6. Encerre a transmissão para continuar apenas com a voz. Sair do canal encerra a transmissão.
+
+### Presets de transmissão
+
+Após a primeira transmissão, **Transmitir tela** exibe a última configuração. Clique em **Usar** para ir à prévia e em **Iniciar transmissão** para publicar. **Criar preset** abre as etapas de configuração. Escolha o nome na prévia e salve sem entrar ao vivo. Use **Editar** para alterar um preset.
+
+O arquivo local `%LOCALAPPDATA%\Telei\presets-v1.json` guarda os nomes, a identificação da fonte, o vídeo e as faixas de áudio, incluindo aplicativos selecionados. Nenhuma autorização de controle é salva. Se a fonte não estiver disponível, selecione outra.
 
 ### Janelas e conexão
 
 A prévia e a transmissão mantêm o mesmo objeto de captura do Windows. Se uma janela estática deixar de gerar quadros, o Telei renova a sessão nesse objeto. Redimensionar a janela preserva a proporção dentro do vídeo negociado. Minimizar, ocultar ou fechar a fonte encerra a captura. Para retomá-la, restaure a janela, escolha a fonte e inicie outra transmissão. A aplicação não troca automaticamente para uma tela inteira.
 
-O anfitrião pode aprovar novos espectadores durante o controle remoto. Só uma pessoa por vez pode controlar a tela. Ao encerrar a transmissão, todas as faixas do mixer desligam e os ganhos configurados são mantidos. Se a saída do espectador falhar, o Telei tenta reabrir a saída padrão a cada dois segundos. Na chamada social, uma falha na saída também desliga o microfone. Confira o dispositivo e clique em **Ouvir** para retomar a escuta. Ative o microfone novamente quando quiser falar.
+Novos espectadores podem entrar durante o controle remoto. Só uma pessoa por vez pode controlar a tela. Ao encerrar a transmissão, todas as faixas do mixer desligam e os ganhos configurados são mantidos. Se a saída do espectador falhar, o Telei tenta reabrir a saída padrão a cada dois segundos. Na chamada social, uma falha na saída também desliga o microfone. Confira o dispositivo e clique em **Ouvir** para retomar a escuta. Ative o microfone novamente quando quiser falar.
 
-No PC que assiste, abra **Conexão** para conferir rota, RTT, resolução e quadros recebidos. No anfitrião, **Ver espectadores** mostra a rota de cada conexão. **Conexão** dá acesso às estatísticas de envio e ao alvo de bitrate. Se a rede cair, o espectador pode reconectar automaticamente, mas o anfitrião precisará aprovar a entrada e o controle novamente.
+No PC que assiste, abra **Conexão** para conferir rota, RTT, resolução e quadros recebidos. No anfitrião, **Ver espectadores** mostra a rota de cada conexão. **Conexão** dá acesso às estatísticas de envio e ao alvo de bitrate. Se a rede cair, o espectador pode reconectar automaticamente, mas o anfitrião precisará autorizar novamente o controle.
 
 ## Demonstração local
 

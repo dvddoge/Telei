@@ -93,13 +93,7 @@ impl App {
                 if res.clicked() {
                     self.act(Action::Open(Panel::Controls))
                 }
-                if let Some(i) = self
-                    .m
-                    .access
-                    .iter()
-                    .enumerate()
-                    .position(|(i, a)| *a == Access::Pending || self.bridge.viewers[i].request)
-                {
+                if !self.m.real && self.m.access.contains(&Access::Pending) {
                     let tile = r(
                         view.left() + 14.,
                         view.bottom() - 60.,
@@ -107,31 +101,14 @@ impl App {
                         46.,
                     );
                     card(&p, tile, 12, alpha(BG, 0.94), rgb(0x675184));
-                    if self.m.real {
-                        icon(&p, tile.left() + 26., tile.center().y, ic::USER, 18., IRIS)
-                    } else {
-                        self.art
-                            .avatar(&p, tile.left() + 26., tile.center().y, 27., 1, 0.);
-                    }
-                    let peer = &self.bridge.viewers[i];
+                    self.art
+                        .avatar(&p, tile.left() + 26., tile.center().y, 27., 1, 0.);
                     fit(
                         &p,
                         tile.left() + 49.,
                         tile.center().y,
                         tile.width() - 160.,
-                        &if self.m.real {
-                            format!(
-                                "{} {}",
-                                peer.name,
-                                if peer.request {
-                                    "pediu controle"
-                                } else {
-                                    "quer assistir"
-                                }
-                            )
-                        } else {
-                            "Luna quer assistir".into()
-                        },
+                        "Luna quer assistir",
                         bold(13.),
                         FG,
                     );
@@ -321,7 +298,7 @@ impl App {
                     FG,
                 );
             }
-            if res.on_hover_text("Pedir para assistir à tela").clicked() {
+            if res.on_hover_text("Assistir à tela").clicked() {
                 self.request_screen(i);
             }
             return;
@@ -768,7 +745,7 @@ impl App {
                 &p,
                 c.x,
                 c.y + d * 0.31,
-                "Aguardando aprovação",
+                "Entrando na transmissão…",
                 head(21.),
                 FG,
             );
