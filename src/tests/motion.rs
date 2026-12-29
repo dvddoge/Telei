@@ -124,8 +124,13 @@ fn moving_window() -> anyhow::Result<()> {
     };
     until(|| target().is_some(), &[]);
     let source = target().unwrap();
-    let (w, h) = source.dimensions(1080);
-    assert_eq!((w, h), (1920, 1080));
+    // Below 1080 the capture has to scale the window.
+    let limit = std::env::var("TELEI_ALTURA")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(1080);
+    let (w, h) = source.dimensions(limit);
+    assert_eq!((w, h), (limit * 16 / 9, limit));
     let ctx = egui::Context::default();
     let host = Live::host(
         &ctx,
@@ -176,7 +181,8 @@ fn moving_window() -> anyhow::Result<()> {
             if let Some(frame) = g.frame.lock().unwrap().take() {
                 let mut n = 0;
                 for bit in 0..16 {
-                    if frame[(48 + bit * 32, 32)].r() > 100 {
+                    let at = |v: usize| v * h as usize / 1080;
+                    if frame[(at(48 + bit * 32), at(32))].r() > 100 {
                         n |= 1 << bit;
                     }
                 }
@@ -191,7 +197,7 @@ fn moving_window() -> anyhow::Result<()> {
     let elapsed = started.elapsed().as_secs_f64();
     let fps: Vec<_> = frames.iter().map(|&n| n as f64 / elapsed).collect();
     eprintln!(
-        "WGC 1080p: {} | FPS distintos {fps:.1?}",
+        "WGC {h}p: {} | FPS distintos {fps:.1?}",
         host.stats.lock().unwrap()
     );
     host.end();

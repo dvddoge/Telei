@@ -2,7 +2,11 @@
 use anyhow::{Context, Result, bail, ensure};
 use eframe::egui::{Color32, ColorImage};
 use serde::{Deserialize, Serialize};
-use std::{mem::ManuallyDrop, sync::Arc};
+use std::{
+    mem::ManuallyDrop,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::{
         Media::MediaFoundation::*,
@@ -12,7 +16,9 @@ use windows::{
 };
 use yuv::*;
 mod hardware;
+mod surface;
 use hardware::Hardware;
+use surface::{Pace, Readback};
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Format {
     pub w: u32,
@@ -58,6 +64,8 @@ pub struct Codec {
     mft: IMFTransform,
     hardware: Option<Hardware>,
     dxva: Option<IMFDXGIDeviceManager>,
+    readback: Option<Readback>,
+    pace: Pace,
     require_key: bool,
     parameter_sets: Vec<u8>,
     fmt: Format,
@@ -127,6 +135,8 @@ impl Codec {
                 mft,
                 hardware,
                 dxva: None,
+                readback: None,
+                pace: Pace::default(),
                 require_key: false,
                 parameter_sets: Vec::new(),
                 fmt: f,
@@ -273,6 +283,9 @@ impl Codec {
                 if !present {
                     continue;
                 }
+                if self.dxva.is_some() && self.read_surface(&s, &mut emit)? {
+                    continue;
+                }
                 let buf = s.ConvertToContiguousBuffer()?;
                 // Lock the D3D surface read-only. A general Lock can copy back
                 // unchanged pixels on Unlock and serialise all six decoders.
@@ -413,6 +426,10 @@ impl Codec {
             return Ok(None);
         }
         self.require_key = false;
+        if self.pace.behind && is_idr(data) {
+            self.leave_gpu();
+        }
+        let started = Instant::now();
         let mut image = None;
         let result = self.submit(
             sample(data.len().try_into()?, Some(data))?,
@@ -430,6 +447,10 @@ impl Codec {
             return self.decode(data, present);
         }
         result?;
+        if self.dxva.is_some() && image.is_some() {
+            let period = Duration::from_secs(1) / self.fmt.fps;
+            self.pace.record(started.elapsed(), period);
+        }
         Ok(image)
     }
     fn convert(&mut self, frame: &[u8]) -> Result<Arc<ColorImage>> {

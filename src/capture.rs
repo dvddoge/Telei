@@ -22,6 +22,8 @@ use windows::{
     },
     core::{BOOL, Interface},
 };
+mod scaler;
+use scaler::Scaler;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Display {
     pub handle: isize,
@@ -263,6 +265,8 @@ pub struct Capture {
     runtime: IDirect3DDevice,
     device: ID3D11Device,
     size: (u32, u32),
+    scaler: Option<Scaler>,
+    cpu_scaling: bool,
 }
 impl Drop for Capture {
     fn drop(&mut self) {
@@ -277,19 +281,7 @@ impl Capture {
     pub fn new(target: Target) -> Result<Self> {
         target.check()?;
         unsafe {
-            let (mut dev, mut ctx) = (None, None);
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                Default::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut dev),
-                None,
-                Some(&mut ctx),
-            )?;
-            let dev = dev.context("Direct3D indisponível")?;
+            let (dev, ctx) = graphics_device()?;
             let dx: IDXGIDevice = dev.cast()?;
             let runtime: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dx)?.cast()?;
             let factory: IGraphicsCaptureItemInterop =
@@ -332,8 +324,10 @@ impl Capture {
                 size: native,
                 session,
                 pool,
-                ctx: ctx.unwrap(),
+                ctx,
                 staging,
+                scaler: None,
+                cpu_scaling: false,
             })
         }
     }
@@ -442,6 +436,10 @@ impl Capture {
             ensure!(
                 desc.Width == w && desc.Height == h && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
             );
+            if (width, height) != (w, h) && self.scale(&tex, (width, height), buf) {
+                frame.Close()?;
+                return Ok(true);
+            }
             self.ctx.CopyResource(&self.staging, &tex);
             frame.Close()?;
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -464,6 +462,63 @@ impl Capture {
         }
         Ok(true)
     }
+
+    /// Shrink on the GPU so only the output pixels cross to RAM. A driver
+    /// that refuses once keeps the CPU path for the rest of this capture.
+    fn scale(&mut self, frame: &ID3D11Texture2D, to: (u32, u32), out: &mut [u8]) -> bool {
+        if self.cpu_scaling {
+            return false;
+        }
+        let result = match self.scaler.take() {
+            Some(scaler) if scaler.fits(self.size, to) => Ok(scaler),
+            _ => Scaler::new(&self.device, &self.ctx, self.size, to),
+        }
+        .and_then(|scaler| {
+            scaler.run(frame, out)?;
+            Ok(scaler)
+        });
+        match result {
+            Ok(scaler) => self.scaler = Some(scaler),
+            Err(_error) => {
+                #[cfg(test)]
+                eprintln!("Escala na GPU indisponível, alternando para CPU: {_error:#}");
+                self.cpu_scaling = true;
+            }
+        }
+        !self.cpu_scaling
+    }
+}
+
+fn graphics_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let create = |flags| {
+        let (mut dev, mut ctx) = (None, None);
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                Default::default(),
+                flags,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                Some(&mut ctx),
+            )
+        }
+        .map(|_| dev.zip(ctx))
+    };
+    // Some adapters have no video engine. Capture still works there.
+    create(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+        .or_else(|_| create(D3D11_CREATE_DEVICE_BGRA_SUPPORT))?
+        .context("Direct3D indisponível")
+}
+
+/// Centered rectangle that keeps the source proportions, as (x, y, w, h).
+fn fit(w: u32, h: u32, tw: u32, th: u32) -> (u32, u32, u32, u32) {
+    let scale = (tw as f64 / w as f64).min(th as f64 / h as f64);
+    let cw = ((w as f64 * scale).round() as u32).clamp(1, tw);
+    let ch = ((h as f64 * scale).round() as u32).clamp(1, th);
+    ((tw - cw) / 2, (th - ch) / 2, cw, ch)
 }
 
 fn resize(src: &[u8], w: u32, h: u32, pitch: usize, out: &mut [u8], tw: u32, th: u32) {
@@ -476,10 +531,8 @@ fn resize(src: &[u8], w: u32, h: u32, pitch: usize, out: &mut [u8], tw: u32, th:
         )
     }
     // Keep the negotiated H.264 canvas fixed when a window changes aspect ratio.
-    let scale = (tw as f64 / w as f64).min(th as f64 / h as f64);
-    let cw = ((w as f64 * scale).round() as u32).clamp(1, tw);
-    let ch = ((h as f64 * scale).round() as u32).clamp(1, th);
-    let (left, top) = (((tw - cw) / 2) as usize, ((th - ch) / 2) as usize);
+    let (left, top, cw, ch) = fit(w, h, tw, th);
+    let (left, top) = (left as usize, top as usize);
     if (cw, ch) != (tw, th) {
         for pixel in out.as_chunks_mut::<4>().0 {
             pixel.copy_from_slice(&[0, 0, 0, 255]);

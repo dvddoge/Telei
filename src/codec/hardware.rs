@@ -1,7 +1,6 @@
 //! System H.264 MFTs are asynchronous. Keep one input in flight and
 //! require low-delay Annex B output so a lagging driver can fall back safely.
 use super::*;
-use std::time::{Duration, Instant};
 
 pub(super) struct Hardware {
     activation: IMFActivate,
