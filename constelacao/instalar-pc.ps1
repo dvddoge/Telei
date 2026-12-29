@@ -32,29 +32,7 @@ $hash=(Get-FileHash -LiteralPath $exe).Hash
 $work = (New-Item -ItemType Directory -Force -Path "$root\target\setup-telei").FullName
 $null = New-Item -ItemType Directory -Force -Path "$root\dist"
 $setup = "$root\dist\Telei-Setup-$version-$($hash.Substring(0,12)).exe"
-Add-Type -AssemblyName System.Drawing
-. "$PSScriptRoot\logo.ps1"
-$sizes = 16,24,32,48,64,128,256
-$ico = [IO.BinaryWriter]::new([IO.File]::Create("$work\Telei.ico"))
-try {
-    $ico.Write([uint16]0)
-    $ico.Write([uint16]1)
-    $ico.Write([uint16]$sizes.Count)
-    $offset=6+16*$sizes.Count
-    foreach ($size in $sizes) {
-        New-TeleiLogo $size "$work\$size.png"
-        $len=(Get-Item -LiteralPath "$work\$size.png").Length
-        $ico.Write([byte]($size%256))
-        $ico.Write([byte]($size%256))
-        $ico.Write([uint16]0)
-        $ico.Write([uint16]1)
-        $ico.Write([uint16]32)
-        $ico.Write([uint32]$len)
-        $ico.Write([uint32]$offset)
-        $offset+=$len
-    }
-    foreach ($size in $sizes) { $ico.Write([IO.File]::ReadAllBytes("$work\$size.png")) }
-} finally { $ico.Dispose() }
+Copy-Item -LiteralPath "$PSScriptRoot\assets\Telei.ico" -Destination $work -Force
 Copy-Item -LiteralPath $exe -Destination "$work\Telei.exe" -Force
 Copy-Item -LiteralPath (& "$PSScriptRoot\runtime.ps1") -Destination $work -Force
 & $editor "$work\Telei.exe" --set-icon "$work\Telei.ico" --set-version-string ProductName Telei --set-version-string FileDescription 'Telei · Constelação' --set-file-version "$version.0" --set-product-version "$version.0"

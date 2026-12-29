@@ -342,7 +342,7 @@ pub fn mark(p: &Painter, x: f32, y: f32, s: f32) {
                 (-4., 7.),
                 (-4., 4.),
             ][..],
-            white(0.42),
+            Color32::from_gray(158),
         ),
         (
             &[
@@ -353,20 +353,7 @@ pub fn mark(p: &Painter, x: f32, y: f32, s: f32) {
                 (37., 3.),
                 (26., 3.),
             ][..],
-            white(0.62),
-        ),
-        (
-            &[
-                (15., -12.),
-                (17., -15.),
-                (20., -16.),
-                (29., -16.),
-                (19., 12.),
-                (17., 15.),
-                (14., 16.),
-                (5., 16.),
-            ][..],
-            FG,
+            Color32::from_gray(220),
         ),
     ] {
         p.add(Shape::convex_polygon(
@@ -378,31 +365,55 @@ pub fn mark(p: &Painter, x: f32, y: f32, s: f32) {
             Stroke::NONE,
         ));
     }
-}
-pub fn window_icon() -> IconData {
-    let mut rgba = Vec::new();
-    for j in 0..96 {
-        for i in 0..96 {
-            let y = (j as f32 - 48.) / 1.8;
-            let x = (i as f32 - 48.) / 1.8 + 18. + y * 0.355;
-            let c = if (10.0..23.).contains(&x) && y.abs() < 16. {
-                mix(FG, rgb(0xffb37a), (y + 16.) / 32.)
-            } else if (-1.0..9.).contains(&x) && (-6.0..8.).contains(&y) {
-                rgb(0x8a7a7c)
-            } else if (25.0..36.).contains(&x) && (-12.0..3.).contains(&y) {
-                rgb(0xc9bcbc)
-            } else {
-                BG
-            };
-            rgba.extend(c.to_array())
+    let mut m = Mesh::default();
+    for (i, (a, b)) in [
+        (15., -12.),
+        (17., -15.),
+        (20., -16.),
+        (29., -16.),
+        (19., 12.),
+        (17., 15.),
+        (14., 16.),
+        (5., 16.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        m.colored_vertex(
+            pos2(x + a * s, y + b * s),
+            mix(Color32::WHITE, Color32::from_gray(178), (b + 16.) / 32.),
+        );
+        if i >= 2 {
+            m.add_triangle(0, i as u32 - 1, i as u32);
         }
     }
+    p.add(Shape::mesh(m));
+}
+pub fn window_icon() -> IconData {
+    // Use the same multi-resolution icon embedded in the Windows executable.
+    let image = image::load_from_memory_with_format(
+        include_bytes!("../assets/Telei.ico"),
+        image::ImageFormat::Ico,
+    )
+    .expect("Ícone do Telei inválido")
+    .into_rgba8();
     IconData {
-        rgba,
-        width: 96,
-        height: 96,
+        width: image.width(),
+        height: image.height(),
+        rgba: image.into_raw(),
     }
 }
+
+#[test]
+fn windows_icon_is_neutral() {
+    let icon = window_icon();
+    assert_eq!((icon.width, icon.height), (256, 256));
+    let pixels = icon.rgba.chunks_exact(4);
+    assert!(pixels.clone().all(|p| p[0] == p[1] && p[1] == p[2]));
+    assert!(pixels.clone().any(|p| p[0] >= 250));
+    assert!(pixels.clone().any(|p| p[0] == 158));
+}
+
 fn decode(ctx: &Context, name: String, mut bytes: &[u8]) -> TextureHandle {
     let mut decoder = png::Decoder::new(&mut bytes);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);

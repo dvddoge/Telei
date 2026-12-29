@@ -67,7 +67,7 @@ try {
   <Resources><Resource Language="pt-BR" /></Resources>
   <Applications>
     <Application Id="Telei" Executable="telei-constelacao.exe" EntryPoint="Windows.FullTrustApplication">
-      <uap:VisualElements DisplayName="Telei" Description="Telei - Constelacao" BackgroundColor="#0e0c16"
+      <uap:VisualElements DisplayName="Telei" Description="Telei - Constelacao" BackgroundColor="#161616"
                           Square44x44Logo="Logo44.png" Square150x150Logo="Logo150.png" />
     </Application>
   </Applications>
