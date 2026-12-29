@@ -12,7 +12,11 @@ Para gerar o ZIP com o endereço e a chave publicável do projeto, execute `./co
 
 A [migração social](supabase/migrations/20261221170000_social.sql) cria oito tabelas privadas com RLS e a função `public.telei_social_v1`. A identidade vem do Auth. [Teste de isolamento](supabase/social-test.sql) usa três identidades temporárias em uma transação revertida. Execute em banco de teste. Não reaplique a migração sobre o esquema existente.
 
-O cliente mantém a sessão em memória, renova o token e consulta atualizações a cada 1 a 4 segundos. O último login assume a presença da conta. Após 30 segundos sem resposta a presença expira. Os canais de voz comportam até oito participantes.
+Marque **Manter-me conectado** somente em um PC pessoal. Na próxima abertura, o Telei troca o token de renovação por uma nova sessão de acesso. A senha e o JWT de acesso ficam apenas na memória. O Windows protege o token de renovação com DPAPI do usuário atual em `%LOCALAPPDATA%\Telei\Auth\session.dat`. A sessão fica vinculada ao projeto Supabase. Só uma instância pode renovar a sessão salva por vez. Quem tiver acesso ao mesmo perfil do Windows poderá abrir o aplicativo com a conta salva.
+
+**Fechar a janela** encerra a presença e preserva a sessão quando a opção está marcada. **Sair da conta** apaga o token salvo e solicita ao Supabase a revogação da sessão atual. Sem rede, **Esquecer sessão neste PC** apaga apenas a cópia local. Falhas temporárias permitem nova tentativa. Restaurar o login não restaura canais de voz, transmissões ou autorizações de controle.
+
+O cliente tenta renovar o token com até 60 segundos de antecedência e consulta atualizações a cada 1 a 4 segundos. A validade efetiva do JWT e a política de rotação são definidas no Supabase. Recomenda-se validade de 3.600 segundos e rotação habilitada. O último login assume a presença da conta. Após 30 segundos sem resposta a presença expira. Os canais de voz comportam até oito participantes.
 
 ## Supabase opcional
 

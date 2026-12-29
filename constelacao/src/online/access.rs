@@ -115,6 +115,8 @@ impl Online {
                 row.center().y,
                 if self.client.as_ref().unwrap().status() == Status::Retrying {
                     "Reconectando…"
+                } else if self.restoring {
+                    "Restaurando sessão…"
                 } else {
                     "Conectando…"
                 },
@@ -122,7 +124,17 @@ impl Online {
                 FG,
             );
             if form_link(ui, "Cancelar", "cancel") {
+                if !self.restoring
+                    && let Some(client) = &self.client
+                    && self.remember
+                    && let Err(e) = client.cancel_login()
+                {
+                    self.error = e.to_string();
+                    return;
+                }
                 self.client = None;
+                self.restoring = false;
+                self.saved_available = hub::Client::has_saved_session();
                 self.error.clear();
             }
             return;
@@ -138,6 +150,23 @@ impl Online {
                 self.mode(false, false, false);
             }
             return;
+        }
+        if self.saved_available && !signup && !confirm {
+            if form_link(ui, "Tentar restaurar sessão", "retry-session") {
+                self.restore();
+                return;
+            }
+            if form_link(ui, "Esquecer sessão neste PC", "forget-session") {
+                match hub::Client::clear_offline_session() {
+                    Ok(()) => {
+                        self.saved_available = false;
+                        self.remember = false;
+                        self.error.clear();
+                    }
+                    Err(e) => self.error = e.to_string(),
+                }
+            }
+            ui.add_space(6.);
         }
         if signup {
             let (_, row) = ui.allocate_space(vec2(w, 94.));
@@ -223,6 +252,16 @@ impl Online {
             enter
         };
         ui.add_space(5.);
+        ui.checkbox(
+            &mut self.remember,
+            RichText::new("Manter-me conectado")
+                .font(normal(15.))
+                .color(FG),
+        )
+        .on_hover_text(
+            "Salva a sessão protegida pelo Windows. Use apenas no seu computador pessoal.",
+        );
+        ui.add_space(8.);
         let (_, cta) = ui.allocate_space(vec2(w, 50.));
         if btn(
             ui,
@@ -548,11 +587,11 @@ impl App {
         let h = if self.online.private {
             if self.online.signup { 738. } else { 577. }
         } else if self.online.signup {
-            562.
+            596.
         } else if self.online.verifying {
-            406.
+            440.
         } else {
-            444.
+            478.
         };
         let origin = ((area.height()
             - h

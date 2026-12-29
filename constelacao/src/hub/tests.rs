@@ -3,6 +3,39 @@ use crate::comms::{Command as Chat, Room};
 use std::{fs, path::PathBuf, thread, time::Instant};
 
 struct Temp(PathBuf);
+
+#[test]
+fn remembered_session_is_private_rotates_and_cannot_return_after_logout() {
+    let tmp = Temp::create();
+    let path = tmp.0.join("session.dat");
+    let open = || storage::SessionFile::open(path.clone(), "https://test.invalid/");
+    let file = open().unwrap();
+    assert!(open().is_err());
+    file.save("first-fake-token").unwrap();
+    let raw = fs::read(&path).unwrap();
+    assert!(!raw.windows(16).any(|v| v == b"first-fake-token"));
+    assert_eq!(file.read().unwrap(), "first-fake-token");
+    file.save("rotated").unwrap();
+    drop(file);
+    assert!(
+        storage::SessionFile::open(path.clone(), "https://other.invalid/")
+            .unwrap()
+            .read()
+            .is_err()
+    );
+    let pending = open().unwrap();
+    pending.cancel_login().unwrap();
+    assert!(pending.save("cancelled").is_err());
+    drop(pending);
+    let file = open().unwrap();
+    assert_eq!(file.read().unwrap(), "rotated");
+    file.forget().unwrap();
+    assert!(file.save("late-refresh").is_err());
+    assert!(!path.exists());
+    drop(file);
+    fs::write(&path, b"corrupt").unwrap();
+    assert!(open().unwrap().read().is_err());
+}
 impl Temp {
     fn create() -> Self {
         let path =

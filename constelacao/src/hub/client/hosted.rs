@@ -9,11 +9,39 @@ pub enum LoginAction {
     Password(String, Option<(String, usize)>),
     Confirm(String),
     Resend,
+    Restore,
+}
+
+fn cancelled(rx: &mut oneshot::Receiver<()>) -> bool {
+    !matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty))
 }
 
 impl Client {
-    pub fn hosted(email: String, action: LoginAction) -> Result<Self> {
-        ensure!(email.trim().contains('@'), "Informe seu e-mail.");
+    pub fn has_saved_session() -> bool {
+        storage::SessionFile::path().is_ok_and(|p| p.is_file())
+    }
+
+    pub fn cancel_login(&self) -> Result<()> {
+        if let Some(file) = &self.saved {
+            file.cancel_login()?;
+        }
+        Ok(())
+    }
+
+    pub fn forget_saved(&self) -> Result<()> {
+        if let Some(file) = &self.saved {
+            file.forget()?;
+        }
+        Ok(())
+    }
+
+    pub fn clear_offline_session() -> Result<()> {
+        storage::SessionFile::open(storage::SessionFile::path()?, "")?.forget()
+    }
+
+    pub fn hosted(email: String, action: LoginAction, remember: bool) -> Result<Self> {
+        let restore = matches!(action, LoginAction::Restore);
+        ensure!(restore || email.trim().contains('@'), "Informe seu e-mail.");
         if let LoginAction::Password(password, register) = &action {
             ensure!(!password.is_empty(), "Informe a senha.");
             if let Some((name, avatar)) = register {
@@ -26,10 +54,21 @@ impl Client {
         }
         let api =
             Supabase::load()?.context("Esta versão não tem um projeto Supabase configurado.")?;
+        let remember = remember || restore;
+        let saved =
+            if !matches!(action, LoginAction::Resend) && (remember || Self::has_saved_session()) {
+                Some(Arc::new(storage::SessionFile::open(
+                    storage::SessionFile::path()?,
+                    api.project_url(),
+                )?))
+            } else {
+                None
+            };
+        let store = saved.clone();
         let (commands, rx) = mpsc::channel(32);
         let (state, status) = watch::channel(Status::Connecting);
         let (tx, errors) = mpsc::channel(8);
-        let (stop, cancel) = oneshot::channel();
+        let (stop, mut cancel) = oneshot::channel();
         let (directory, search) = watch::channel(String::new());
         let (frames, received) = mpsc::channel(64);
         let audio = Voice {
@@ -61,6 +100,27 @@ impl Client {
                         LoginAction::Confirm(code) => {
                             Some(SocialSession::verify_signup(api, &email, &code).await?)
                         }
+                        LoginAction::Restore => {
+                            let refresh = store.as_ref().context("Sessão ausente.")?.read()?;
+                            let mut retries = 0;
+                            loop {
+                                if cancelled(&mut cancel) {
+                                    return Ok(());
+                                }
+                                match SocialSession::restore(api.clone(), &refresh).await {
+                                    Ok(auth) => break Some(auth),
+                                    Err(e) if SocialSession::network_error(&e) && retries < 3 => {
+                                        worker.state.send_replace(Status::Retrying);
+                                        tokio::select! {
+                                            _ = &mut cancel => return Ok(()),
+                                            _ = tokio::time::sleep(Duration::from_secs(1 << retries)) => {}
+                                        }
+                                        retries += 1;
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                        }
                         LoginAction::Resend => {
                             SocialSession::resend_signup(api, &email).await?;
                             None
@@ -70,19 +130,37 @@ impl Client {
                         worker.state.send_replace(Status::ConfirmEmail);
                         return Ok(());
                     };
+                    if !restore && cancelled(&mut cancel) {
+                        let _ = timeout(Duration::from_secs(3), auth.logout()).await;
+                        return Ok(());
+                    }
+                    if let Some(file) = &store {
+                        if remember {
+                            let file = file.clone();
+                            auth.remember(move |refresh| file.save(refresh))?;
+                        } else {
+                            file.forget()?;
+                        }
+                    }
                     let result = tokio::select! {
                         _=cancel=>Ok(()),
                         result=worker.run(&mut auth)=>result,
                     };
-                    if let Err(ref e) = result {
-                        let _ = worker.errors.try_send(e.to_string());
+                    if remember && store.as_ref().is_some_and(|s| !s.forgotten()) {
+                        let _ = timeout(Duration::from_secs(2), auth.disconnect()).await;
+                    } else {
+                        let _ = timeout(Duration::from_secs(3), auth.logout()).await;
                     }
-                    worker.state.send_replace(Status::Closed);
-                    let _ = timeout(Duration::from_secs(5), auth.logout()).await;
-                    Ok::<(), anyhow::Error>(())
+                    result
                 });
                 if let Err(e) = result {
+                    if SocialSession::revoked(&e) && let Some(file) = &store
+                        && let Err(err) = file.forget() {
+                        let _ = worker.errors.try_send(err.to_string());
+                    }
                     let _ = worker.errors.try_send(e.to_string());
+                }
+                if *worker.state.borrow() != Status::ConfirmEmail {
                     worker.state.send_replace(Status::Closed);
                 }
             })?;
@@ -94,6 +172,7 @@ impl Client {
             audio,
             view,
             directory: Some(directory),
+            saved,
             _stop: stop,
         })
     }
@@ -205,20 +284,25 @@ impl Hosted {
             let leave = next["op"] == "leave";
             let reply = match auth.exchange(next).await {
                 Ok(v) => v,
-                Err(e) if SocialSession::network_error(&e) && !start && failures < 5 => {
+                Err(e) if SocialSession::revoked(&e) => return Err(e),
+                Err(e) if SocialSession::network_error(&e) && failures < 5 => {
                     failures += 1;
                     mesh = None;
                     version.clear();
                     self.view.lock().unwrap().take();
                     self.state.send_replace(Status::Retrying);
-                    if !poll && !leave {
+                    if !poll && !leave && !start {
                         let _ = self.errors.try_send(
                             "Sem confirmação. Confira o servidor antes de repetir.".into(),
                         );
                     }
-                    tokio::time::sleep(Duration::from_secs(failures)).await;
+                    tokio::time::sleep(Duration::from_secs(1 << (failures - 1))).await;
                     while self.commands.try_recv().is_ok() {}
-                    next = json!({"op":"leave"});
+                    next = if start {
+                        json!({"op":"start"})
+                    } else {
+                        json!({"op":"leave"})
+                    };
                     continue;
                 }
                 Err(e) if !poll && !start && !leave && !SocialSession::network_error(&e) => {

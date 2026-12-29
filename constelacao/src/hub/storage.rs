@@ -72,6 +72,95 @@ fn dpapi(bytes: &mut [u8], protect: bool) -> Result<Vec<u8>> {
     }
 }
 
+// One writer for the full rotation lifecycle. Sign-out and any pending
+// refresh share the same lock so a late response cannot recreate a session.
+#[derive(PartialEq)]
+enum SaveState {
+    Pending,
+    Saved,
+    Forgotten,
+}
+pub(super) struct SessionFile {
+    path: PathBuf,
+    project: String,
+    _lock: File,
+    state: std::sync::Mutex<SaveState>,
+}
+
+impl SessionFile {
+    pub(super) fn path() -> Result<PathBuf> {
+        Ok(
+            PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA indisponível")?)
+                .join("Telei")
+                .join("Auth")
+                .join("session.dat"),
+        )
+    }
+    pub(super) fn open(path: PathBuf, project: &str) -> Result<Self> {
+        ensure!(path.is_absolute(), "Pasta de sessão inválida.");
+        fs::create_dir_all(path.parent().context("Pasta inválida")?)?;
+        let guard = lock(&path.with_extension("lock"))
+            .context("Sessão indisponível. Verifique se o Telei já está aberto.")?;
+        Ok(Self {
+            path,
+            project: project.to_owned(),
+            _lock: guard,
+            state: SaveState::Pending.into(),
+        })
+    }
+    pub(super) fn read(&self) -> Result<String> {
+        let mut bytes = fs::read(&self.path)?;
+        let data = dpapi(&mut bytes, false)
+            .context("O Windows não conseguiu abrir a sessão. Entre novamente.")?;
+        let (version, project, refresh): (u8, String, String) = serde_json::from_slice(&data)
+            .map_err(|_| anyhow!("Sessão salva inválida. Entre novamente."))?;
+        ensure!(
+            version == 1 && project == self.project && !refresh.is_empty(),
+            "Sessão incompatível com este projeto. Entre novamente."
+        );
+        Ok(refresh)
+    }
+    pub(super) fn save(&self, refresh: &str) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        ensure!(
+            *state != SaveState::Forgotten && !refresh.is_empty(),
+            "Sessão encerrada."
+        );
+        let mut data = serde_json::to_vec(&(1u8, &self.project, refresh))?;
+        let protected =
+            dpapi(&mut data, true).context("O Windows não conseguiu proteger a sessão.")?;
+        commit(&self.path, &protected)
+            .context("Não foi possível salvar a sessão neste computador.")?;
+        *state = SaveState::Saved;
+        Ok(())
+    }
+    pub(super) fn forgotten(&self) -> bool {
+        *self.state.lock().unwrap() == SaveState::Forgotten
+    }
+    pub(super) fn cancel_login(&self) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if *state == SaveState::Pending {
+            // Cancelling a new login must not erase a previous account.
+            *state = SaveState::Forgotten;
+            return Ok(());
+        }
+        drop(state);
+        self.forget()
+    }
+    pub(super) fn forget(&self) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        *state = SaveState::Forgotten;
+        for path in [self.path.clone(), self.path.with_extension("tmp")] {
+            if let Err(e) = fs::remove_file(path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(e).context("Não foi possível apagar a sessão salva neste PC.");
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn identity(path: &Path, create: bool) -> Result<(SecretKey, [u8; 24])> {
     let secret = if path.try_exists()? {
         dpapi(&mut fs::read(path)?, false)

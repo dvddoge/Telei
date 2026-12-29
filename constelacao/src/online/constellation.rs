@@ -414,6 +414,9 @@ impl App {
             if connected {
                 self.bridge.end_channel(&mut self.m);
                 self.online.logout(&mut self.bridge);
+                if !self.online.error.is_empty() {
+                    self.m.notify(self.online.error.clone());
+                }
                 self.online_page(Page::Home);
             } else {
                 self.online_page(Page::Friends);

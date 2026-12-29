@@ -49,6 +49,19 @@ fn lost_membership_clears_the_active_channel_and_microphone() {
 }
 
 #[test]
+fn remembering_is_opt_in_and_reset_clears_session_state() {
+    let mut net = Online::default();
+    assert!(!net.remember);
+    net.remember = true;
+    net.restoring = true;
+    net.saved_available = true;
+    net.watch_request = Some("old".into());
+    net.logout(&mut bridge::Bridge::default());
+    assert!(!net.remember && !net.restoring && !net.saved_available);
+    assert!(net.watch_request.is_none() && net.room.is_none() && !net.mic);
+}
+
+#[test]
 fn real_account_pages_render_at_minimum_and_desktop_sizes() {
     let ctx = Context::default();
     setup(&ctx);

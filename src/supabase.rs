@@ -7,6 +7,7 @@ mod social;
 pub use account::{Account, SyncTable};
 pub use social::SocialSession;
 
+#[derive(Clone)]
 pub struct Supabase {
     client: Client,
     project: Url,

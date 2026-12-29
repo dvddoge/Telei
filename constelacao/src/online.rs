@@ -13,6 +13,9 @@ pub(super) struct Online {
     cloud: cloud::Cloud,
     email: String,
     password: String,
+    remember: bool,
+    restoring: bool,
+    saved_available: bool,
     pub(crate) signup: bool,
     pub(crate) verifying: bool,
     code: String,
@@ -75,7 +78,27 @@ fn call(view: &View) -> Option<Conversation> {
 }
 
 impl Online {
+    pub(super) fn restore(&mut self) {
+        if hub::Client::has_saved_session() {
+            self.saved_available = true;
+            self.remember = true;
+            self.authenticate(hub::LoginAction::Restore);
+        }
+    }
+
     fn logout(&mut self, bridge: &mut bridge::Bridge) {
+        if let Some(client) = &self.client
+            && let Err(e) = client.forget_saved()
+        {
+            self.reset(bridge);
+            self.saved_available = true;
+            self.error = e.to_string();
+            return;
+        }
+        self.reset(bridge);
+    }
+
+    fn reset(&mut self, bridge: &mut bridge::Bridge) {
         self.voice.stop();
         *self = Self {
             server: self.server.take(),
@@ -161,6 +184,7 @@ impl Online {
         view.chat
             .calls
             .retain(|(_, r)| matches!(r, Conversation::Channel(_)));
+        self.restoring = false;
         self.verifying = false;
         self.code.clear();
         let prev = self.view.as_deref();
@@ -357,7 +381,10 @@ impl Online {
             let signup = self.signup && self.view.is_none();
             let draft = signup.then(|| (self.name.clone(), self.avatar));
             bridge.end_channel(m);
-            self.logout(bridge);
+            let remember = self.remember;
+            self.reset(bridge);
+            self.saved_available = hub::Client::has_saved_session();
+            self.remember = remember;
             self.signup = signup;
             if let Some((name, avatar)) = draft {
                 self.name = name;
@@ -456,7 +483,8 @@ impl Online {
     }
 
     fn authenticate(&mut self, action: hub::LoginAction) {
-        match hub::Client::hosted(self.email.trim().to_owned(), action) {
+        self.restoring = matches!(action, hub::LoginAction::Restore);
+        match hub::Client::hosted(self.email.trim().to_owned(), action, self.remember) {
             Ok(client) => {
                 self.client = Some(client);
                 self.error.clear();

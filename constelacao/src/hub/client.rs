@@ -61,6 +61,7 @@ pub struct Client {
     errors: mpsc::Receiver<String>,
     view: Arc<Mutex<Option<View>>>,
     audio: Voice,
+    saved: Option<Arc<storage::SessionFile>>,
     _stop: oneshot::Sender<()>,
 }
 
@@ -143,6 +144,7 @@ impl Client {
             audio,
             view,
             directory: None,
+            saved: None,
             _stop: stop,
         })
     }

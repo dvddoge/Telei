@@ -71,8 +71,10 @@ impl App {
         setup(ctx);
         let mut m = Model::demo();
         let mut bridge = bridge::Bridge::default();
+        let mut online = online::Online::default();
         if !review && !std::env::args().any(|s| s == "--demo" || s == "--filme") {
             bridge.configure(&mut m);
+            online.restore();
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
             use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
             if let Ok(handle) = cc.window_handle()
@@ -103,7 +105,7 @@ impl App {
             m,
             bridge,
             local,
-            online: Default::default(),
+            online,
             sky,
             art,
             demo_audio,
