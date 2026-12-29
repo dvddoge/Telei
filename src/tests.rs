@@ -8,6 +8,7 @@ use super::{
 use eframe::egui;
 mod load;
 mod motion;
+mod recovery;
 use std::{
     thread,
     time::{Duration, Instant},
@@ -397,7 +398,7 @@ fn two_qualities_are_produced_and_decode() -> anyhow::Result<()> {
             }
         }
         out.sync(&host)?;
-        out.push(&host, &pixels, Instant::now(), true)?;
+        out.push(&host, &pixels, true)?;
         for (i, rx) in [&mut main_rx, &mut light_rx].into_iter().enumerate() {
             while let Ok(p) = rx.try_recv() {
                 let same = matches!(&decoders[i], Some((g, _)) if *g == p.format);

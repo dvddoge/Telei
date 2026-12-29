@@ -80,7 +80,8 @@ pub enum Profile {
 pub struct Packet {
     pub idr: bool,
     pub data: Bytes,
-    /// When the picture was captured. Bounds how old a sent frame can be.
+    /// When the encoder delivered it. Older frames mean a slow path, never a
+    /// slow host.
     pub at: Instant,
     pub format: Format,
     pub kind: Kind,
@@ -504,7 +505,6 @@ fn produce(l: &Arc<Live>, screen: Target, f: Format) -> Result<()> {
     let mut last = Instant::now();
     let mut refreshed = false;
     let mut last_view = last - Duration::from_secs(1);
-    let mut captured = last;
     let mut stats = last;
     let period = Duration::from_secs_f64(1. / f.fps as f64);
     let mut due = Instant::now();
@@ -521,7 +521,6 @@ fn produce(l: &Arc<Live>, screen: Target, f: Format) -> Result<()> {
         let start = Instant::now();
         let new = cap.read(w, h, &mut frame)?;
         if new {
-            captured = start;
             l.diagnostics.capture.record(start.elapsed());
         }
         if had_frame && frame.is_empty() {
@@ -555,9 +554,7 @@ fn produce(l: &Arc<Live>, screen: Target, f: Format) -> Result<()> {
                 last_view = Instant::now();
             }
             if watching {
-                // A repeated picture is not late, only unchanged.
-                let at = if new { captured } else { Instant::now() };
-                out.push(l, &frame, at, new)?;
+                out.push(l, &frame, new)?;
             }
         }
         if stats.elapsed() >= Duration::from_secs(1) {

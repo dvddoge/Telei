@@ -44,7 +44,7 @@ impl Ladder {
         }
     }
 
-    fn go(&mut self, light: bool, now: Instant) -> Step {
+    pub fn go(&mut self, light: bool, now: Instant) -> Step {
         self.light = light;
         self.since = now;
         self.calm = now;

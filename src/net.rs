@@ -437,8 +437,12 @@ async fn watch_guest(
         Ok(())
     };
     let control = async {
+        let acks = || {
+            let heard = c.stats().frame_rx;
+            heard.acks + heard.path_acks
+        };
         loop {
-            write(&mut tx, &l.outbox.next().await).await?;
+            write(&mut tx, &l.outbox.next(acks).await).await?;
         }
         #[allow(unreachable_code)]
         Ok(())

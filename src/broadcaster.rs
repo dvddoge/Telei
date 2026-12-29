@@ -23,6 +23,9 @@ pub(crate) struct Stream {
     last_sent: Instant,
     pub frames: u32,
     pub bytes: usize,
+    /// Simulates a busy host before the next frame.
+    #[cfg(test)]
+    pub stall: Duration,
 }
 impl Stream {
     pub fn new(format: Format) -> Self {
@@ -36,6 +39,8 @@ impl Stream {
             last_sent: now,
             frames: 0,
             bytes: 0,
+            #[cfg(test)]
+            stall: Duration::ZERO,
         }
     }
 
@@ -93,7 +98,7 @@ impl Stream {
                 || self.last_sent.elapsed() >= Duration::from_secs(1))
     }
 
-    pub fn push(&mut self, layer: &Layer, bgra: &[u8], at: Instant, time: &Timing) -> Result<()> {
+    pub fn push(&mut self, layer: &Layer, bgra: &[u8], time: &Timing) -> Result<()> {
         let Some(enc) = self.encoder.as_mut() else {
             return Ok(());
         };
@@ -101,6 +106,8 @@ impl Stream {
         // large keyframes on the shared encoder.
         let force = (self.last_key.elapsed() >= KEY_GAP && layer.refresh.swap(false, AcqRel))
             || self.last_key.elapsed() >= Duration::from_secs(4);
+        #[cfg(test)]
+        std::thread::sleep(std::mem::take(&mut self.stall));
         let start = Instant::now();
         let batch = match enc.compress(bgra, force) {
             Err(_) if enc.kind() == Kind::Av1 => {
@@ -124,7 +131,7 @@ impl Stream {
             let _ = layer.video.send(Packet {
                 idr: key,
                 data: data.into(),
-                at,
+                at: now,
                 format: self.format,
                 kind,
             });
@@ -164,7 +171,6 @@ pub(crate) fn light_plan(f: Format, profile: Profile) -> Option<(Format, Duratio
 
 struct Picture {
     pixels: Vec<u8>,
-    at: Instant,
     fresh: bool,
     stop: bool,
 }
@@ -212,7 +218,6 @@ impl Broadcaster {
                 let slot: Slot = Arc::new((
                     Mutex::new(Picture {
                         pixels: Vec::new(),
-                        at: Instant::now(),
                         fresh: false,
                         stop: false,
                     }),
@@ -243,7 +248,7 @@ impl Broadcaster {
         self.main.due(&l.main) || self.light_due(l)
     }
 
-    pub fn push(&mut self, l: &Live, bgra: &[u8], at: Instant, new: bool) -> Result<()> {
+    pub fn push(&mut self, l: &Live, bgra: &[u8], new: bool) -> Result<()> {
         if let (Some(slot), Some((_, gap))) = (&self.slot, self.light)
             && ((new && self.submitted.elapsed() >= gap) || self.light_due(l))
         {
@@ -251,11 +256,11 @@ impl Broadcaster {
             let mut p = slot.0.lock().unwrap();
             p.pixels.clear();
             p.pixels.extend_from_slice(bgra);
-            (p.at, p.fresh) = (at, true);
+            p.fresh = true;
             slot.1.notify_one();
         }
         if new || self.main.due(&l.main) {
-            self.main.push(&l.main, bgra, at, &l.diagnostics.encode)?;
+            self.main.push(&l.main, bgra, &l.diagnostics.encode)?;
         }
         Ok(())
     }
@@ -276,15 +281,18 @@ fn run_light(l: &Live, slot: &Slot, (w, h): (u32, u32), format: Format) -> Resul
             if p.stop || l.done() {
                 return Ok(());
             }
-            std::mem::take(&mut p.fresh).then(|| {
+            let fresh = std::mem::take(&mut p.fresh);
+            if fresh {
                 std::mem::swap(&mut p.pixels, &mut pixels);
-                p.at
-            })
+            }
+            fresh
         };
         if !stream.sync(l, &l.light).context("Segunda qualidade")? {
             continue;
         }
-        let Some(at) = fresh else { continue };
+        if !fresh {
+            continue;
+        }
         let picture = if (w, h) == (format.w, format.h) {
             &pixels
         } else {
@@ -293,7 +301,7 @@ fn run_light(l: &Live, slot: &Slot, (w, h): (u32, u32), format: Format) -> Resul
             capture::resize(&pixels, w, h, pitch, &mut small, format.w, format.h);
             &small
         };
-        stream.push(&l.light, picture, at, &l.diagnostics.encode_light)?;
+        stream.push(&l.light, picture, &l.diagnostics.encode_light)?;
     }
 }
 

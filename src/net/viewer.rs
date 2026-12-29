@@ -19,6 +19,8 @@ const STALE: Duration = Duration::from_millis(250);
 /// The host sends at least one frame per second, so a live viewer always
 /// acknowledges something within this time.
 const SILENCE: Duration = Duration::from_millis(2500);
+/// How often a viewer without frames checks that its stream still exists.
+const WATCH: Duration = Duration::from_millis(250);
 const AUDIO: [u32; 4] = [128, 96, 64, 48];
 pub(super) const PCM_KBPS: u32 = 1536;
 
@@ -158,6 +160,18 @@ pub(super) async fn send_video(c: &Connection, l: &Live, v: &Viewer) -> Result<(
     let mut current: Option<SendStream> = None;
     let mut behind_since = Instant::now();
     while !l.done() {
+        // A light stream that failed never sends again. Do not wait for it,
+        // neither as the current picture nor as the next one.
+        if ladder.light && !offered() {
+            ladder.go(false, Instant::now());
+            next = v.light.load(Relaxed).then(|| {
+                if company(true) == 0 {
+                    let rate = l.light.rate.load(Relaxed) + 2;
+                    l.main.rate_hint.fetch_min(rate, Relaxed);
+                }
+                Seat::new(&l.main, v)
+            });
+        }
         let received = tokio::select! {
             biased;
             frame = async { next.as_mut().unwrap().frames.recv().await }, if next.is_some() => {
@@ -172,6 +186,7 @@ pub(super) async fn send_video(c: &Connection, l: &Live, v: &Viewer) -> Result<(
                 }
             }
             frame = seat.frames.recv() => frame,
+            _ = tokio::time::sleep(WATCH) => continue,
         };
         let mut strain = false;
         match received {
