@@ -1,5 +1,26 @@
 # Distribuição para Windows x64
 
+## Publicar uma versão com atualização dentro do Telei
+
+O Telei instalado procura versões em [Releases](https://github.com/dvddoge/Telei/releases). Para publicar:
+
+1. Aumente `version` em `constelacao/Cargo.toml` e compile uma vez para atualizar o arquivo de lock.
+2. Envie os commits ao `main`.
+3. Escreva as novidades em um arquivo de texto, uma por linha, começando com `- `. As cinco primeiras aparecem no aviso.
+4. Na raiz do repositório, rode o comando abaixo e confirme.
+
+```powershell
+.\constelacao\publicar.ps1 -Notas novidades.md
+```
+
+O script compila com a configuração do Supabase deste PC, cria o instalador, envia um rascunho, compara o SHA-256 e só então publica. O instalador contém a URL do projeto Supabase e a chave publicável, que passam a ser públicas. Ele não tem assinatura digital, então a primeira instalação pode mostrar o aviso do SmartScreen. A segurança das atualizações depende do acesso à conta do GitHub.
+
+A tag criada também inicia o fluxo descrito em **Automação de versões**. Quem usa a versão 0.2.2 ou anterior precisa instalar manualmente uma vez uma versão a partir da 0.3.0.
+
+O instalador aceita `/ATUALIZAR`, que espera até 30 segundos pelo fechamento do Telei, e `/REABRIR`, que abre o aplicativo no fim. Se a cópia falhar, a versão anterior volta ao lugar.
+
+## Outros formatos
+
 O ZIP serve para testes portáteis. Para instalar com atualizações automáticas, use o **Telei.appinstaller** publicado pelo responsável pela versão junto ao MSIX assinado. O Windows precisa do Instalador de Aplicativo, do Windows 10 build 19041 ou superior e de confiança no certificado do editor. O aplicativo precisa dos componentes de mídia do Windows e de DirectX 12 ou Vulkan.
 
 ## ZIP portátil para distribuição manual

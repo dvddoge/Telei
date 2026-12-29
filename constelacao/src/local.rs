@@ -1,5 +1,5 @@
 //! Somente preferências sem consentimentos e um vocabulário fechado de eventos.
-use crate::model::{Model, Page};
+use crate::model::Model;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
@@ -138,7 +138,7 @@ impl Local {
     pub fn update(&mut self, m: &mut Model, failed: bool) {
         let state = if m.live.is_some() {
             Event::Hosting
-        } else if m.page == Page::Watch {
+        } else if !m.wanted().is_empty() {
             Event::Viewing
         } else {
             Event::Idle

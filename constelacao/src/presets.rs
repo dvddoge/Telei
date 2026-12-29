@@ -66,7 +66,7 @@ impl Preset {
             .iter()
             .position(|t| SourceKey::from(t) == self.source)
     }
-    fn apply(&self, m: &mut Model, bridge: &mut bridge::Bridge) -> Panel {
+    fn apply(&self, m: &mut Model, bridge: &mut bridge::Bridge) -> Next {
         if self.tracks.len() > 2 {
             bridge.programs(m);
         }
@@ -94,15 +94,25 @@ impl Preset {
             }
         }
         if s.source == usize::MAX {
-            m.notify("Fonte indisponível. Escolha outra para continuar.");
-            Panel::Source
+            // The picture on screen belongs to another choice.
+            bridge.clear();
+            m.notify("Essa fonte não está aberta. Escolha outra.");
+            Next::Source
         } else if missing {
-            m.notify("Um aplicativo de áudio saiu. Confira o mixer.");
-            Panel::Mixer
+            m.notify("Um aplicativo de som foi fechado. Confira o som.");
+            Next::Sound
         } else {
-            Panel::Preview
+            Next::Go
         }
     }
+}
+
+/// What is missing before a saved choice can go on air.
+#[derive(Debug, PartialEq)]
+enum Next {
+    Go,
+    Source,
+    Sound,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -115,7 +125,6 @@ struct Library {
 pub struct Presets {
     library: Library,
     file: Option<PathBuf>,
-    pub visible: bool,
     pub name: String,
     editor: Option<usize>,
 }
@@ -162,8 +171,23 @@ impl Presets {
         self.persist(m);
     }
     pub fn open(&mut self) {
-        self.visible = self.library.last.is_some() || !self.library.named.is_empty();
         self.editor = None;
+        self.name.clear();
+    }
+    /// Saved choices for the visual review. Never written to disk.
+    pub fn sample(&mut self, m: &Model, b: &bridge::Bridge) {
+        self.library.last = Preset::capture("Última transmissão".into(), &m.studio, b);
+        self.library.named = ["Jogos com a turma", "Aula"]
+            .into_iter()
+            .filter_map(|name| Preset::capture(name.into(), &m.studio, b))
+            .collect();
+    }
+    pub fn any(&self) -> bool {
+        self.library.last.is_some() || !self.library.named.is_empty()
+    }
+    /// Starts naming the current choices as a new preset.
+    pub fn create(&mut self) {
+        self.editor = Some(self.library.named.len());
         self.name.clear();
     }
     pub fn editing(&self) -> bool {
@@ -201,6 +225,7 @@ impl Presets {
         } else {
             self.library.named[index] = preset;
         }
+        self.editor = None;
         m.notify("Preset salvo");
         self.persist(m);
         true
@@ -208,159 +233,97 @@ impl Presets {
 }
 
 impl App {
-    pub fn preset_list(&mut self, ui: &mut Ui, b: Rect) {
+    /// One click transmits. The pencil only loads the choices.
+    pub fn preset_row(&mut self, ui: &mut Ui, b: Rect) {
         let p = ui.painter().clone();
-        let x = b.left();
-        let y = b.top();
-        let w = b.width();
-        title(&p, x, y + 38., w - 48., "Presets de transmissão", 24., FG);
-        text(
-            &p,
-            x,
-            y + 74.,
-            "Clique em Usar para transmitir imediatamente.",
-            normal(14.),
-            SOFT,
-        );
-        let area = r(x, y + 103., w, b.height() - 186.);
         let lib = &self.presets.library;
         let mut choice = None;
-        scroll(
-            ui,
-            area,
-            "presets",
-            (lib.named.len() + usize::from(lib.last.is_some())) as f32 * 99.,
-            |u, b| {
+        let mut x = b.left();
+        let last = usize::from(lib.last.is_some());
+        let mut area = ui.new_child(UiBuilder::new().max_rect(b).id_salt("preset-row"));
+        ScrollArea::horizontal()
+            .scroll_bar_visibility(scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(&mut area, |ui| {
+                let origin = ui.max_rect().left() - b.left();
                 for (i, item) in lib.last.iter().chain(&lib.named).enumerate() {
-                    let named = i.checked_sub(usize::from(lib.last.is_some()));
-                    let row = r(b.left(), b.top() + i as f32 * 99., b.width() - 12., 90.);
-                    let cy = row.center().y;
-                    let end = row.right();
-                    card(
-                        u.painter(),
-                        row,
-                        13,
-                        if i == 0 { rgb(0x302647) } else { PANEL },
-                        if i == 0 { rgb(0x675184) } else { LINE },
-                    );
-                    let label = match item.source_index(&self.bridge) {
+                    let named = i.checked_sub(last);
+                    let detail = match item.source_index(&self.bridge) {
                         Some(k) => match &self.bridge.targets[k] {
-                            Target::Monitor(_) => format!("Monitor {}", k + 1),
-                            Target::Window(t) => t.title.clone(),
+                            Target::Monitor(_) => format!("Monitor {}, {}p", k + 1, item.res),
+                            Target::Window(t) => format!("{}, {}p", t.title, item.res),
                         },
                         None => "Escolher nova fonte".into(),
                     };
-                    let audio = item
-                        .tracks
-                        .iter()
-                        .filter(|(_, on, _)| *on)
-                        .map(|(n, _, _)| n.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let space = row.width() - 151.;
-                    fit(
-                        u.painter(),
-                        x + 15.,
-                        cy - 22.,
-                        space,
-                        &item.name,
-                        bold(16.),
-                        FG,
-                    );
-                    fit(
-                        u.painter(),
-                        x + 15.,
-                        cy + 1.,
-                        space,
-                        &format!("{}p  ·  {} fps  ·  {} Mb/s", item.res, item.fps, item.rate),
-                        normal(13.),
-                        IRIS,
-                    );
-                    fit(
-                        u.painter(),
-                        x + 15.,
-                        cy + 22.,
-                        space,
-                        &format!(
-                            "{label}  ·  {}",
-                            if audio.is_empty() {
-                                "Sem áudio"
-                            } else {
-                                &audio
-                            }
-                        ),
-                        normal(12.),
-                        SOFT,
-                    );
-                    if btn(
-                        u,
-                        r(
-                            end - 117.,
-                            cy - if named.is_none() { 19. } else { 36. },
-                            105.,
-                            36.,
-                        ),
+                    let f = bold(14.);
+                    let text_w = width(&p, &item.name, f.clone())
+                        .max(width(&p, &detail, normal(12.5)).min(150.))
+                        .min(190.);
+                    let w = text_w + if named.is_some() { 98. } else { 64. };
+                    let card = r(x + origin, b.top(), w, b.height());
+                    ui.allocate_rect(card, Sense::hover());
+                    let main =
+                        card.with_max_x(card.right() - if named.is_some() { 38. } else { 0. });
+                    let res = hit_round(
+                        ui,
+                        main,
                         ("use-preset", i),
-                        "",
-                        "Usar",
-                        if i == 0 { Primary } else { Quiet },
-                    ) {
+                        &format!("Transmitir agora com {}", item.name),
+                        15,
+                    );
+                    let q = ui.painter();
+                    let t = hover(&res);
+                    q.rect_filled(press(&res, card), 15, white(0.08 + 0.07 * t));
+                    let y = card.center().y;
+                    q.circle_filled(pos2(card.left() + 25., y), 13., mix(white(0.16), FG, t));
+                    solid(q, card.left() + 26., y, ic::PLAY, 12., mix(FG, DARK, t));
+                    fit(q, card.left() + 48., y - 9., text_w + 2., &item.name, f, FG);
+                    fit(
+                        q,
+                        card.left() + 48.,
+                        y + 9.,
+                        text_w + 2.,
+                        &detail,
+                        normal(12.5),
+                        DIM,
+                    );
+                    tip(&res, "Transmitir agora");
+                    if res.clicked() {
                         choice = Some((item.clone(), None));
                     }
-                    if let Some(index) = named
-                        && btn(
-                            u,
-                            r(end - 117., cy + 3., 105., 32.),
-                            ("edit-preset", i),
-                            "",
-                            "Editar",
-                            Ghost,
-                        )
-                    {
-                        choice = Some((item.clone(), Some(index)));
+                    if let Some(index) = named {
+                        let edit = center(card.right() - 23., y, 32., 32.);
+                        let res = hit(ui, edit, ("edit-preset", i), "Editar preset");
+                        let at = wash(ui.painter(), &res, 10).center();
+                        icon(
+                            ui.painter(),
+                            at.x,
+                            at.y,
+                            ic::PENCIL_SIMPLE,
+                            17.,
+                            mix(DIM, FG, hover(&res)),
+                        );
+                        tip(&res, "Editar preset");
+                        if res.clicked() {
+                            choice = Some((item.clone(), Some(index)));
+                        }
                     }
+                    x += w + 8.;
                 }
-            },
-        );
-        line(&p, x, b.bottom() - 77., w);
-        if btn(
-            ui,
-            r(x, b.bottom() - 60., 170., 42.),
-            "manual",
-            "",
-            "Configurar agora",
-            Ghost,
-        ) {
-            self.presets.visible = false;
-        }
-        if btn(
-            ui,
-            r(b.right() - 181., b.bottom() - 61., 181., 44.),
-            "new-preset",
-            ic::PLUS,
-            "Criar preset",
-            Primary,
-        ) {
-            self.presets.editor = Some(lib.named.len());
-            self.presets.visible = false;
-        }
+            });
         if let Some((preset, editor)) = choice {
-            self.presets.visible = false;
             self.presets.editor = editor;
-            self.presets.name = preset.name.clone();
+            self.presets.name = if editor.is_some() {
+                preset.name.clone()
+            } else {
+                String::new()
+            };
             let next = preset.apply(&mut self.m, &mut self.bridge);
-            if let Some(action) = preset_action(next, editor) {
-                self.act(action);
-            }
+            self.act(match (next, editor) {
+                (Next::Go, None) => Action::PublishPreset,
+                // Shows the picture of what was loaded.
+                _ => Action::ChooseSource(self.m.studio.source),
+            });
         }
-    }
-}
-
-fn preset_action(next: Panel, editor: Option<usize>) -> Option<Action> {
-    match (next, editor) {
-        (Panel::Source, _) => None,
-        (Panel::Preview, None) => Some(Action::PublishPreset),
-        _ => Some(Action::Open(next)),
     }
 }
 
@@ -368,23 +331,6 @@ fn preset_action(next: Panel, editor: Option<usize>) -> Option<Action> {
 mod tests {
     use super::*;
     use telei::capture::Display;
-
-    #[test]
-    fn use_publishes_only_a_complete_preset() {
-        assert!(matches!(
-            preset_action(Panel::Preview, None),
-            Some(Action::PublishPreset)
-        ));
-        assert!(matches!(
-            preset_action(Panel::Preview, Some(0)),
-            Some(Action::Open(Panel::Preview))
-        ));
-        assert!(matches!(
-            preset_action(Panel::Mixer, None),
-            Some(Action::Open(Panel::Mixer))
-        ));
-        assert!(preset_action(Panel::Source, None).is_none());
-    }
 
     #[test]
     fn first_run_then_reuse_edit_and_reselect_missing_source() {
@@ -406,14 +352,14 @@ mod tests {
             ..Default::default()
         };
         presets.open();
-        assert!(!presets.visible);
+        assert!(!presets.any());
         m.studio.res = 720;
         m.studio.profile = 2;
         m.studio.tracks[1].on = true;
         m.studio.tracks[1].gain = 63;
         presets.remember(&mut m, &b);
         presets.open();
-        assert!(presets.visible);
+        assert!(presets.any());
         presets.editor = Some(0);
         presets.name = "  Jogos ".into();
         assert!(presets.save_named(&mut m, &b));
@@ -444,13 +390,13 @@ mod tests {
             }
             .into(),
         );
-        assert_eq!(lib.named[0].apply(&mut m, &mut b), Panel::Preview);
+        assert_eq!(lib.named[0].apply(&mut m, &mut b), Next::Go);
         assert_eq!(m.studio.profile, 2);
         assert_eq!((m.studio.source, m.studio.res, m.studio.fps), (1, 720, 30));
         assert!(m.studio.tracks[1].on);
         assert_eq!(m.studio.tracks[1].gain, 63);
         b.targets.pop();
-        assert_eq!(lib.named[0].apply(&mut m, &mut b), Panel::Source);
+        assert_eq!(lib.named[0].apply(&mut m, &mut b), Next::Source);
         assert!(b.targets.get(m.studio.source).is_none());
         assert!(m.live.is_none() && m.controller().is_none());
     }

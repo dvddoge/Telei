@@ -193,36 +193,3 @@ impl Sky {
         );
     }
 }
-#[derive(Clone, Copy)]
-pub enum Scene {
-    BlackHole,
-    Planet,
-    Dust,
-}
-impl Sky {
-    pub fn scene(
-        &mut self,
-        p: &Painter,
-        rect: Rect,
-        i: usize,
-        rad: f32,
-        style: Scene,
-        center: [f32; 2],
-        radius: f32,
-    ) {
-        let code = match style {
-            Scene::BlackHole => -1.,
-            Scene::Planet => -2.,
-            Scene::Dust => -3.,
-        };
-        self.paint(
-            p,
-            rect,
-            i,
-            rad,
-            0.,
-            [0.; 4],
-            [center[0], center[1], radius, code],
-        );
-    }
-}

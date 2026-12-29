@@ -89,23 +89,18 @@ fn run_broadcast(quick: bool) {
         .unwrap();
     let title = format!("Telei QA {}", child.id());
     let ctx = Context::default();
-    let (mut host, mut viewer) = (Bridge::default(), Bridge::default());
-    let (mut h, mut v) = (Model::demo(), Model::demo());
-    host.configure(&mut h);
-    h.voice = Some((0, 0));
-    viewer.configure(&mut v);
+    let ((mut host, mut h), (mut viewer, mut v)) = (tests::room(), tests::room());
     macro_rules! wait_for {
         ($cond:expr) => {{
             let now = Instant::now();
             while !$cond {
                 assert!(
                     host.failure.is_empty()
-                        && viewer.failure.is_empty()
+                        && viewer.screens.iter().all(|s| s.failure.is_empty())
                         && now.elapsed() < Duration::from_secs(10),
-                    "{} · {} · {}",
+                    "{} · {}",
                     stringify!($cond),
-                    host.failure,
-                    viewer.failure
+                    host.failure
                 );
                 thread::sleep(Duration::from_millis(20));
             }
@@ -130,7 +125,6 @@ fn run_broadcast(quick: bool) {
         host.dispatch(&ctx, &mut h, Action::PublishPreset);
         assert!(h.live.is_some() && h.panel.is_none());
     } else {
-        host.dispatch(&ctx, &mut h, Action::Open(Panel::Preview));
         wait_for!({
             host.poll(&ctx, &mut h);
             host.ready()
@@ -140,22 +134,22 @@ fn run_broadcast(quick: bool) {
         host.dispatch(&ctx, &mut h, Action::Publish);
         assert!(Arc::ptr_eq(&preview, &host.session.as_ref().unwrap().live));
     }
-    assert!(host.view_only);
+    assert!(host.view_only && !host.sees_itself());
     let live = host.session.as_ref().unwrap().live.clone();
     assert!(!live.publish());
     wait_for!(!live.invite.lock().unwrap().is_empty());
     assert_eq!(h.panel, None);
     assert_eq!(h.page, Page::Call);
-    v.voice = Some((0, 0));
     crate::hub::tests::during_call(host.invitation().unwrap(), |route| {
-        viewer.request(&ctx, &mut v, route);
-        assert_eq!(v.page, Page::Watch);
+        v.tune(vec![2]);
+        v.act(Action::Watch(2));
+        viewer.tune(&ctx, &v, &[(2, route)]);
         wait_for!({
             host.poll(&ctx, &mut h);
             viewer.poll(&ctx, &mut v);
-            viewer.ready()
+            viewer.screens[0].frame.is_some()
         });
-        assert!(viewer.view_only);
+        assert!(viewer.screens[0].view_only);
         viewer.dispatch(&ctx, &mut v, Action::Ask);
         assert_eq!(v.guest, Guest::Idle);
         host.dispatch(&ctx, &mut h, Action::Open(Panel::Access(0)));
@@ -174,7 +168,7 @@ fn run_broadcast(quick: bool) {
         }
         let status = live.room.lock().unwrap().peers[0].status();
         assert_eq!(status, Permission::ViewOnly);
-        let guest = viewer.session.as_ref().unwrap().live.clone();
+        let guest = viewer.screens[0].live.clone().unwrap();
         let matches_frame = |bars: bool| {
             let Some(frame) = guest.frame.lock().unwrap().take() else {
                 return false;
@@ -202,8 +196,8 @@ fn run_broadcast(quick: bool) {
         assert!(h.live.is_none() && !host.ready());
         host.dispatch(&ctx, &mut h, Action::Open(Panel::Source));
         assert!(host.format(&h.studio).is_none());
-        viewer.dispatch(&ctx, &mut v, Action::ExitViewer);
-        assert_eq!(v.page, Page::Call);
+        viewer.end_channel(&mut v);
+        assert!(viewer.screens.is_empty() && guest.done());
     });
     assert!(telei::session::drain_workers(Duration::from_secs(5)));
 }

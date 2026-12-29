@@ -5589,7 +5589,7 @@ dependencies = [
 
 [[package]]
 name = "telei-constelacao"
-version = "0.2.2"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5601,9 +5601,12 @@ dependencies = [
  "png 0.17.16",
  "postcard",
  "raw-window-handle",
+ "reqwest",
  "russl",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "telei",
  "tokio",
  "wasapi",

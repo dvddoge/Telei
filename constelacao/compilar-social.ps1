@@ -1,6 +1,6 @@
-# Builds the hosted edition without including a credentials file in the ZIP.
+﻿# Builds the hosted edition without including a credentials file in the ZIP.
 [CmdletBinding()]
-param()
+param([switch]$SomenteCompilar)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $oldUrl = $env:TELEI_PROJECT_URL
@@ -17,6 +17,7 @@ try {
     $env:TELEI_PUBLIC_KEY = $config.SUPABASE_PUBLISHABLE_KEY
     cargo build --release --locked --manifest-path constelacao/Cargo.toml --target-dir target
     if ($LASTEXITCODE) {throw 'Compilação interrompida.'}
+    if ($SomenteCompilar) {return}
     & "$PSScriptRoot\zip-portatil.ps1" -DiretorioTarget (Join-Path $root 'target')
     # Somente o PC vinculado a esta pasta por instalar-pc.ps1 recebe builds locais.
     & "$PSScriptRoot\instalar-pc.ps1" -AtualizarLocal

@@ -1,8 +1,8 @@
-use super::{Online, field, heading, primary, soft};
+use super::{Online, field, heading, plain, primary, soft};
 use crate::{
     hub,
     local::Preferences,
-    model::{Model, Page},
+    model::{Model, Panel},
 };
 use anyhow::{Result, ensure};
 use eframe::egui::{self, Ui};
@@ -312,7 +312,9 @@ impl Online {
                 self.avatar = avatar;
                 "Rascunho preenchido. Use “Salvar perfil” para atualizar sua conta."
             }
-            Snapshot::Preferences(p) if m.live.is_none() && m.page == Page::Settings => {
+            Snapshot::Preferences(p)
+                if m.live.is_none() && matches!(m.panel, Some(Panel::Settings(_))) =>
+            {
                 if p.apply(m) {
                     ctx.style_mut(|s| s.animation_time = if m.reduced { 0. } else { 0.15 });
                     "Preferências aplicadas neste PC."
@@ -325,9 +327,8 @@ impl Online {
     }
 
     pub(super) fn cloud_settings(&mut self, ui: &mut Ui, m: &mut Model) {
-        ui.separator();
-        heading(ui, "Sincronização opcional");
-        ui.label(soft("Entre separadamente para consultar ou salvar uma cópia. Suas mensagens e amizades já ficam na conta Telei."));
+        heading(ui, "Cópia no Supabase");
+        ui.label(soft("Opcional. Leva seu perfil e suas preferências para outro PC. Amigos e servidores já ficam na conta Telei."));
         let cloud = &mut self.cloud;
         if cloud.connection.is_none() {
             field(ui, &mut cloud.email, "E-mail da conta Supabase", 254, false);
@@ -338,11 +339,11 @@ impl Online {
         } else {
             ui.horizontal_wrapped(|ui| {
                 if cloud.ready {
-                    ui.label(format!("Conta Supabase ativa · {}", cloud.email));
+                    ui.label(format!("Conectado como {}", cloud.email));
                 } else {
-                    ui.label("Entrando…");
+                    ui.label("Entrando");
                 }
-                if ui.button("Sair do Supabase neste PC").clicked() {
+                if plain(ui, "Sair do Supabase") {
                     *cloud = Cloud::default();
                 }
             });
@@ -350,7 +351,7 @@ impl Online {
         if cloud.busy {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Aguarde…");
+                ui.label("Aguarde");
             });
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
@@ -358,35 +359,33 @@ impl Online {
             ui.label(soft(
                 "Enviar substitui a cópia desta conta. Consultar permite revisar antes de aplicar.",
             ));
-            ui.label("Preferências · vídeo, volume, ganhos e movimento");
+            ui.label("Preferências de vídeo, som e movimento");
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Enviar preferências").clicked() {
+                if plain(ui, "Enviar preferências") {
                     cloud.queue(Action::Save(Snapshot::Preferences(
                         Preferences::from_model(m),
                     )));
                 }
-                if ui.button("Consultar preferências").clicked() {
+                if plain(ui, "Consultar preferências") {
                     cloud.queue(Action::Fetch(SyncTable::Preferences));
                 }
             });
             if self.view.is_some() {
-                ui.label("Perfil em edição · nome, avatar e Sobre mim");
+                ui.label("Perfil que você está editando");
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Enviar perfil").clicked() {
+                    if plain(ui, "Enviar perfil") {
                         cloud.queue(Action::Save(Snapshot::Profile {
                             name: self.name.clone(),
                             bio: self.bio.clone(),
                             avatar: self.avatar,
                         }));
                     }
-                    if ui.button("Consultar perfil").clicked() {
+                    if plain(ui, "Consultar perfil") {
                         cloud.queue(Action::Fetch(SyncTable::Profile));
                     }
                 });
             } else {
-                ui.label(soft(
-                    "Entre em uma conta Telei para sincronizar o perfil.",
-                ));
+                ui.label(soft("Entre em uma conta Telei para sincronizar o perfil."));
             }
         }
         if !cloud.message.is_empty() {
@@ -395,12 +394,12 @@ impl Online {
         if let Some(data) = &cloud.preview {
             let (label, allowed) = match data {
                 Snapshot::Profile { name, bio, avatar } => {
-                    ui.label(format!("{name} · Avatar {} · {bio}", avatar + 1));
+                    ui.label(format!("{name}, personagem {}. {bio}", avatar + 1));
                     ("Preencher perfil em edição", self.view.is_some())
                 }
                 Snapshot::Preferences(p) => {
                     ui.label(format!(
-                        "{}p · {} fps · {} Mbps · Volume {}% · Sistema {}% · Microfone {}% · Movimento reduzido {}",
+                        "{}p, {} fps, {} Mb/s, volume {}%, sistema {}%, microfone {}%, movimento reduzido: {}",
                         p.resolution, p.fps, p.mbps, p.volume, p.gains[0], p.gains[1],
                         if p.reduced { "sim" } else { "não" }
                     ));
@@ -410,8 +409,8 @@ impl Online {
                     ("Aplicar neste PC", m.live.is_none())
                 }
             };
-            let apply = ui.add_enabled(allowed, egui::Button::new(label)).clicked();
-            if ui.button("Descartar cópia recebida").clicked() {
+            let apply = ui.add_enabled_ui(allowed, |ui| primary(ui, label)).inner;
+            if plain(ui, "Descartar cópia recebida") {
                 cloud.preview = None;
                 cloud.message = "";
             }

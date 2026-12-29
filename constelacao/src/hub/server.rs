@@ -27,7 +27,7 @@ impl Server {
         let (publish, tickets) = mpsc::channel(4);
         let (stop, cancel) = oneshot::channel();
         let rt = runtime()?;
-        let worker=std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("telei-social".into())
             .spawn(move || {
                 let _guard = guard;

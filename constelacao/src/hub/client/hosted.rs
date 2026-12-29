@@ -53,7 +53,7 @@ impl Client {
             }
         }
         let api =
-            Supabase::load()?.context("Esta versão não tem um projeto Supabase configurado.")?;
+            Supabase::load()?.context("Este instalador veio sem a configuração da conta. Peça o instalador completo a quem enviou.")?;
         let remember = remember || restore;
         let saved =
             if !matches!(action, LoginAction::Resend) && (remember || Self::has_saved_session()) {

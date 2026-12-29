@@ -13,25 +13,25 @@ Mantenha a biblioteca vcruntime140.dll do ZIP na mesma pasta que o executável.
 Use uma janela de teste sem dados pessoais, por exemplo, o Bloco de Notas.
 Feche notificações privadas. Entre com contas diferentes. Em Amigos,
 procure a outra pessoa e envie um pedido. Aceite em Pedidos no PC B.
-No PC A, crie um servidor e use Convidar ao servidor. O servidor deve
-aparecer no PC B. Nos dois PCs, entre no mesmo canal de voz.
+No PC A, crie um servidor e use Convidar amigos. O servidor deve
+aparecer no PC B. Nos dois PCs, clique na mesma sala.
 
 PC A | Anfitrião
 -----------------
 1. Abra o Bloco de Notas e digite uma frase de teste. Deixe a janela aberta.
-2. No canal de voz, clique em Transmitir tela.
-3. Em Fonte, selecione a linha marcada como Janela com o título do Bloco
-   de Notas. Clique em Atualizar se a janela foi aberta depois do estúdio.
+2. Na sala, clique em Transmitir.
+3. Em Janelas, selecione a linha com o título do Bloco de Notas. Use a seta
+   circular ao lado se a janela foi aberta depois do painel.
 4. Comece em 720p, 30 fps e 4 Mb/s. Deixe todas as faixas de áudio desligadas.
-5. Em Ver prévia, confirme que aparece apenas a janela escolhida.
-   Clique em Iniciar transmissão.
-6. Abra Ver espectadores e confira a entrada automática do PC B.
+5. Na prévia, confirme que aparece apenas a janela escolhida.
+   Clique em Transmitir agora.
+6. Clique em Transmitindo e confira a entrada automática do PC B.
 
 PC B | Espectador
 ------------------
-1. No cartão de quem transmite, clique em Assistir.
-2. Confira se vê o texto e a indicação Somente visualização sem aprovação.
-   Use o ícone Conexão no topo para ver a rota, o RTT e as medidas do vídeo.
+1. Embaixo de quem transmite, clique em Assistir.
+2. Confira se vê o texto e a indicação Só para assistir, sem aprovação.
+   Abra Mais opções (três pontos) e Conexão para ver a rota, o RTT e as medidas do vídeo.
    Direta e Relay são rotas possíveis. O RTT mede a ida e a volta dos dados
    na rede. A latência percebida do vídeo também inclui captura e exibição.
 
@@ -53,13 +53,16 @@ Verificações em conjunto
     compartilhado. Controle remoto é opcional e dá acesso ao PC. Com alguém
     de confiança, teste Pedir controle, autorização exclusiva do mouse,
     pausa com Esc no PC B e revogação com F8 no PC A.
+[ ] Com os dois PCs transmitindo e uma terceira pessoa na sala, assista às
+    duas telas em Lado a lado. Troque o som entre elas e volte para Uma tela.
+    A tela que saiu de vista deve parar de usar a rede após alguns segundos.
 [ ] Pare a transmissão e confirme a desconexão. Para testar outra rede ou
     inverter os papéis, inicie uma nova sessão.
 
 Se houver falha
 ---------------
 - Use a mesma versão nos dois computadores.
-- Restaure a janela, clique em Atualizar e refaça a prévia. Janelas
+- Restaure a janela, procure de novo na lista e confira a prévia. Janelas
   protegidas, ocultas e algumas ferramentas do sistema podem ser incompatíveis.
 - Confira se os dois participantes estão no mesmo canal de voz.
 - Confira se as redes permitem o aplicativo. Não desative o firewall.

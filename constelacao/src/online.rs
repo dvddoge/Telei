@@ -1,12 +1,15 @@
-//! Real sessions use server-issued IDs. Demonstration indexes never address the hub.
+//! People, servers and rooms always use the IDs issued by the server. The
+//! demonstration answers the same commands locally and never opens a connection.
 use super::*;
 use comms::{Command as Chat, Room as Conversation};
 use hub::{Command, Presence, Status, View};
 mod access;
 mod cloud;
-mod constellation;
-mod friends;
-mod servers;
+mod fixtures;
+pub mod friends;
+pub mod home;
+pub mod servers;
+mod settings;
 
 #[derive(Default)]
 pub(super) struct Online {
@@ -29,19 +32,19 @@ pub(super) struct Online {
     voice: comms::Voice,
     pub mic: bool,
     pub muted: bool,
-    room: Option<Conversation>,
-    pub watch_request: Option<String>,
-    joining: Option<Conversation>,
-    current_server: Option<u64>,
-    roster: Vec<u64>,
+    pub(crate) room: Option<Conversation>,
+    pub(crate) joining: Option<Conversation>,
+    /// Room chosen while a broadcast was running, waiting for confirmation.
+    pub(crate) switching: Option<u64>,
+    pub(crate) current_server: Option<u64>,
+    pub(crate) roster: Vec<u64>,
     streams: Vec<Option<String>>,
     microphones: Vec<bool>,
     pub levels: [[f32; 4]; 8],
     advertised: Option<(Instant, bool, bool)>,
     pub(crate) show_password: bool,
     pub(crate) private: bool,
-    pub(crate) directory: bool,
-    pub(crate) featured: Option<u64>,
+    pub(crate) people: friends::People,
     pub(crate) pending_remove: Option<u64>,
     pub(crate) pending_group: Option<String>,
     pub(crate) pending_channel: Option<(u64, String)>,
@@ -49,15 +52,16 @@ pub(super) struct Online {
     bio: String,
     avatar: usize,
     search: String,
-    people_tab: usize,
-    error: String,
+    pub(crate) error: String,
+    /// Present only in the demonstration.
+    pub(crate) demo: Option<fixtures::Demo>,
 }
 
-fn person(view: &View, id: u64) -> Option<&hub::User> {
+pub(crate) fn person(view: &View, id: u64) -> Option<&hub::User> {
     view.users.iter().find(|u| u.id == id)
 }
 
-fn channel(v: &View, room: Conversation) -> Option<(&comms::Group, &str)> {
+pub(crate) fn channel(v: &View, room: Conversation) -> Option<(&comms::Group, &str)> {
     let Conversation::Channel(id) = room else {
         return None;
     };
@@ -126,6 +130,10 @@ impl Online {
         ) {
             return false;
         }
+        if self.demo.is_some() {
+            self.simulate(cmd);
+            return true;
+        }
         let Some(client) = &self.client else {
             return false;
         };
@@ -145,14 +153,8 @@ impl Online {
         self.send(Command::Chat(command))
     }
 
-    pub(super) fn close_room(&mut self) {
-        self.current_server = None;
-    }
     pub fn in_call(&self) -> bool {
         self.room.is_some()
-    }
-    pub fn on_air(&self, i: usize) -> bool {
-        self.streams.get(i).is_some_and(Option::is_some)
     }
     pub fn mic_on(&self, i: usize) -> bool {
         if i == 0 {
@@ -161,8 +163,23 @@ impl Online {
             self.microphones.get(i) == Some(&true)
         }
     }
-    pub fn watch(&self, i: usize) -> Option<String> {
-        self.streams.get(i)?.clone()
+    pub fn slot(&self, id: u64) -> Option<usize> {
+        self.roster.iter().position(|&a| a == id)
+    }
+    /// How loud someone is now, from zero to one.
+    pub fn level(&self, id: u64) -> f32 {
+        self.slot(id).map_or(0., |i| self.levels[i][1])
+    }
+    /// Who is on air and where each screen can be received.
+    pub fn routes(&self) -> Vec<(u64, String)> {
+        self.roster
+            .iter()
+            .zip(&self.streams)
+            .filter_map(|(&id, key)| Some((id, key.clone()?)))
+            .collect()
+    }
+    pub(crate) fn view(&self) -> Option<Arc<View>> {
+        self.view.clone()
     }
     pub fn leave(&mut self, m: &mut Model, bridge: &mut bridge::Bridge) {
         self.mic = false;
@@ -173,7 +190,6 @@ impl Online {
         self.room = None;
         self.roster.clear();
         self.streams.clear();
-        self.watch_request = None;
         self.advertised = None;
     }
     fn received(&mut self, mut view: View, m: &mut Model, bridge: &mut bridge::Bridge) {
@@ -193,7 +209,6 @@ impl Online {
                 self.name = user.name.clone();
                 self.avatar = user.avatar;
                 self.bio = user.status.clone();
-                m.notify("Perfil conectado");
             }
             bridge.name = user.name.clone();
         }
@@ -211,11 +226,11 @@ impl Online {
             for g in &view.chat.groups {
                 if old.chat.groups.iter().all(|a| a.id != g.id) {
                     if g.owner != view.me {
-                        m.notify(format!("Convite para o servidor {}", g.name));
+                        m.notify(format!("Você entrou no servidor {}", g.name));
                     } else if self.pending_group.as_ref() == Some(&g.name) {
                         self.current_server = Some(g.id);
                         self.pending_group = None;
-                        m.act(Action::Go(Page::Explore));
+                        m.act(Action::Go(Page::Server));
                     }
                 }
             }
@@ -227,6 +242,9 @@ impl Online {
             self.current_server = None;
             self.pending_remove = None;
             m.panel = None;
+            if m.page == Page::Server {
+                m.act(Action::Go(Page::Home));
+            }
         }
         if let Some((id, name)) = &self.pending_channel
             && view
@@ -236,11 +254,10 @@ impl Online {
                 .any(|g| g.id == *id && g.channels.iter().any(|c| c.1 == *name))
         {
             self.pending_channel = None;
-            m.notify("Canal de voz criado");
+            m.notify("Sala criada");
         }
         let next = call(&view);
         if self.room != next {
-            self.watch_request = None;
             self.mic = false;
             self.voice.stop();
             self.advertised = None;
@@ -251,26 +268,23 @@ impl Online {
                 && let Some((g, _)) = channel(&view, r)
             {
                 self.current_server = Some(g.id);
-                m.voice = Some((0, 0));
+                m.voice = true;
                 m.started = m.time;
                 m.act(Action::Go(Page::Call));
             } else {
-                m.notify("Você saiu do canal de voz");
+                m.notify("Você saiu da sala");
             }
         }
         if self.joining == next {
             self.joining = None;
         }
-        // The prototype renders a compact list, but the transport always uses
-        // server IDs. Keep the local participant first and preserve focus by ID.
-        let focused = m.focus.and_then(|i| self.roster.get(i).copied());
+        // The local participant always comes first.
         self.roster.clear();
         self.roster.push(view.me);
         if let Some(room) = next
-            && let Some((g, name)) = channel(&view, room)
+            && let Some((_, name)) = channel(&view, room)
         {
-            m.groups[0].voice[0] = name.into();
-            m.groups[0].name = g.name.clone();
+            m.room = name.into();
             self.roster.extend(
                 view.chat
                     .calls
@@ -285,13 +299,11 @@ impl Online {
             .iter()
             .filter_map(|&id| person(&view, id))
             .map(|u| Person {
+                id: u.id,
                 name: u.name.clone(),
                 avatar: u.avatar,
-                status: u.status.clone(),
-                friend: view.friends.contains(&u.id),
             })
             .collect();
-        m.focus = focused.and_then(|id| self.roster.iter().position(|&a| a == id));
         self.microphones = vec![false; self.roster.len()];
         self.streams = vec![None; self.roster.len()];
         self.view = Some(Arc::new(view));
@@ -313,7 +325,7 @@ impl Online {
             if let Some(data) = comms::stage::packet(token, self.mic, key.as_deref()) {
                 bus.send(data);
             } else if self.advertised.is_none_or(|(_, _, on)| !on) {
-                m.notify("Não foi possível anunciar a tela ao canal.");
+                m.notify("Não foi possível anunciar sua tela na sala");
             }
             self.advertised = Some((Instant::now(), self.mic, live));
         }
@@ -335,7 +347,11 @@ impl Online {
         }
     }
     pub fn sync(&mut self, m: &mut Model, bridge: &mut bridge::Bridge) {
-        self.cloud.poll(m.page == Page::Settings);
+        if self.demo.is_some() {
+            self.play(m, bridge);
+            return;
+        }
+        self.cloud.poll(matches!(m.panel, Some(Panel::Settings(_))));
         if let Some(result) = self.server.as_mut().and_then(hub::Server::poll) {
             match result {
                 Ok(code) => {
@@ -359,6 +375,7 @@ impl Online {
                         m.notify(e.clone());
                     }
                     self.joining = None;
+                    self.switching = None;
                     self.pending_group = None;
                     self.pending_channel = None;
                     self.error = e;
@@ -442,13 +459,16 @@ impl Online {
         self.client.as_ref().is_some_and(hub::Client::is_hosted)
     }
 
+    /// Hosting for friends without the shared service.
     fn server(&mut self, ui: &mut Ui) {
         if (self.hosted() || !self.private) && self.server.is_none() {
             return;
         }
+        ui.add_space(6.);
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(10., 10.);
             if self.server.is_none() {
-                if primary(ui, "Hospedar servidor") {
+                if plain(ui, "Hospedar neste PC") {
                     match hub::Server::start() {
                         Ok(s) => {
                             self.server = Some(s);
@@ -457,21 +477,19 @@ impl Online {
                         Err(e) => self.error = e.to_string(),
                     }
                 }
-                ui.label(soft("Ou use o código de um amigo."));
             } else {
                 if self.hosted.is_empty() {
                     ui.spinner();
-                    ui.label("Preparando servidor…");
+                    ui.label("Preparando o servidor");
                 } else {
-                    ui.label(RichText::new("Servidor ativo").color(MINT));
-                    if primary(ui, "Copiar código") {
+                    if plain(ui, "Copiar código") {
                         ui.ctx().copy_text(self.hosted.clone());
                     }
-                    if self.client.is_none() && primary(ui, "Usar neste PC") {
+                    if self.client.is_none() && plain(ui, "Usar neste PC") {
                         self.ticket = self.hosted.clone();
                     }
                 }
-                if self.client.is_none() && primary(ui, "Parar servidor") {
+                if self.client.is_none() && plain(ui, "Parar servidor") {
                     self.server = None;
                     if self.ticket == self.hosted {
                         self.ticket.clear();
@@ -504,66 +522,45 @@ impl Online {
 
     fn private_login(&mut self, ui: &mut Ui, art: &Art) {
         let w = ui.available_width();
-        let (_, row) = ui.allocate_space(vec2(w, 41.));
-        for (i, label) in [(0, "Entrar"), (1, "Primeiro acesso")] {
-            if btn(
-                ui,
-                r(
-                    row.left() + i as f32 * (w + 8.) / 2.,
-                    row.top(),
-                    (w - 8.) / 2.,
-                    41.,
-                ),
-                ("private-mode", i),
-                "",
-                label,
-                if self.signup == (i == 1) {
-                    Selected
-                } else {
-                    Quiet
-                },
-            ) {
-                self.signup = i == 1;
-                self.error.clear();
-            }
+        let (_, row) = ui.allocate_space(vec2(w, 44.));
+        if let Some(i) = seg(
+            ui,
+            row,
+            "private-mode",
+            &[("", "Já tenho perfil"), ("", "Primeiro acesso")],
+            self.signup as usize,
+        ) {
+            self.signup = i == 1;
+            self.error.clear();
         }
-        ui.add_space(7.);
+        ui.add_space(14.);
         access::entry(
             ui,
             "Código do servidor",
             "social1-…",
-            ic::HARD_DRIVES,
             &mut self.ticket,
             2060,
             true,
         );
         access::entry(
             ui,
-            "Perfil local",
-            "Identificador neste Windows",
-            ic::USER,
+            "Perfil neste Windows",
+            "Um nome para entrar de novo",
             &mut self.account,
             24,
             false,
         );
         if self.signup {
-            access::entry(
-                ui,
-                "Nome público",
-                "Seu nome",
-                ic::IDENTIFICATION_CARD,
-                &mut self.name,
-                24,
-                false,
-            );
+            access::entry(ui, "Nome público", "Seu nome", &mut self.name, 24, false);
             avatars(ui, art, &mut self.avatar);
+            ui.add_space(8.);
         }
-        let (_, a) = ui.allocate_space(vec2(w, 46.));
+        let (_, a) = ui.allocate_space(vec2(w, 48.));
         if btn(
             ui,
             a,
             "connect-private",
-            ic::ARROW_RIGHT,
+            "",
             if self.signup {
                 "Cadastrar e entrar"
             } else {
@@ -573,125 +570,84 @@ impl Online {
         ) {
             self.connect(self.signup);
         }
-        ui.add_space(5.);
-        ui.label(soft("Use o mesmo perfil do Windows para voltar. Compartilhe o código só com pessoas de confiança."));
+        ui.add_space(12.);
+        ui.label(soft(
+            "O código dá acesso ao servidor. Compartilhe só com quem você confia.",
+        ));
         self.server(ui);
+    }
+
+    fn save_profile(&mut self) {
+        match hub::validate_profile(&self.name, &self.bio, self.avatar) {
+            Ok(()) => {
+                self.send(Command::Profile(
+                    self.name.trim().to_owned(),
+                    self.bio.clone(),
+                    self.avatar,
+                ));
+            }
+            Err(e) => self.error = e.to_string(),
+        }
     }
 
     fn profile(&mut self, ui: &mut Ui, art: &Art, v: &View) {
         let w = ui.available_width();
-        let (_, hdr) = ui.allocate_space(vec2(w, 35.));
-        title(
-            ui.painter(),
-            hdr.left(),
-            hdr.center().y,
-            w * 0.44,
-            "Meu perfil",
-            22.,
-            FG,
-        );
-        if self.hosted() {
-            fit(
-                ui.painter(),
-                hdr.left() + w * 0.46,
-                hdr.center().y,
-                w * 0.53,
-                &self.email,
-                normal(13.),
-                SOFT,
-            );
-        }
-        let (_, row) = ui.allocate_space(vec2(w, 69.));
-        let p = ui.painter().clone();
-        let split = (w * 0.42).max(174.);
-        text(
-            &p,
-            row.left(),
-            row.top() + 9.,
-            "Nome público",
-            bold(13.5),
-            SOFT,
-        );
-        text(
-            &p,
-            row.left() + split,
-            row.top() + 9.,
-            "Sobre mim",
-            bold(13.5),
-            SOFT,
-        );
-        input(
-            ui,
-            r(row.left(), row.top() + 25., split - 14., 43.),
-            "nickname",
-            &mut self.name,
-            "Seu nome",
-            24,
-        );
-        input(
-            ui,
-            r(row.left() + split, row.top() + 25., w - split, 43.),
-            "bio",
-            &mut self.bio,
-            "O que você está fazendo?",
-            96,
-        );
-        ui.add_space(3.);
         avatars(ui, art, &mut self.avatar);
-        ui.add_space(2.);
+        ui.add_space(14.);
+        access::entry(ui, "Nome público", "Seu nome", &mut self.name, 24, false);
+        access::entry(
+            ui,
+            "O que você está fazendo",
+            "Conte aos amigos",
+            &mut self.bio,
+            96,
+            false,
+        );
         let (_, row) = ui.allocate_space(vec2(w, 44.));
-        let away = person(v, v.me).is_some_and(|p| p.presence == Presence::Away);
-        if btn(
-            ui,
-            r(row.left(), row.top(), 167., 44.),
-            "save-profile",
-            ic::CHECK,
-            "Salvar perfil",
-            Primary,
-        ) {
-            match hub::validate_profile(&self.name, &self.bio, self.avatar) {
-                Ok(()) => {
-                    self.send(Command::Profile(
-                        self.name.trim().to_owned(),
-                        self.bio.clone(),
-                        self.avatar,
-                    ));
-                }
-                Err(e) => self.error = e.to_string(),
+        let me = person(v, v.me);
+        let changed = me.is_none_or(|p| {
+            p.name != self.name.trim() || p.status != self.bio || p.avatar != self.avatar
+        });
+        if changed {
+            if btn(
+                ui,
+                r(row.left(), row.top(), 150., 44.),
+                "save-profile",
+                "",
+                "Salvar perfil",
+                Primary,
+            ) {
+                self.save_profile();
             }
-        }
-        if btn(
-            ui,
-            r(row.left() + 179., row.top(), 165., 44.),
-            "presence",
-            if away { ic::SUN } else { ic::MOON },
-            if away {
-                "Ficar online"
-            } else {
-                "Ficar ausente"
-            },
-            Quiet,
-        ) {
-            self.send(Command::Away(!away));
+        } else {
+            text(
+                ui.painter(),
+                row.left(),
+                row.center().y,
+                "Seu perfil está salvo",
+                normal(14.),
+                DIM,
+            );
         }
     }
 }
 
 fn soft(text: impl Into<String>) -> RichText {
-    RichText::new(text).color(SOFT)
+    RichText::new(text).color(DIM)
 }
 fn heading(ui: &mut Ui, t: &str) {
-    ui.label(RichText::new(t).font(head(23.)));
+    ui.label(RichText::new(t).font(bold(17.)));
+}
+fn inline(ui: &mut Ui, t: &str, k: Kind) -> bool {
+    let width = btn_width(ui.painter(), "", t);
+    let (id, rect) = ui.allocate_space(vec2(width, 40.));
+    btn(ui, rect, id, "", t, k)
 }
 fn primary(ui: &mut Ui, t: &str) -> bool {
-    let width = ui
-        .painter()
-        .layout_no_wrap(t.to_owned(), bold(13.5), FG)
-        .size()
-        .x
-        + 36.;
-    let (id, rect) = ui.allocate_space(vec2(width, 39.));
-    btn(ui, rect, id, "", t, Primary)
+    inline(ui, t, Primary)
+}
+fn plain(ui: &mut Ui, t: &str) -> bool {
+    inline(ui, t, Quiet)
 }
 fn field(ui: &mut Ui, buf: &mut String, hint: &str, limit: usize, password: bool) {
     ui.add(
@@ -699,209 +655,38 @@ fn field(ui: &mut Ui, buf: &mut String, hint: &str, limit: usize, password: bool
             .password(password)
             .char_limit(limit)
             .desired_width(ui.available_width().min(350.))
-            .margin(Margin::symmetric(11, 8)),
+            .margin(Margin::symmetric(14, 10)),
     );
 }
 
+/// Six characters. The chosen one stands on its own light.
 fn avatars(ui: &mut Ui, art: &Art, selected: &mut usize) {
-    let (_, row) = ui.allocate_space(vec2(ui.available_width(), 56.));
-    for i in 0..6 {
-        let x = row.left() + 27. + i as f32 * ((row.width() - 54.) / 5.).min(63.);
-        let y = row.center().y;
-        let res = hit(
+    let (_, row) = ui.allocate_space(vec2(ui.available_width(), 74.));
+    let step = (row.width() / 6.).min(82.);
+    for (i, color) in COLORS.into_iter().enumerate() {
+        let x = row.left() + step * (i as f32 + 0.5);
+        let y = row.center().y - 4.;
+        let res = hit_round(
             ui,
-            center(x, y, 51., 51.),
+            center(x, y, step.min(66.), 66.),
             ("avatar", i),
             &format!("Personagem {}", i + 1),
+            16,
         );
         if res.clicked() {
             *selected = i;
         }
-        let level = ui.ctx().animate_bool_with_time(
-            res.id.with("chosen"),
-            *selected == i,
-            ui.style().animation_time,
-        );
-        art.avatar(
-            ui.painter(),
-            x,
-            y,
-            40. + hover(&res) * 3. + level * 3.,
-            i,
-            level,
-        );
+        let t = ease(ui.ctx(), res.id.with("chosen"), *selected == i, 0.2);
+        let p = ui.painter();
+        light(p, pos2(x, y + 31.), vec2(27., 7.), color, 0.2 + 0.5 * t);
+        let size = (step * 0.68).min(48.) * (1. + 0.05 * hover(&res) + 0.2 * t);
+        art.pilot(p, x, y - 3. * t, size, i);
         if *selected == i {
-            ui.painter().circle_filled(pos2(x + 17., y + 16.), 9., BG);
-            solid(ui.painter(), x + 17., y + 16., ic::CHECK_CIRCLE, 18., MINT);
+            p.circle_filled(pos2(x + 20., y + 15.), 9., FG);
+            icon(p, x + 20., y + 15., ic::CHECK, 12., DARK);
         }
     }
 }
 #[cfg(test)]
 #[path = "online_tests.rs"]
-mod tests;
-
-impl App {
-    pub fn online_watch(&mut self, ui: &mut Ui) {
-        let b = ui.max_rect();
-        let p = ui.painter().clone();
-        let w = b.width();
-        let top = 66.;
-        gradient(&p, b, 0., rgb(0x1c162e), BG, false);
-        card(&p, r(0., 0., w, top), 0, SIDE, CLEAR);
-        line(&p, 0., top, w);
-        if self.m.panel.is_some() {
-            ui.disable();
-        }
-        mark(&p, 20., top / 2., 0.88);
-        text(&p, 65., top / 2. - 2., "telei", head(31.), FG);
-        if tool(
-            ui,
-            center(w - 34., 33., 38., 38.),
-            "Tela cheia  ·  F11",
-            ic::CORNERS_OUT,
-            SOFT,
-        ) {
-            self.fullscreen(ui.ctx());
-        }
-        if btn(
-            ui,
-            r(w - 207., 13., 142., 40.),
-            "network",
-            ic::CELL_SIGNAL_FULL,
-            "Conexão",
-            Quiet,
-        ) {
-            self.act(Action::Open(Panel::Link));
-        }
-        if self.online.mic
-            && btn(
-                ui,
-                r(156., 13., 176., 40.),
-                "mic-off",
-                ic::MICROPHONE,
-                "Desligar microfone",
-                Danger,
-            )
-        {
-            self.online.mic = false;
-        }
-        self.watch(ui, r(0., top, w, b.height() - top));
-    }
-}
-
-// Visual fixtures are installed only by the native screenshot harness. No
-// connection, microphone, capture or account credentials are used here.
-impl Online {
-    pub(crate) fn preview(&mut self, s: &str, m: &mut Model, bridge: &mut bridge::Bridge) {
-        self.private = s == "login-privado";
-        self.signup = s.starts_with("cadastro");
-        self.verifying = s == "confirmacao";
-        if s == "login-erro" {
-            self.error = "Digite um e-mail válido.".into();
-        }
-        if !s.starts_with("conta-") {
-            return;
-        }
-        let example = Model::demo();
-        let mut v = View {
-            me: 1,
-            users: example
-                .people
-                .iter()
-                .enumerate()
-                .map(|(i, u)| hub::User {
-                    id: i as u64 + 1,
-                    name: u.name.clone(),
-                    status: match i {
-                        1 => "Jogando Horizonte",
-                        2 => "Ouvindo Nebulosa",
-                        3 => "Noite de cinema",
-                        _ => "",
-                    }
-                    .to_owned(),
-                    presence: match i {
-                        5 => Presence::Away,
-                        6 => Presence::Offline,
-                        _ => Presence::Online,
-                    },
-                    avatar: u.avatar,
-                })
-                .collect(),
-            incoming: vec![7],
-            outgoing: vec![8],
-            friends: vec![2, 3, 4, 5, 6],
-            chat: Default::default(),
-        };
-        for (i, g) in example.groups.iter().take(6).enumerate() {
-            v.chat.groups.push(comms::Group {
-                id: i as u64 + 1,
-                name: g.name.clone(),
-                owner: 1,
-                members: if s == "conta-convite" {
-                    vec![1, 2]
-                } else {
-                    (1..=6).collect()
-                },
-                channels: g
-                    .voice
-                    .iter()
-                    .enumerate()
-                    .map(|(j, name)| ((1 + i * 10 + j) as u64, name.clone()))
-                    .collect(),
-            });
-        }
-        if s == "conta-vazia" {
-            v.chat.groups.clear();
-            v.friends.clear();
-            v.incoming.clear();
-            v.outgoing.clear();
-        }
-        if s == "conta-oito" {
-            v.users[2].name = "Nicolas de Oliveira Lima".into();
-            v.chat.groups[0].members.extend([7, 8]);
-        }
-        if matches!(
-            s,
-            "conta-voz" | "conta-oito" | "conta-ao-vivo" | "conta-aguardando" | "conta-solo"
-        ) {
-            for id in 1..=if s == "conta-oito" {
-                8
-            } else if s == "conta-solo" {
-                1
-            } else {
-                6
-            } {
-                v.chat.calls.push((id, Conversation::Channel(1)));
-                v.chat.speakers.insert(id, id);
-            }
-        }
-        self.received(v, m, bridge);
-        m.toast = None;
-        match s {
-            "conta-pedidos" => m.act(Action::Go(Page::Invites)),
-            "conta-servidores" => m.act(Action::Go(Page::Explore)),
-            "conta-servidor" | "conta-convite" => {
-                self.current_server = Some(1);
-                m.act(Action::Go(Page::Explore));
-                if s == "conta-convite" {
-                    m.act(Action::Open(Panel::Invite));
-                }
-            }
-            "conta-aguardando" => m.act(Action::Go(Page::Watch)),
-            "conta-ajustes" => m.act(Action::Go(Page::Settings)),
-            s if s.starts_with("conta-amigos") || s == "conta-busca" => {
-                self.directory = s == "conta-busca";
-                m.act(Action::Go(Page::Friends));
-            }
-            "conta-voz" | "conta-oito" | "conta-ao-vivo" => {
-                self.levels[1] = [0.73, 1., 0.6, 0.8];
-                self.microphones[1] = true;
-                self.microphones[3] = true;
-                if s == "conta-ao-vivo" {
-                    self.streams[2] = Some(String::new());
-                }
-            }
-            _ => {}
-        }
-    }
-}
+pub(crate) mod tests;

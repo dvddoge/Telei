@@ -1,1020 +1,1208 @@
+//! The room. Whoever is on air fills the window and people stay below.
 use super::*;
+use shell::{NARROW, Plan};
+
+/// Height kept free under a picture that must not be covered.
+const BASE: f32 = 166.;
 
 impl App {
-    pub fn call(&mut self, ui: &mut Ui, b: Rect) {
-        let p = ui.painter().clone();
-        let pad = if b.width() > 925. {
-            33.
-        } else if b.width() > 655. {
-            22.
-        } else {
-            13.
-        };
-        let short = b.height() < 620.;
-        let gap = if short { 10. } else { 14. };
-        let dock = if short { 82. } else { 104. };
-        let stage = r(
-            b.left() + pad,
-            b.top() + if short { 14. } else { 24. },
-            b.width() - 2. * pad,
-            b.height() - dock - if short { 20. } else { 28. },
-        );
-        let crew = self.m.members();
-        let focus = self.m.focus.filter(|i| crew.contains(i));
-        if self.m.live.is_some() || focus.is_some() {
-            let sh = (stage.height() * 0.20).clamp(66., 126.);
-            let view = stage.with_max_y(stage.bottom() - sh - gap);
-            if self.m.live.is_some() {
-                if self.m.real {
-                    self.bridge.picture(&p, view);
-                } else {
-                    self.stream(&p, view, self.m.studio.source);
-                }
-                let cnt = self
-                    .m
-                    .access
-                    .iter()
-                    .filter(|s| matches!(s, Access::Watching(_)))
-                    .count();
-                let lbl = if let Some(i) = self.m.controller() {
-                    format!(
-                        "{} controla  ·  F8 revoga",
-                        if self.m.real {
-                            &self.bridge.viewers[i].name
-                        } else {
-                            self.m.name(i)
-                        }
-                    )
-                } else {
-                    format!("{} assistindo", cnt)
-                };
-                let box1 = r(
-                    view.left() + 12.,
-                    view.top() + 12.,
-                    if self.m.real { 98. } else { 178. },
-                    31.,
-                );
-                card(&p, box1, 10, alpha(BG, 0.89), alpha(FG, 0.15));
-                p.circle_filled(box1.left_center() + vec2(15., 0.), 4., ROSE);
-                text(
-                    &p,
-                    box1.left() + 27.,
-                    box1.center().y,
-                    if self.m.real {
-                        "AO VIVO"
-                    } else {
-                        "AO VIVO  ·  DEMO"
-                    },
-                    bold(12.),
-                    FG,
-                );
-                let res = hit(
-                    ui,
-                    r(view.right() - 207., view.top() + 12., 195., 32.),
-                    "status",
-                    "Gerenciar permissões",
-                );
-                card(
-                    &p,
-                    res.rect,
-                    10,
-                    alpha(BG, 0.92),
-                    alpha(FG, 0.2 + hover(&res) * 0.4),
-                );
-                fit(
-                    &p,
-                    res.rect.left() + 13.,
-                    res.rect.center().y,
-                    165.,
-                    &lbl,
-                    bold(13.),
-                    FG,
-                );
-                if res.clicked() {
-                    self.act(Action::Open(Panel::Controls))
-                }
-                if !self.m.real && self.m.access.contains(&Access::Pending) {
-                    let tile = r(
-                        view.left() + 14.,
-                        view.bottom() - 60.,
-                        (view.width() - 28.).min(414.),
-                        46.,
-                    );
-                    card(&p, tile, 12, alpha(BG, 0.94), rgb(0x675184));
-                    self.art
-                        .avatar(&p, tile.left() + 26., tile.center().y, 27., 1, 0.);
-                    fit(
-                        &p,
-                        tile.left() + 49.,
-                        tile.center().y,
-                        tile.width() - 160.,
-                        "Luna quer assistir",
-                        bold(13.),
-                        FG,
-                    );
-                    if btn(
-                        ui,
-                        r(tile.right() - 103., tile.top() + 6., 96., 34.),
-                        "review",
-                        "",
-                        "Analisar",
-                        Selected,
-                    ) {
-                        self.act(Action::Open(Panel::Controls))
-                    }
-                }
-            } else if let Some(i) = focus {
-                self.tile(ui, view, i, false);
-            }
-            let tw = (stage.width() - gap * (crew.len() - 1) as f32) / crew.len() as f32;
-            for (k, i) in crew.into_iter().enumerate() {
-                if Some(i) == focus && self.m.live.is_none() {
-                    continue;
-                }
-                let area = r(
-                    stage.left() + k as f32 * (tw + gap),
-                    stage.bottom() - sh,
-                    tw,
-                    sh,
-                );
-                self.tile(ui, area, i, true);
-            }
-            if let Some(i) = focus
-                && self.m.live.is_none()
-            {
-                let k = self.m.members().iter().position(|v| *v == i).unwrap();
-                let a = r(
-                    stage.left() + k as f32 * (tw + gap),
-                    stage.bottom() - sh,
-                    tw,
-                    sh,
-                );
-                if if tw > 115. {
-                    btn(ui, a, "grid", ic::SQUARES_FOUR, "Grade", Quiet)
-                } else {
-                    tool(ui, a, "Voltar à grade", ic::SQUARES_FOUR, IRIS)
-                } {
-                    self.act(Action::Grid)
-                }
-            }
-        } else {
-            let n = crew.len();
-            let cols = if n == 1 || n == 2 && stage.aspect_ratio() < 2.2 {
-                1
-            } else if n >= 3 && stage.aspect_ratio() > 1.96 {
-                3
-            } else {
-                2
-            };
-            let rows = n.div_ceil(cols);
-            let width = (stage.width() - gap * (cols - 1) as f32) / cols as f32;
-            let height = (stage.height() - gap * (rows - 1) as f32) / rows as f32;
-            for (k, i) in crew.into_iter().enumerate() {
-                let offset = if k == n - 1 && n % cols == 1 {
-                    (stage.width() - width) * 0.5
-                } else {
-                    (k % cols) as f32 * (width + gap)
-                };
-                let tile = r(
-                    stage.left() + offset,
-                    stage.top() + (k / cols) as f32 * (height + gap),
-                    width,
-                    height,
-                );
-                self.tile(ui, tile, i, false);
-            }
-        }
-        let y = b.bottom() - dock / 2. - if short { 2. } else { 7. };
-        self.dock(ui, b.center().x, y, b.width() - pad * 2., short);
+    pub fn subject(&self, id: u64) -> String {
+        self.online
+            .feed(id)
+            .map_or_else(String::new, |f| f.0.to_owned())
     }
-    fn tile(&mut self, ui: &mut Ui, b: Rect, i: usize, small: bool) {
-        let b = self.motion.tile(i, b, self.previous, !self.m.reduced);
+    /// Draws the latest picture of a screen. False when none arrived yet.
+    pub fn screen(&mut self, p: &Painter, id: u64, b: Rect, rad: f32) -> bool {
+        match self.online.feed(id) {
+            Some((_, Some(world))) => self.sky.panorama(p, b, world, rad, false),
+            Some((_, None)) => {
+                let tex = self.art.code(p.ctx());
+                picture(
+                    p,
+                    tex.id(),
+                    b,
+                    cover(tex.size_vec2(), b),
+                    rad,
+                    Color32::WHITE,
+                );
+            }
+            None => {
+                let Some(tex) = self.bridge.screen(id).and_then(|s| s.frame.as_ref()) else {
+                    return false;
+                };
+                picture(
+                    p,
+                    tex.id(),
+                    b,
+                    cover(tex.size_vec2(), b),
+                    rad,
+                    Color32::WHITE,
+                );
+            }
+        }
+        true
+    }
+    fn shape(&self, id: u64) -> Vec2 {
+        self.bridge
+            .screen(id)
+            .and_then(|s| s.frame.as_ref())
+            .map_or(vec2(16., 9.), TextureHandle::size_vec2)
+    }
+
+    /// A screen waiting in the sidebar.
+    pub fn mini(&mut self, ui: &mut Ui, id: u64, who: &Person, b: Rect, open: f32) {
+        let res = hit_round(
+            ui,
+            b,
+            ("live", id),
+            &format!("Assistir à tela de {}", who.name),
+            15,
+        );
+        // Opening it takes off from here.
+        self.motion.snap(Id::new(("screen", id)), b, self.previous);
+        let b = press(&res, b);
+        let t = hover(&res);
         let p = ui.painter().clone();
-        let v = if self.m.real {
-            self.online.levels[i]
-        } else {
-            self.levels[i]
+        let color = COLORS[who.avatar % 6];
+        let small = b.width() < 180.;
+        p.rect_filled(b, 15, mix(SIDE, color, 0.16));
+        let shown = self.screen(&p, id, b, 15.);
+        if !shown {
+            let q = p.with_clip_rect(b.intersect(p.clip_rect()));
+            light(&q, b.center(), b.size() * 0.55, color, 0.24);
+            self.art.pilot(
+                &p,
+                b.center().x,
+                b.center().y - 6.,
+                b.height() * 0.52,
+                who.avatar,
+            );
+        }
+        shade(&p, b, 15., |y| black(0.72 * ((y - 0.5) * 2.).clamp(0., 1.)));
+        if t > 0. {
+            p.rect_filled(b, 15, black(0.3 * t));
+            let c = b.center();
+            p.circle_filled(c, 19. * (0.8 + 0.2 * t), white(t));
+            solid(&p, c.x + 1.5, c.y, ic::PLAY, 17., alpha(DARK, t));
+        }
+        card(&p, b, 15, CLEAR, white(0.1 + 0.12 * t));
+        let y = b.bottom() - if small { 16. } else { 19. };
+        let mut x = b.left() + 11.;
+        if shown {
+            self.art.pilot(&p, x + 10., y, 25., who.avatar);
+            x += 28.;
+        }
+        fit(
+            &p,
+            x,
+            y,
+            b.right() - x - 8.,
+            &who.name,
+            bold(13.5),
+            alpha(FG, open),
+        );
+        if res.clicked() {
+            self.drawer = false;
+            self.act(Action::Watch(id));
+        }
+    }
+
+    /// The room takes the color of whoever is speaking.
+    fn ambient(&mut self, p: &Painter, b: Rect) {
+        let loud = self
+            .m
+            .people
+            .iter()
+            .map(|who| (self.online.level(who.id), who.avatar))
+            .filter(|v| v.0 > 0.2)
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        let goal = loud.map_or(rgb(0x6d4a52), |v| COLORS[v.1 % 6]);
+        let ctx = p.ctx().clone();
+        let part = |i: usize| {
+            ctx.animate_value_with_time(
+                Id::new(("ambient", i)),
+                goal.to_array()[i] as f32,
+                pace(&ctx, 0.7),
+            ) as u8
         };
-        let avatar = self.m.people[i].avatar;
-        let res = hit(ui, b, ("tile", i), self.m.name(i));
-        let hot = hover(&res);
-        let accent = COLORS[avatar];
-        let rad = if small { 12 } else { 18 };
-        glow(&p, b, rad, accent, v[1] * 0.94 + hot * 0.26);
-        self.sky
-            .paint(&p, b, avatar, rad as f32, hot, v, [0.5, 1., 0., 1.]);
-        if !small && self.m.real && b.height() < 92. {
-            let plate = r(
-                b.left() + 6.,
-                b.bottom() - 26.,
-                (b.width() * 0.41).min(118.),
-                20.,
-            );
-            card(&p, plate, 7, alpha(BG, 0.85), alpha(FG, 0.12));
-            fit(
-                &p,
-                plate.left() + 7.,
-                plate.center().y,
-                plate.width() - 12.,
-                self.m.name(i),
-                bold(11.5),
-                FG,
-            );
+        let c = Color32::from_rgb(part(0), part(1), part(2));
+        p.rect_filled(b, 0, rgb(0x120e12));
+        light(
+            p,
+            pos2(b.center().x, b.top() + b.height() * 0.62),
+            vec2(b.width() * 0.7, b.height() * 0.62),
+            c,
+            0.2,
+        );
+    }
+
+    pub fn call(&mut self, ui: &mut Ui, l: &Plan) {
+        let p = ui.painter().clone();
+        self.ambient(&p, l.full);
+        match (self.m.stage, self.m.focus) {
+            (Stage::Solo, Some(id)) => self.solo(ui, l, id),
+            (Stage::Grid, _) => self.grid(ui, l),
+            _ => self.shown = None,
         }
-        if !small && b.height() >= 92. && b.width() >= 185. {
-            let slim = b.height() < 167. || b.width() < 320.;
-            let name = if i == 0 {
-                format!("{} (você)", self.m.name(i))
+        self.crew(ui, l);
+        self.controls(ui, l);
+    }
+
+    fn solo(&mut self, ui: &mut Ui, l: &Plan, id: u64) {
+        let now = self.previous;
+        let p = ui.painter().clone();
+        let full = l.full;
+        let using = self.m.guest == Guest::Using;
+        let docked = using || self.pinned && !self.full && full.width() >= NARROW;
+        if self.shown != Some(id) {
+            self.under = self.shown.map(|old| (old, now));
+            self.shown = Some(id);
+        }
+        let size = self.shape(id);
+        let place = |size: Vec2| {
+            if docked {
+                let area = Rect::from_min_max(
+                    pos2(l.goal.left() + 20., full.top() + 62.),
+                    pos2(l.goal.right() - 20., full.bottom() - BASE),
+                );
+                contain(size, area)
             } else {
-                self.m.name(i).to_string()
-            };
-            let f = bold(if slim { 12. } else { 13.5 });
-            let w = (p.layout_no_wrap(name.clone(), f.clone(), FG).size().x + 47.)
-                .min(b.width() * 0.72);
-            let h = if slim { 25. } else { 32. };
-            let pad = if slim { 9. } else { 15. };
-            let plate = r(b.left() + pad, b.bottom() - h - pad, w, h);
-            card(&p, plate, 10, alpha(rgb(0x100c1c), 0.92), alpha(FG, 0.15));
-            let y = plate.center().y;
-            if v[1] > 0.3 {
-                pulse(&p, plate.left() + 17., y, accent, self.clock, v[0]);
-            } else if (self.m.real && !self.online.mic_on(i))
-                || (!self.m.real && i == 0 && !self.m.mic)
-            {
-                icon(&p, plate.left() + 17., y, ic::MICROPHONE_SLASH, 16., ROSE);
-            } else {
-                icon(&p, plate.left() + 17., y, ic::MICROPHONE, 16., FG);
+                let s = (full.width() / size.x).min(full.height() / size.y);
+                let w = size.x * s;
+                // Whatever does not fit goes behind the sidebar.
+                let x = (l.goal.center().x - w / 2.).min(full.right() - w);
+                Rect::from_min_size(pos2(x, full.top()), size * s)
             }
-            fit(&p, plate.left() + 33., y, w - 40., &name, f, FG);
-            if hot > 0.1 || self.m.focus == Some(i) {
-                let a = center(b.right() - 28., b.top() + 27., 32., 32.);
-                let t = if self.m.focus == Some(i) { 1. } else { hot };
-                card(&p, a, 10, alpha(BG, t * 0.78), alpha(FG, 0.18 * t));
-                icon(
-                    &p,
-                    a.center().x,
-                    a.center().y,
-                    if self.m.focus == Some(i) {
-                        ic::CORNERS_IN
+        };
+        if !docked && let Some(tex) = self.bridge.screen(id).and_then(|s| s.haze.as_ref()) {
+            picture(&p, tex.id(), full, r(0., 0., 1., 1.), 0., white(0.42));
+        }
+        if let Some((old, at)) = self.under {
+            if now - at < motion::GLIDE && self.m.on_air.contains(&old) {
+                let b = place(self.shape(old));
+                self.screen(&p, old, b, if docked { 18. } else { 0. });
+            } else {
+                self.under = None;
+            }
+        }
+        let goal = place(size);
+        let b = self.motion.rect(Id::new(("screen", id)), goal, now);
+        let rest = if docked { 18. } else { 0. };
+        let near = ((b.width() / goal.width() - 0.6) / 0.4).clamp(0., 1.);
+        let rad = 15. + (rest - 15.) * near;
+        // Under every other control, so it only answers on the picture itself.
+        if !using {
+            let res = ui.interact(b, Id::new("picture"), Sense::click());
+            if res.double_clicked() {
+                self.fullscreen(ui.ctx());
+            }
+        }
+        let shown = self.screen(&p, id, b, rad);
+        if docked {
+            card(&p, b, rad as u8, CLEAR, white(0.1));
+            if using {
+                p.rect_stroke(
+                    b.expand(4.),
+                    rad + 4.,
+                    Stroke::new(2.5f32, MINT),
+                    StrokeKind::Inside,
+                );
+                if b == goal {
+                    self.bridge.forward(ui, b);
+                }
+            }
+        } else {
+            let t = 1. - 0.75 * l.quiet;
+            shade(&p, full, 0., |y| {
+                let ink = rgb(0x0c080c);
+                alpha(
+                    ink,
+                    t * if y < 0.17 {
+                        0.78 * (1. - y / 0.17)
+                    } else if y < 0.56 {
+                        0.
+                    } else if y < 0.8 {
+                        0.7 * (y - 0.56) / 0.24
                     } else {
-                        ic::CORNERS_OUT
+                        0.7 + 0.25 * (y - 0.8) / 0.2
                     },
-                    17.,
-                    alpha(FG, t),
-                );
-            }
-            if i == 0 && self.m.mic && !self.m.real {
-                tag(
-                    &p,
-                    r(b.left() + 13., b.top() + 13., 66., 23.),
-                    "LOCAL",
-                    MINT,
-                );
-            }
+                )
+            });
         }
-        if self.m.real && self.online.on_air(i) && self.m.live.is_none() {
-            let badge = r(
-                b.left() + 10.,
-                b.top() + 10.,
-                if b.width() < 133. { 34. } else { 103. },
-                31.,
-            );
-            card(&p, badge, 10, alpha(BG, 0.9), alpha(ROSE, 0.65));
-            solid(
-                &p,
-                badge.left() + 17.,
-                badge.center().y,
-                ic::PLAY,
-                17.,
-                ROSE,
-            );
-            if b.width() >= 133. {
-                text(
-                    &p,
-                    badge.left() + 33.,
-                    badge.center().y,
-                    "Assistir",
-                    bold(14.),
-                    FG,
-                );
-            }
-            if res.on_hover_text("Assistir à tela").clicked() {
-                self.request_screen(i);
-            }
+        if !shown {
+            self.waiting(ui, id, l.goal.intersect(full), 1.);
+        }
+        if l.quiet > 0.95 && ui.input(|i| i.focused) {
             return;
         }
-        if res
-            .on_hover_text(if self.m.live.is_some() {
-                self.m.name(i)
-            } else if self.m.focus == Some(i) {
-                "Voltar à grade"
-            } else {
-                "Focar participante"
-            })
-            .clicked()
-        {
-            if self.m.real && self.m.live.is_some() {
-                return;
-            }
-            self.act(if self.m.live.is_some() {
-                Action::Go(Page::Profile(i))
-            } else {
-                Action::Focus(i)
-            })
-        }
+        self.watching(ui, l, id, docked);
     }
-    fn dock(&mut self, ui: &mut Ui, cx: f32, y: f32, width: f32, short: bool) {
+
+    /// Who is on air on one side, sound and control on the other.
+    fn watching(&mut self, ui: &mut Ui, l: &Plan, id: u64, docked: bool) {
+        let mut ui = ui.new_child(UiBuilder::new().max_rect(l.full).id_salt("watching"));
+        ui.multiply_opacity(1. - l.quiet);
+        let ui = &mut ui;
         let p = ui.painter().clone();
-        let narrow = width < 615.;
-        let live = self.m.live.is_some();
-        let h = if short || narrow { 46. } else { 52. };
-        let gap = if narrow { 6. } else { 10. };
-        let main = if narrow { 160. } else { 213. };
-        let w = if narrow {
-            main + 4. * h + 4. * gap + 22.
-        } else {
-            main + 6. * h + 6. * gap + 61.
-        };
-        let b = center(cx, y, w, h + 24.);
-        p.add(
-            epaint::Shadow {
-                offset: [0, 10],
-                blur: 41,
-                spread: 0,
-                color: alpha(rgb(0x773bf5), 0.39),
-            }
-            .as_shape(center(cx - 49., y, main * 1.34, h + 3.), 23),
-        );
-        glow(&p, b, 24, rgb(0x7842e9), 0.23);
-        gradient(&p, b, 24., rgb(0x29253c), rgb(0x1c192a), false);
-        card(&p, b, 24, CLEAR, rgb(0x47405a));
-        let mut x = b.left() + if narrow { 11. } else { 15. };
-        let mic = if self.m.real {
-            self.online.mic
-        } else {
-            self.m.mic
-        };
-        let muted = if self.m.real {
-            self.online.muted
-        } else {
-            self.m.muted
-        };
-        for (id, glyph, label, col, cmd) in [
-            (
-                0,
-                if mic {
-                    ic::MICROPHONE
-                } else {
-                    ic::MICROPHONE_SLASH
-                },
-                if mic {
-                    "Desligar microfone"
-                } else {
-                    if self.m.real {
-                        "Ativar microfone no canal"
-                    } else {
-                        "Testar microfone local"
-                    }
-                },
-                if mic { MINT } else { ROSE },
-                Action::Mic,
-            ),
-            (
-                1,
-                if muted {
-                    ic::SPEAKER_SLASH
-                } else {
-                    ic::HEADPHONES
-                },
-                if !self.m.real {
-                    "Som da demonstração"
-                } else if muted {
-                    "Ouvir canal"
-                } else {
-                    "Silenciar canal"
-                },
-                SOFT,
-                Action::Mute,
-            ),
-        ] {
-            let area = r(x, y - h / 2., h, h);
-            let res = hit(ui, area, ("dock", id), label);
-            card(
-                &p,
-                area,
-                16,
-                mix(rgb(0x363047), rgb(0x48405f), hover(&res)),
-                rgb(0x524960),
-            );
-            icon(&p, area.center().x, y, glyph, 23., col);
-            if res.on_hover_text(label).clicked() {
-                self.act(cmd)
-            }
-            x += h + gap;
+        let free = l.free;
+        let base = l.full.bottom();
+        let empty = self.online.feed(id).is_none()
+            && self.bridge.screen(id).is_none_or(|s| s.frame.is_none());
+        if empty {
+            return;
         }
-        if !narrow {
-            p.vline(
-                x + 5.,
-                (y - 17.)..=(y + 17.),
-                Stroke::new(1.0f32, rgb(0x4c4460)),
-            );
-            x += 20.;
-        }
-        if btn(
-            ui,
-            r(x, y - h / 2., main, h),
-            "share",
-            if live {
-                ic::STOP_CIRCLE
-            } else {
-                ic::SCREENCAST
-            },
-            if live {
-                if narrow {
-                    "Encerrar"
-                } else {
-                    "Parar transmissão"
-                }
-            } else if narrow {
-                "Transmitir"
-            } else {
-                "Transmitir tela"
-            },
-            if live { Danger } else { Primary },
-        ) {
-            self.act(Action::Open(if live { Panel::End } else { Panel::Source }))
-        }
-        x += main + gap;
-        for (i, glyph, label, a) in [
-            (
-                0,
-                ic::SLIDERS_HORIZONTAL,
-                "Mixer de áudio",
-                Action::Open(if live {
-                    Panel::Mixer
-                } else {
-                    Panel::MixSettings
-                }),
-            ),
-            (
-                1,
-                ic::CURSOR_CLICK,
-                "Permissões de controle",
-                Action::Open(Panel::Controls),
-            ),
-            (
-                2,
-                ic::DOTS_THREE,
-                "Mais opções",
-                Action::Open(Panel::Options),
-            ),
-        ] {
-            if narrow && (i == 0 || i == 1) {
-                continue;
-            }
-            if tool(
-                ui,
-                r(x, y - h / 2., h, h),
-                label,
-                glyph,
-                if i == 1 && self.m.controller().is_some() {
-                    ROSE
-                } else {
-                    FG
-                },
-            ) {
-                self.act(a)
-            }
-            x += h + gap;
-        }
-        let end = r(
-            x,
-            y - h / 2.,
-            b.right() - x - if narrow { 11. } else { 14. },
-            h,
-        );
-        let res = hit(ui, end, "hangup", "Sair da chamada");
-        let t = hover(&res);
-        gradient(
-            &p,
-            end,
-            16.,
-            mix(rgb(0xf35f7c), ROSE, t),
-            rgb(0xd23f5c),
-            false,
-        );
-        card(&p, end, 16, CLEAR, rgb(0xff829e));
-        solid(&p, end.center().x, y, ic::PHONE_DISCONNECT, 25., FG);
-        if res.on_hover_text("Sair da chamada").clicked() {
-            self.leave_call()
-        }
-    }
-    pub fn stream(&mut self, p: &Painter, b: Rect, source: usize) {
-        let (name, _, i) = SOURCES[source];
-        let mini = b.width() < 360.;
-        self.sky.panorama(p, b, i, 14., source == 2);
-        let k = (b.width() / 660.).min(b.height() / 315.).clamp(0.25, 1.65);
-        let x = b.center().x;
-        let y = b.center().y;
-        if source == 3 && b.width() < 170. {
-            solid(p, x, y, ic::MUSIC_NOTES, 23., FG);
-        } else if source == 2 && b.width() < 170. {
-            self.art.pilot(p, x, y, 0.88 * b.height(), 3);
-        } else if source < 2 {
-            let bar = center(x, b.bottom() - k * 28., k * 164., k * 34.);
-            card(p, bar, 9, alpha(BG, 0.75), alpha(FG, 0.2));
-            for (j, sym) in [
-                ic::FOLDER,
-                ic::GLOBE,
-                ic::GAME_CONTROLLER,
-                ic::MUSIC_NOTES,
-                ic::IMAGE,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                solid(
-                    p,
-                    x + (j as f32 - 2.) * 30. * k,
-                    bar.center().y,
-                    sym,
-                    19. * k,
-                    COLORS[j],
-                );
-            }
-            if !mini {
-                gradient(p, b, 14., alpha(BG, 0.32), alpha(BG, 0.19), false);
-                mid(p, x, y - 13. * k, "20:24", head(56. * k), FG);
-                mid(
-                    p,
-                    x,
-                    y + 27. * k,
-                    "Domingo, 20 de dezembro",
-                    bold(14. * k),
+        if !docked && l.full.height() > 600. {
+            let who = self.m.person(id).cloned();
+            if let Some(who) = who {
+                let x = free.left() + 24.;
+                let y = base - 173.;
+                p.circle_filled(pos2(x + 19., y), 19., white(0.12));
+                self.art.pilot(&p, x + 19., y, 34., who.avatar);
+                let room = (free.width() - 400.).max(90.);
+                fit(
+                    &p,
+                    x + 49.,
+                    y - 10.,
+                    room,
+                    &format!("{} está transmitindo", who.name),
+                    bold(15.5),
                     FG,
                 );
-            }
-        } else if source == 2 {
-            gradient(p, b, 14., alpha(rgb(0x170818), 0.83), CLEAR, true);
-            let clip = p.with_clip_rect(p.clip_rect().intersect(b.shrink(3.)));
-            let gold = rgb(0xffcf80);
-            let t = self.clock;
-            let at = pos2(x + 136. * k, y - 12. * k);
-            gleam(&clip, at, 136. * k, gold, 0.29);
-            for j in 0..28 {
-                let u = j as f32;
-                let loc = pos2(
-                    x + k * ((u * 222.61 + 4. * t + 4. * u.cos()).rem_euclid(634.) - 317.),
-                    y + k * (141. - (u * 116.13 + 9. * t).rem_euclid(284.)),
-                );
-                let value = 0.4 + 0.38 * (1.8 * t + u * 4.).sin();
-                wire(
-                    &clip,
-                    loc,
-                    loc + vec2(2., -3.2) * k,
-                    alpha(gold, value),
-                    k * 1.1,
-                );
-            }
-            for j in 0..80 {
-                let a = std::f32::consts::TAU * j as f32 / 80. + 0.032 * t;
-                let major = j % 10 == 0;
-                let d = vec2(a.cos(), a.sin()) * k;
-                wire(
-                    &clip,
-                    at + d * 100.,
-                    at + d * if major { 112. } else { 104. },
-                    alpha(gold, if major { 0.95 } else { 0.44 }),
-                    k.max(0.8),
-                );
-            }
-            orbit(&clip, at, vec2(97., 97.) * k, 0., t * 0.2, gold);
-            orbit(&clip, at, vec2(118., 57.) * k, -0.63, t * 0.35 + 3., gold);
-            self.floating(&clip, at, 204. * k, 3);
-            let left = x - 255. * k;
-            wire(
-                &clip,
-                pos2(left, y - 66. * k),
-                pos2(left + 43. * k, y - 66. * k),
-                gold,
-                k,
-            );
-            flare(&clip, pos2(left + 46. * k, y - 66. * k), 6. * k, gold);
-            text(
-                p,
-                left + 61. * k,
-                y - 66. * k,
-                "CAPÍTULO    04",
-                bold((13. * k).max(7.)),
-                gold,
-            );
-            title(
-                p,
-                left - 3. * k,
-                y - 17. * k,
-                301. * k,
-                "Horizonte",
-                59. * k,
-                FG,
-            );
-            text(
-                p,
-                left,
-                y + 31. * k,
-                "O vale das torres",
-                normal(21. * k),
-                FG,
-            );
-            for j in 0..8 {
-                let pt = pos2(left + (4. + j as f32 * 18.) * k, y + 70. * k);
-                let size = if j == 3 { 6. } else { 3. };
-                let d = vec2(size * k, 0.);
-                let e = d.rot90();
-                p.add(Shape::convex_polygon(
-                    vec![pt + d, pt + e, pt - d, pt - e],
-                    if j == 3 { gold } else { alpha(FG, 0.53) },
-                    Stroke::NONE,
-                ));
-                if j == 3 {
-                    gleam(p, pt, 14. * k, gold, 0.44)
-                }
-            }
-        } else {
-            let t = self.clock;
-            let c = COLORS[4];
-            gradient(p, b, 14., CLEAR, alpha(BG, 0.64), true);
-            let at = pos2(x - 145. * k, y - 5. * k);
-            gleam(p, at, 146. * k, c, 0.35);
-            p.circle(at, k * 105., rgb(0x0d0b22), Stroke::new(1.5 * k, c));
-            for j in 0..22 {
-                let rad = (39. + j as f32 * 3.) * k;
-                p.circle_stroke(
-                    at,
-                    rad,
-                    Stroke::new(0.88 * k, alpha(c, 0.14 + 0.08 * (j as f32).sin())),
-                );
-            }
-            for j in 0..2 {
-                for band in 0..6 {
-                    let a = j as f32 * std::f32::consts::PI + 0.36 + 0.21 * (t * 1.6).sin();
-                    let arc = (0..20)
-                        .map(|i| {
-                            orbit_pos(
-                                at,
-                                vec2(1., 1.) * (52. + band as f32 * 9.) * k,
-                                0.,
-                                a + i as f32 * 0.031,
-                            )
-                        })
-                        .collect();
-                    p.add(Shape::line(
-                        arc,
-                        Stroke::new(7. * k, alpha(c, 0.08 + band as f32 * 0.016)),
-                    ));
-                }
-            }
-            p.circle(at, k * 36., rgb(0x532fa1), Stroke::new(k, c));
-            for j in 0..7 {
-                let d = vec2(27., 27.) * k;
-                let loc = orbit_pos(at, d, 0., t * 1.65 + j as f32 * 0.88);
-                p.circle_filled(loc, k * 2.1, FG);
-            }
-            p.circle_filled(at, k * 8., FG);
-            let a = at + vec2(95., -91.) * k;
-            let b_width = b.width();
-            let b = a + vec2(-5., 91.) * k;
-            let end = b + vec2(-39., 39.) * k;
-            wire(p, a, b, FG, k * 5.);
-            wire(p, b, end, FG, k * 5.);
-            wire(p, end.lerp(b, 0.36), end, c, k * 13.);
-            p.circle(a, k * 14., rgb(0x524692), Stroke::new(3. * k, FG));
-            if b_width > 240. {
-                let left = x + 8. * k;
-                text(p, left, y - 74. * k, "TOCANDO AGORA", bold(13. * k), c);
-                title(p, left - 2. * k, y - 34. * k, 264. * k, name, 45. * k, FG);
-                text(
-                    p,
-                    left,
-                    y + 6. * k,
-                    "Órbita   /   Lado B",
-                    normal(17. * k),
-                    SOFT,
-                );
-                for j in 0..48 {
-                    let u = j as f32;
-                    let h = k
-                        * (4. + (24. - (24. - u).abs()) * (0.8 + 0.6 * (t * 3.1 + u * 0.84).cos()));
-                    let cy = y + 66. * k;
-                    p.vline(
-                        left + u * 5.1 * k,
-                        (cy - h)..=(cy + h),
-                        Stroke::new(k * 2.8, mix(c, FG, 0.4 + 0.4 * (t - u * 0.08).sin())),
-                    );
-                }
-            } else {
-                solid(p, x + 95. * k, y, ic::MUSIC_NOTES, 23., FG)
-            }
-        }
-        card(p, b, 14, CLEAR, alpha(FG, 0.2));
-    }
-    pub fn watch(&mut self, ui: &mut Ui, b: Rect) {
-        let p = ui.painter().clone();
-        let v = b.shrink2(vec2(22., 18.));
-        let tight = v.width() < 680.;
-        let h = (v.width() * 9. / 16.).min(v.height() - 108.);
-        let view = center(
-            v.center().x,
-            v.top() + (v.height() - 94.) * 0.5,
-            (h * 16. / 9.).min(v.width()),
-            h,
-        );
-        gleam(
-            &p.with_clip_rect(p.clip_rect().intersect(b)),
-            view.center(),
-            view.width() * 0.76,
-            COLORS[3],
-            0.10,
-        );
-        if self.m.real && !self.bridge.ready() {
-            self.sky
-                .scene(&p, view, 0, 19., Scene::Dust, [0.7, 1.1], 0.82);
-            let c = view.center();
-            let d = (view.height() * 0.5).min(178.);
-            satellite(&p, c - vec2(0., d * 0.28), d, self.clock, IRIS);
-            mid(
-                &p,
-                c.x,
-                c.y + d * 0.31,
-                "Entrando na transmissão…",
-                head(21.),
-                FG,
-            );
-            mid(
-                &p,
-                c.x,
-                c.y + d * 0.31 + 29.,
-                &if self.bridge.code.is_empty() {
-                    "Conectando ao anfitrião…".into()
+                let detail = if self.m.real {
+                    self.bridge.summary(id)
                 } else {
-                    format!("Confira seu código por voz   ·   {}", self.bridge.code)
-                },
-                normal(14.),
-                SOFT,
-            );
-        } else if self.m.real {
-            let frame = self.bridge.picture(&p, view);
-            if self.m.guest == Guest::Using && !self.drawer && self.m.panel.is_none() {
-                self.bridge.forward(ui, frame);
-                card(&p, frame, 3, CLEAR, MINT);
-            }
-        } else {
-            self.stream(&p, view, 2);
-            let plate = r(view.left() + 14., view.top() + 14., 178., 31.);
-            card(&p, plate, 10, alpha(BG, 0.82), alpha(FG, 0.18));
-            status(
-                &p,
-                pos2(plate.left() + 17., plate.center().y),
-                self.clock,
-                ROSE,
-            );
-            text(
-                &p,
-                plate.left() + 31.,
-                plate.center().y,
-                "AO VIVO   ·   1080p 60",
-                bold(12.),
-                FG,
-            );
-            if self.m.guest == Guest::Using {
-                card(&p, view, 14, CLEAR, MINT);
-                if let Some(pos) = ui
-                    .input(|i| i.pointer.hover_pos())
-                    .filter(|pos| view.contains(*pos))
-                {
-                    p.circle_stroke(pos, 14., Stroke::new(1.8f32, MINT));
-                }
-                let area = center(view.center().x, view.bottom() - 34., 258., 34.);
-                card(&p, area, 12, alpha(BG, 0.91), LINE);
-                mid(
+                    format!("{}, 1080p a 60 fps", self.subject(id))
+                };
+                fit(
                     &p,
-                    area.center().x,
-                    area.center().y,
-                    "Mouse simulado  ·  Esc para pausar",
-                    bold(13.),
-                    MINT,
+                    x + 49.,
+                    y + 11.,
+                    room,
+                    &detail,
+                    normal(14.),
+                    rgb(0xd8cccb),
                 );
             }
         }
-        let x = v.left();
-        let y = v.bottom() - 38.;
-        gradient(
-            &p,
-            r(x, y - 36., v.width(), 72.),
-            18.,
-            PANEL,
-            rgb(0x1b1828),
-            false,
-        );
-        card(&p, r(x, y - 36., v.width(), 72.), 18, CLEAR, LINE);
-        if v.width() > 760. && !self.m.real {
-            let ux = v.center().x - 76.;
-            self.art.avatar(&p, ux, y, 41., self.m.people[1].avatar, 0.);
-            text(&p, ux + 30., y - 10., "Luna", bold(14.), FG);
-            text(&p, ux + 30., y + 10., "Horizonte", normal(13.), SOFT);
+        let y = base - 133.;
+        let mut x = l.full.right() - 28.;
+        let view_only = self.bridge.screen(id).is_some_and(|s| s.view_only);
+        let (sym, label, kind, action) = match self.m.guest {
+            _ if view_only => ("", "Só para assistir", Ghost, None),
+            Guest::Idle => (ic::CURSOR, "Pedir controle", Primary, Some(Action::Ask)),
+            Guest::Asked(_) => (ic::HOURGLASS, "Pedido enviado", Quiet, None),
+            Guest::Granted => (ic::CURSOR, "Usar controle", Good, Some(Action::Use)),
+            Guest::Using => (ic::PAUSE, "Pausar controle", Quiet, Some(Action::Use)),
+        };
+        if view_only {
+            let w = width(&p, label, normal(14.));
+            right(&p, x, y, label, normal(14.), DIM);
+            x -= w + 10.;
+        } else {
+            let w = btn_width(&p, sym, label) + 6.;
+            let pressed = btn(ui, r(x - w, y - 21., w, 42.), "control", sym, label, kind);
+            if pressed && let Some(a) = action {
+                self.act(a);
+            }
+            x -= w + 8.;
         }
-        let mut volume = self.m.volume;
         if tool(
             ui,
-            center(x + 30., y, 33., 36.),
-            if self.m.real {
-                "Som da transmissão"
+            center(x - 20., y, 40., 40.),
+            if self.full {
+                "Sair da tela cheia"
             } else {
-                "Som da transmissão simulada"
+                "Tela cheia"
             },
-            if self.m.volume == 0 {
-                ic::SPEAKER_SLASH
+            if self.full {
+                ic::CORNERS_IN
             } else {
-                ic::SPEAKER_HIGH
+                ic::CORNERS_OUT
             },
-            SOFT,
+            FG,
         ) {
-            volume = if self.m.volume > 0 { 0 } else { 75 }
+            self.fullscreen(ui.ctx());
         }
+        x -= 52.;
+        if free.width() < 520. {
+            return;
+        }
+        let mut volume = self.m.volume;
+        let on = self.m.sound == Some(id) && volume > 0;
         range(
             ui,
-            r(x + 57., y - 13., if tight { 78. } else { 134. }, 26.),
-            "volume",
-            "Volume",
+            r(x - 96., y - 14., 92., 28.),
+            "screen-volume",
+            "Volume da transmissão",
             &mut volume,
         );
         if volume != self.m.volume {
-            self.act(Action::Volume(volume))
-        }
-        if !tight {
-            text(
-                &p,
-                x + 209.,
-                y,
-                format!("{}%", self.m.volume),
-                normal(13.),
-                SOFT,
-            );
-        }
-        let label = match self.m.guest {
-            Guest::Idle => "Pedir controle",
-            Guest::Asked(_) => "Pedido enviado",
-            Guest::Granted if self.m.real => {
-                match (self.bridge.grant.mouse, self.bridge.grant.keys) {
-                    (true, true) => "Usar mouse e teclas",
-                    (false, true) => "Usar teclado",
-                    _ => "Usar mouse",
-                }
+            if self.m.sound != Some(id) {
+                self.act(Action::Listen(id));
             }
-            Guest::Granted => "Usar mouse",
-            Guest::Using => "Pausar  ·  Esc",
-        };
-        if self.bridge.view_only {
-            fit(
-                &p,
-                v.right() - 298.,
-                y,
-                180.,
-                "Somente visualização",
-                bold(14.),
-                MINT,
-            );
-        } else if (!self.m.real || self.bridge.ready())
-            && btn(
-                ui,
-                r(v.right() - 299., y - 22., 180., 44.),
-                "ask",
-                ic::CURSOR,
-                label,
-                if self.m.guest == Guest::Granted {
-                    Primary
-                } else {
-                    Quiet
-                },
-            )
-        {
-            self.act(if self.m.guest == Guest::Idle {
-                Action::Ask
-            } else {
-                Action::Use
-            })
+            self.m.volume = volume;
         }
-        if btn(
+        let res = hit(
             ui,
-            r(v.right() - 109., y - 22., 94., 44.),
-            "exit",
-            ic::SIGN_OUT,
-            "Sair",
-            Danger,
-        ) {
-            self.act(Action::ExitViewer)
+            center(x - 122., y, 40., 40.),
+            "screen-sound",
+            if on { "Tirar o som" } else { "Ouvir" },
+        );
+        let b = wash(&p, &res, 12);
+        let t = ease(ui.ctx(), res.id.with("on"), on, 0.2);
+        swap(
+            &p,
+            b.center(),
+            ic::SPEAKER_SLASH,
+            ic::SPEAKER_HIGH,
+            t,
+            20.,
+            ROSE,
+            FG,
+        );
+        tip(&res, if on { "Tirar o som" } else { "Ouvir" });
+        if res.clicked() {
+            if self.m.volume == 0 {
+                self.m.volume = 75;
+            }
+            self.act(Action::Listen(id));
         }
     }
-    pub fn connection_state(&mut self, ui: &mut Ui, b: Rect) {
-        let p = ui.painter().clone();
-        let x = b.center().x;
-        let y = b.center().y;
-        let failure = self.m.connection == Connection::Failed;
-        let title = match self.m.connection {
-            Connection::Failed => "A conexão caiu",
-            Connection::Retrying(_) => "Reconectando…",
-            _ => "Entrando na sala…",
+
+    /// Before the first picture, or after the connection fails.
+    fn waiting(&mut self, ui: &mut Ui, id: u64, b: Rect, scale: f32) {
+        let Some(who) = self.m.person(id).cloned() else {
+            return;
         };
-        let c = if failure { ROSE } else { COLORS[2] };
-        let box_w = (b.width() - 44.).min(860.);
-        let pane = center(x, y, box_w, (b.height() - 40.).min(492.));
-        let world = if failure { 3 } else { 0 };
-        self.sky
-            .scene(&p, pane, world, 26., Scene::Planet, [0.49, 1.97], 1.27);
-        gradient(&p, pane, 26., alpha(BG, 0.07), alpha(BG, 0.68), false);
-        card(&p, pane, 26, CLEAR, alpha(c, 0.18));
-        let t = self.clock;
-        let at = pos2(x, y - 97.);
-        let k = (pane.height() / 473.).min(1.);
-        let rad = vec2(186., 56.) * k;
-        let node = |a| orbit_pos(at, rad, -0.125, a);
-        for j in 0..64 {
-            if failure && (j % 32 < 4 || j % 32 > 29) {
-                continue;
-            }
-            let a = std::f32::consts::TAU * j as f32 / 64.;
-            wire(
-                &p,
-                node(a),
-                node(a + if failure { 0.065 } else { 0.099 }),
-                alpha(c, 0.46),
-                1.,
-            );
-        }
-        for a in [0., std::f32::consts::PI] {
-            let h = node(a + if failure { 0.07 } else { t * 0.84 });
-            if failure {
-                gleam(&p, h, 28., ROSE, 0.32);
-                solid(&p, h.x, h.y, ic::X_CIRCLE, 23., ROSE);
-            } else {
-                flare(&p, h, 9., c)
-            }
-        }
-        satellite(&p, at, 211. * k, t, c);
-        mid(&p, x, y + 12., title, head(27.), FG);
-        mid(
+        let p = ui.painter().clone();
+        let c = b.center() - vec2(0., 40. * scale);
+        let failure = self
+            .bridge
+            .screen(id)
+            .map_or(String::new(), |s| s.failure.clone());
+        light(
             &p,
-            x,
-            y + 50.,
-            if failure {
-                "Controle revogado. Você pode voltar à sala."
-            } else {
-                "Preparando a demonstração local."
-            },
-            normal(14.),
-            SOFT,
+            c + vec2(0., 52. * scale),
+            vec2(70., 16.) * scale,
+            COLORS[who.avatar % 6],
+            0.5,
         );
-        if failure {
-            if btn(
-                ui,
-                center(x - 66., y + 110., 188., 44.),
-                "retry",
-                ic::ARROW_CLOCKWISE,
-                "Tentar de novo",
-                Primary,
-            ) {
-                self.act(Action::Retry)
-            }
-            if btn(
-                ui,
-                center(x + 99., y + 110., 112., 44.),
-                "exit",
-                "",
-                "Sair",
-                Quiet,
-            ) {
-                self.act(if self.m.page == Page::Watch {
-                    Action::ExitViewer
-                } else {
-                    Action::Disconnect
-                })
+        let bob = 3. * (self.clock * 1.7).sin();
+        self.art
+            .pilot(&p, c.x, c.y - 14. * scale + bob, 104. * scale, who.avatar);
+        let w = b.width() - 40.;
+        let line = if failure.is_empty() {
+            format!("Abrindo a tela de {}", who.name)
+        } else {
+            failure.clone()
+        };
+        let f = bold(if scale < 1. { 14. } else { 18. });
+        let used = width(&p, &line, f.clone()).min(w);
+        let y = c.y + 84. * scale;
+        fit(&p, c.x - used / 2., y, w, &line, f, FG);
+        if failure.is_empty() {
+            for k in 0..3 {
+                let t = (self.clock * 3.4 - k as f32 * 0.7).sin() * 0.5 + 0.5;
+                p.circle_filled(
+                    pos2(c.x + (k as f32 - 1.) * 14., y + 28.),
+                    3.,
+                    white(0.25 + 0.6 * t),
+                );
             }
         } else {
-            if !self.m.reduced {
-                ui.put(center(x, y + 94., 28., 28.), Spinner::new().color(IRIS));
-            }
+            let label = "Tentar de novo";
+            let bw = btn_width(&p, "", label);
             if btn(
                 ui,
-                center(x, y + 142., 115., 38.),
-                "cancel",
+                center(c.x, y + 40., bw, 40.),
+                ("retry", id),
                 "",
-                "Cancelar",
-                Ghost,
+                label,
+                Primary,
             ) {
-                self.act(if self.m.page == Page::Watch {
-                    Action::ExitViewer
-                } else {
-                    Action::Disconnect
+                self.bridge.retry(id);
+            }
+        }
+    }
+
+    fn grid(&mut self, ui: &mut Ui, l: &Plan) {
+        self.shown = None;
+        let list = self.m.side_by_side();
+        let small = l.full.height() < 600.;
+        let area = Rect::from_min_max(
+            pos2(l.goal.left() + 20., l.full.top() + 68.),
+            pos2(
+                l.goal.right() - 20.,
+                l.full.bottom() - if small { 108. } else { 150. },
+            ),
+        );
+        const GAP: f32 = 14.;
+        let n = list.len();
+        let (cols, w) = (1..=n)
+            .map(|cols| {
+                let rows = n.div_ceil(cols) as f32;
+                let w = (area.width() - GAP * (cols - 1) as f32) / cols as f32;
+                let h = (area.height() - GAP * (rows - 1.)) / rows;
+                (cols, w.min(h * 16. / 9.))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap_or((1, 100.));
+        let h = w * 9. / 16.;
+        let rows = n.div_ceil(cols);
+        let top = area.center().y - (rows as f32 * (h + GAP) - GAP) / 2.;
+        let p = ui.painter().clone();
+        for (k, &id) in list.iter().enumerate() {
+            let row = k / cols;
+            let count = (n - row * cols).min(cols) as f32;
+            let left = area.center().x - (count * (w + GAP) - GAP) / 2.;
+            let goal = r(
+                left + (k % cols) as f32 * (w + GAP),
+                top + row as f32 * (h + GAP),
+                w,
+                h,
+            );
+            let Some(who) = self.m.person(id).cloned() else {
+                continue;
+            };
+            let b = self
+                .motion
+                .rect(Id::new(("screen", id)), goal, self.previous);
+            let res = hit_round(
+                ui,
+                b,
+                ("cell", id),
+                &format!("Ver só a tela de {}", who.name),
+                22,
+            );
+            let color = COLORS[who.avatar % 6];
+            p.rect_filled(b, 22, rgb(0x0b080b));
+            let shape = contain(self.shape(id), b);
+            let whole = (shape.width() - b.width()).abs() < 2.;
+            let shown = self.screen(
+                &p,
+                id,
+                if whole { b } else { shape },
+                if whole { 22. } else { 0. },
+            );
+            if !shown {
+                self.waiting(ui, id, b, (w / 560.).clamp(0.5, 0.9));
+            } else {
+                shade(&p, b, 22., |y| {
+                    black(0.78 * ((y - 0.62) / 0.38).clamp(0., 1.))
+                });
+            }
+            let talk = ease(
+                ui.ctx(),
+                Id::new(("cell-voice", id)),
+                self.online.level(id) > 0.2,
+                0.18,
+            );
+            card(&p, b, 22, CLEAR, white(0.1 + 0.14 * hover(&res)));
+            p.rect_stroke(
+                b,
+                22,
+                Stroke::new(3f32, alpha(color, talk)),
+                StrokeKind::Inside,
+            );
+            if shown {
+                let y = b.bottom() - 32.;
+                self.art.pilot(&p, b.left() + 34., y, 38., who.avatar);
+                let subject = self.subject(id);
+                let two = !subject.is_empty();
+                fit(
+                    &p,
+                    b.left() + 62.,
+                    if two { y - 9. } else { y },
+                    b.width() - 128.,
+                    &who.name,
+                    bold(15.5),
+                    FG,
+                );
+                fit(
+                    &p,
+                    b.left() + 62.,
+                    y + 10.,
+                    b.width() - 128.,
+                    &subject,
+                    normal(13.5),
+                    rgb(0xd8cccb),
+                );
+                let on = self.m.sound == Some(id);
+                let label = if on { "Tirar o som" } else { "Ouvir esta tela" };
+                let sound = hit_round(
+                    ui,
+                    center(b.right() - 34., y, 42., 42.),
+                    ("cell-sound", id),
+                    label,
+                    13,
+                );
+                let t = ease(ui.ctx(), sound.id.with("on"), on, 0.2);
+                let sb = press(&sound, sound.rect);
+                p.rect_filled(sb, 13, white(0.2 * t.max(0.6 * hover(&sound))));
+                swap(
+                    &p,
+                    sb.center(),
+                    ic::SPEAKER_SLASH,
+                    ic::SPEAKER_HIGH,
+                    t,
+                    20.,
+                    rgb(0xc9bdbc),
+                    FG,
+                );
+                tip(&sound, label);
+                if sound.clicked() {
+                    self.act(Action::Listen(id));
+                    continue;
+                }
+            }
+            if res.clicked() {
+                self.act(Action::Watch(id));
+            }
+        }
+    }
+
+    /// Where the buttons rest and whether the main one shows its name.
+    fn dock(&self, p: &Painter, l: &Plan) -> (Rect, f32) {
+        let people = self.m.stage == Stage::People;
+        let label = if self.m.live.is_some() {
+            "Transmitindo"
+        } else {
+            "Transmitir"
+        };
+        let share = if l.goal.width() < 620. && !people || l.goal.width() < 440. {
+            56.
+        } else {
+            width(p, label, bold(15.5)) + 70.
+        };
+        let w = 56. * 4. + share + 8. * 4.;
+        let right = if people {
+            l.goal.center().x + w / 2.
+        } else {
+            l.goal.right() - 28.
+        };
+        (r(right - w, l.full.bottom() - 92., w, 56.), share)
+    }
+
+    fn crew(&mut self, ui: &mut Ui, l: &Plan) {
+        let now = self.previous;
+        let ctx = ui.ctx().clone();
+        let p = ui.painter().clone();
+        let stage = self.m.stage;
+        let grand = stage == Stage::People;
+        let people = self.m.people.clone();
+        let n = people.len();
+        let base = l.full.bottom();
+        let (dock, _) = self.dock(&p, l);
+        // A moment of silence between words does not move everybody.
+        let mut talk = vec![false; n];
+        for (t, who) in talk.iter_mut().zip(&people) {
+            let last = self.heard.entry(who.id).or_insert(-9.);
+            if self.online.level(who.id) > 0.2 {
+                *last = now;
+            }
+            *t = now - *last < 0.7;
+        }
+        let mut goals = Vec::with_capacity(n);
+        let mut hidden = 0;
+        if grand {
+            let area = Rect::from_min_max(
+                pos2(l.goal.left() + 20., l.full.top() + 66.),
+                pos2(l.goal.right() - 20., dock.top() - 14.),
+            );
+            let extra = if self.m.on_air.is_empty() { 56. } else { 112. };
+            // The button under each screen needs its own width.
+            let most = if self.m.on_air.is_empty() {
+                n
+            } else {
+                n.min((area.width() / 116.) as usize).max(1)
+            };
+            let (cols, size) = (1..=most)
+                .map(|cols| {
+                    let rows = n.div_ceil(cols) as f32;
+                    let w = area.width() / cols as f32 * 0.8;
+                    (cols, w.min(area.height() / rows - extra).min(150.))
                 })
+                .fold(
+                    (1, 0.),
+                    |best: (usize, f32), v| {
+                        if v.1 > best.1 + 0.5 { v } else { best }
+                    },
+                );
+            let size = size.max(38.);
+            let step = (area.width() / cols as f32).min(size * 1.5 + 34.);
+            let rows = n.div_ceil(cols);
+            let tall = size + extra;
+            let top = area.center().y - tall * rows as f32 / 2.;
+            for (k, speaking) in talk.iter().enumerate() {
+                let row = k / cols;
+                let count = (n - row * cols).min(cols) as f32;
+                let x = area.center().x + ((k % cols) as f32 - (count - 1.) / 2.) * step;
+                let grow = if *speaking { 1.22 } else { 1. };
+                let foot = top + row as f32 * tall + size;
+                goals.push(center(x, foot - size * grow / 2., size * grow, size * grow));
+            }
+        } else {
+            let start = l.goal.left() + 22.;
+            let room = dock.left() - 16. - start;
+            let need: f32 = talk.iter().map(|t| if *t { 140. } else { 80. }).sum();
+            let k = (room / need).min(1.);
+            let (k, shown) = if k < 0.62 {
+                (0.62, (room / 54.).floor().max(0.) as usize)
+            } else {
+                (k, n)
+            };
+            let shown = if shown < n {
+                shown.saturating_sub(1)
+            } else {
+                n
+            };
+            hidden = n - shown;
+            let mut x = start;
+            for (i, t) in talk.iter().enumerate() {
+                if i >= shown {
+                    break;
+                }
+                let wide = if *t && hidden == 0 { 140. } else { 80. } * k;
+                let size = if *t { 92. } else { 66. } * k.max(0.7);
+                let cx = if *t && hidden == 0 {
+                    x + 46. * k
+                } else {
+                    x + wide / 2.
+                };
+                goals.push(center(cx, base - 49. - size / 2., size, size));
+                x += wide;
+            }
+            if hidden > 0 && room > 54. {
+                let b = center(x + 24., base - 78., 44., 44.);
+                let res = hit_round(ui, b, "more-people", "Ver todos", 22);
+                p.rect_filled(b, 22, white(0.12 + 0.1 * hover(&res)));
+                mid(
+                    &p,
+                    b.center().x,
+                    b.center().y,
+                    &format!("+{hidden}"),
+                    bold(14.),
+                    FG,
+                );
+                tip(&res, "Ver todos");
+                if res.clicked() {
+                    self.act(Action::Look(Stage::People));
+                }
+            }
+        }
+        let g = self
+            .motion
+            .value(Id::new("grand"), if grand { 1. } else { 0. }, now);
+        for (k, goal) in goals.into_iter().enumerate() {
+            let who = &people[k];
+            let color = COLORS[who.avatar % 6];
+            let on_air = self.m.on_air.contains(&who.id) || k == 0 && self.m.live.is_some();
+            let b = self
+                .motion
+                .rect(Id::new(("crew", who.id)), goal, now)
+                .translate(vec2(0., 48. * l.quiet));
+            let c = b.center();
+            let size = b.width();
+            let spoke = ease(&ctx, Id::new(("talk", who.id)), talk[k], 0.25);
+            let watch = on_air && k > 0;
+            let me = k == 0;
+            let name = if me { "Você" } else { who.name.as_str() };
+            let res = watch.then(|| {
+                let label = format!("Assistir à tela de {name}");
+                (hit_round(ui, b, ("crew", who.id), &label, 24), label)
+            });
+            let lift = res.as_ref().map_or(0., |r| hover(&r.0));
+            light(
+                &p,
+                pos2(c.x, b.bottom() + 12. * g),
+                vec2(size * 0.52, size * 0.1),
+                color,
+                g * (0.34 + 0.4 * spoke),
+            );
+            let bob = g * 2.4 * (self.clock * 1.5 + k as f32 * 1.3).sin();
+            self.art.pilot(
+                &p,
+                c.x,
+                c.y + bob - 2. * lift,
+                size * (1. + 0.04 * lift),
+                who.avatar,
+            );
+            let show = 1. - l.quiet;
+            if on_air {
+                let s = 24. + 6. * g;
+                let at = c + vec2(size * 0.36, bob - size * (0.36 - 0.08 * g));
+                p.rect_filled(center(at.x, at.y, s + 6., s + 6.), 11, rgb(0x120e12));
+                p.rect_filled(
+                    center(at.x, at.y, s, s),
+                    9,
+                    if me { SUN } else { Color32::WHITE },
+                );
+                solid(&p, at.x, at.y, ic::SCREENCAST, s * 0.62, DARK);
+            }
+            if show > 0.02 {
+                let y = b.bottom() + 17. + 25. * g - 48. * l.quiet;
+                let f = bold(14. + 4. * g.round());
+                let off = !self.online.mic_on(k);
+                let room = if grand { size * 1.5 } else { 78. };
+                let w = width(&p, name, f.clone()).min(room - if off { 20. } else { 0. });
+                let x = c.x - (w + if off { 20. } else { 0. }) / 2.;
+                fit(
+                    &p,
+                    x,
+                    y,
+                    w + 1.,
+                    name,
+                    f,
+                    alpha(mix(rgb(0xe2d8d6), FG, spoke), show),
+                );
+                if off {
+                    solid(
+                        &p,
+                        x + w + 12.,
+                        y,
+                        ic::MICROPHONE_SLASH,
+                        15.,
+                        alpha(ROSE, show),
+                    );
+                }
+                if spoke > 0.02 && !off {
+                    let level = self.online.level(who.id).max(0.3) * spoke;
+                    let (wx, wy) = if grand {
+                        (x + w + 24., y)
+                    } else {
+                        (b.right() + 16., c.y + 6.)
+                    };
+                    if grand || hidden == 0 {
+                        wave(&p, wx, wy, color, self.clock, level, 0.9 + 0.1 * g);
+                    }
+                }
+                if grand && watch && g > 0.9 {
+                    let w = 104.;
+                    if btn(
+                        ui,
+                        center(c.x, y + 40., w, 38.),
+                        ("watch", who.id),
+                        ic::PLAY,
+                        "Assistir",
+                        Primary,
+                    ) {
+                        self.act(Action::Watch(who.id));
+                    }
+                }
+                if n == 1 && grand && g > 0.9 {
+                    mid(
+                        &p,
+                        c.x,
+                        y + 34.,
+                        "Só você por aqui. Quem entrar aparece ao seu lado.",
+                        normal(14.5),
+                        DIM,
+                    );
+                    if self.online.can_invite(Page::Call)
+                        && btn(
+                            ui,
+                            center(c.x, y + 78., 166., 42.),
+                            "alone",
+                            ic::USER_PLUS,
+                            "Convidar amigos",
+                            Quiet,
+                        )
+                    {
+                        self.act(Action::Open(Panel::Invite));
+                    }
+                }
+            }
+            if let Some((res, label)) = res {
+                if !grand {
+                    tip(&res, &label);
+                }
+                if res.clicked() {
+                    self.act(Action::Watch(who.id));
+                }
+            }
+        }
+    }
+
+    fn controls(&mut self, ui: &mut Ui, l: &Plan) {
+        if l.quiet > 0.95 {
+            return;
+        }
+        let mut ui = ui.new_child(UiBuilder::new().max_rect(l.full).id_salt("controls"));
+        ui.multiply_opacity(1. - l.quiet);
+        let ui = &mut ui;
+        let p = ui.painter().clone();
+        let (goal, share) = self.dock(&p, l);
+        let now = self.previous;
+        let b = self
+            .motion
+            .rect(Id::new("dock"), goal, now)
+            .translate(vec2(0., 30. * l.quiet));
+        let y = b.center().y;
+        let mut x = b.left();
+        let mic = self.online.mic;
+        let muted = self.online.muted;
+        let level = self.online.level(self.m.people[0].id);
+        let round = |ui: &mut Ui,
+                     x: f32,
+                     key: &str,
+                     label: &str,
+                     off: &str,
+                     on: &str,
+                     state: bool,
+                     alarm: bool| {
+            let cell = r(x, b.top(), 56., 56.);
+            let res = hit_round(ui, cell, key, label, 28);
+            let t = ease(ui.ctx(), res.id.with("on"), state, 0.2);
+            let cell = press(&res, cell);
+            let calm = white(0.14 + 0.09 * hover(&res));
+            let warn = mix(rgb(0xffd9d6), Color32::WHITE, hover(&res));
+            ui.painter()
+                .rect_filled(cell, 28, if alarm { mix(warn, calm, t) } else { calm });
+            swap(
+                ui.painter(),
+                cell.center(),
+                off,
+                on,
+                t,
+                23.,
+                if alarm { rgb(0xa3182b) } else { FG },
+                FG,
+            );
+            tip(&res, label);
+            res.clicked()
+        };
+        if round(
+            ui,
+            x,
+            "mic",
+            if mic {
+                "Desligar microfone  (Ctrl+M)"
+            } else {
+                "Ligar microfone"
+            },
+            ic::MICROPHONE_SLASH,
+            ic::MICROPHONE,
+            mic,
+            true,
+        ) {
+            self.act(Action::Mic);
+        }
+        if mic && level > 0.05 {
+            p.circle_stroke(
+                pos2(x + 28., y),
+                30. + 2.5 * level,
+                Stroke::new(2f32, alpha(MINT, 0.3 + 0.7 * level)),
+            );
+        }
+        x += 64.;
+        if round(
+            ui,
+            x,
+            "listen",
+            if muted {
+                "Voltar a ouvir"
+            } else {
+                "Parar de ouvir  (Ctrl+D)"
+            },
+            ic::SPEAKER_SLASH,
+            ic::HEADPHONES,
+            !muted,
+            true,
+        ) {
+            self.act(Action::Mute);
+        }
+        x += 64.;
+        let live = self.m.live.is_some();
+        let label = if live { "Transmitindo" } else { "Transmitir" };
+        let at = r(x, b.top(), share, 56.);
+        if btn(
+            ui,
+            at,
+            "share",
+            ic::SCREENCAST,
+            label,
+            if live { Warm } else { Primary },
+        ) {
+            self.act(Action::Open(if live {
+                Panel::Controls
+            } else {
+                Panel::Source
+            }));
+        }
+        x += share + 8.;
+        if round(
+            ui,
+            x,
+            "more",
+            "Mais opções",
+            ic::DOTS_THREE,
+            ic::DOTS_THREE,
+            true,
+            false,
+        ) {
+            self.menu = true;
+        }
+        self.anchor = pos2(x + 28., b.top());
+        x += 64.;
+        let cell = r(x, b.top(), 56., 56.);
+        let res = hit_round(ui, cell, "leave", "Sair da sala", 28);
+        let cell = press(&res, cell);
+        p.rect_filled(cell, 28, mix(RED, rgb(0xf04c60), hover(&res)));
+        solid(
+            &p,
+            cell.center().x,
+            y,
+            ic::PHONE_DISCONNECT,
+            24.,
+            Color32::WHITE,
+        );
+        tip(&res, "Sair da sala");
+        if res.clicked() {
+            self.hang_up();
+        }
+    }
+
+    pub fn hang_up(&mut self) {
+        self.act(if self.m.live.is_some() {
+            Action::Open(Panel::Leave)
+        } else {
+            Action::Disconnect
+        });
+    }
+
+    /// Everything that is not needed every minute.
+    pub fn more(&mut self, ctx: &Context) {
+        if !self.menu {
+            return;
+        }
+        enum Pick {
+            Do(Action),
+            Side,
+            Full,
+        }
+        let live = self.m.live.is_some();
+        let mut rows = vec![];
+        if self.online.can_invite(Page::Call) {
+            rows.push((
+                ic::USER_PLUS,
+                "Convidar amigos",
+                "",
+                Pick::Do(Action::Open(Panel::Invite)),
+            ));
+        }
+        if live {
+            rows.push((
+                ic::EYE,
+                "Quem está assistindo",
+                "",
+                Pick::Do(Action::Open(Panel::Controls)),
+            ));
+            rows.push((
+                ic::FADERS,
+                "Som da transmissão",
+                "",
+                Pick::Do(Action::Open(Panel::Mixer)),
+            ));
+        }
+        rows.push((
+            ic::CELL_SIGNAL_FULL,
+            "Conexão",
+            "",
+            Pick::Do(Action::Open(Panel::Link)),
+        ));
+        rows.push((
+            ic::SIDEBAR_SIMPLE,
+            if self.side_on(ctx.content_rect().width()) {
+                "Esconder barra lateral"
+            } else {
+                "Mostrar barra lateral"
+            },
+            "Ctrl+B",
+            Pick::Side,
+        ));
+        rows.push((ic::CORNERS_OUT, "Tela cheia", "F11", Pick::Full));
+        rows.push((
+            ic::GEAR_SIX,
+            "Configurações",
+            "Ctrl+,",
+            Pick::Do(Action::Open(Panel::Settings(Tab::Sound))),
+        ));
+        let screen = ctx.content_rect();
+        let size = vec2(264., rows.len() as f32 * 42. + 16.);
+        let at = pos2(
+            (self.anchor.x - size.x / 2.).clamp(12., (screen.right() - size.x - 12.).max(12.)),
+            (self.anchor.y - size.y - 12.).max(12.),
+        );
+        // Everything behind the menu waits. A press there only closes it.
+        let veil = Area::new(Id::new("menu-veil"))
+            .order(Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.allocate_response(screen.size(), Sense::click())
+            })
+            .inner;
+        let t = ease(ctx, Id::new("menu-open"), true, 0.14);
+        let b = Rect::from_min_size(at + vec2(0., 8. * (1. - t)), size);
+        let mut chosen = None;
+        Area::new(Id::new("menu"))
+            .order(Order::Foreground)
+            .fixed_pos(b.min)
+            .show(ctx, |ui| {
+                ui.multiply_opacity(t);
+                ui.allocate_space(size);
+                let p = ui.painter().clone();
+                shadow(&p, b, 20, 1.);
+                card(&p, b, 20, POP, white(0.09));
+                for (k, (sym, label, keys, pick)) in rows.into_iter().enumerate() {
+                    let row = r(
+                        b.left() + 8.,
+                        b.top() + 8. + 42. * k as f32,
+                        size.x - 16.,
+                        42.,
+                    );
+                    let res = hit(ui, row, ("menu", k), label);
+                    let row = wash(&p, &res, 12);
+                    let y = row.center().y;
+                    icon(&p, row.left() + 21., y, sym, 19., mix(DIM, FG, hover(&res)));
+                    text(&p, row.left() + 42., y, label, bold(14.), FG);
+                    right(&p, row.right() - 12., y, keys, normal(12.5), HINT);
+                    if res.clicked() {
+                        chosen = Some(pick);
+                    }
+                }
+            });
+        if veil.clicked() || veil.secondary_clicked() {
+            self.menu = false;
+        }
+        if let Some(pick) = chosen {
+            self.menu = false;
+            match pick {
+                Pick::Do(a) => self.act(a),
+                Pick::Side => self.toggle_side(screen.width()),
+                Pick::Full => self.fullscreen(ctx),
+            }
+        }
+        if !self.menu {
+            ctx.animate_bool_with_time(Id::new("menu-open"), false, 0.);
+        }
+    }
+
+    /// Someone wants the mouse or the keyboard of this PC.
+    pub fn request(&mut self, ctx: &Context) {
+        let Some(ask) = self.bridge.ask.clone() else {
+            return;
+        };
+        if self.m.panel.is_some() {
+            return;
+        }
+        let screen = ctx.content_rect();
+        let w = (screen.width() - 32.).min(436.);
+        let h = if ask.busy { 128. } else { 186. };
+        let b = r(screen.center().x - w / 2., screen.top() + 74., w, h);
+        let mut answer = None;
+        Area::new(Id::new("request"))
+            .order(Order::Foreground)
+            .fixed_pos(b.min)
+            .show(ctx, |ui| {
+                ui.allocate_space(b.size());
+                let p = ui.painter().clone();
+                shadow(&p, b, 24, 1.);
+                card(&p, b, 24, POP, white(0.12));
+                let who = self.m.people.iter().find(|p| p.name == ask.name);
+                let y = b.top() + 42.;
+                match who {
+                    Some(who) => self.art.pilot(&p, b.left() + 44., y, 50., who.avatar),
+                    None => solid(&p, b.left() + 44., y, ic::USER_CIRCLE, 40., DIM),
+                }
+                let x = b.left() + 80.;
+                fit(
+                    &p,
+                    x,
+                    y - 11.,
+                    w - 100.,
+                    &format!("{} quer controlar este PC", ask.name),
+                    bold(16.),
+                    FG,
+                );
+                fit(
+                    &p,
+                    x,
+                    y + 12.,
+                    w - 100.,
+                    &if ask.busy {
+                        "Outra pessoa está no controle agora.".to_string()
+                    } else if ask.code.is_empty() {
+                        "Só aceite se vocês combinaram.".into()
+                    } else {
+                        format!("Confira por voz o código {}", ask.code)
+                    },
+                    normal(14.),
+                    DIM,
+                );
+                // The identity in the button keeps a click from reaching
+                // whoever asks next.
+                let ready = ask.armed();
+                let y = b.top() + 82.;
+                let half = (w - 40.) / 2.;
+                let none = Rights::default();
+                if ask.busy {
+                    if btn(
+                        ui,
+                        r(b.right() - 116., y, 100., 38.),
+                        ("ask-no", ask.id),
+                        "",
+                        "Recusar",
+                        Quiet,
+                    ) {
+                        answer = Some(none);
+                    }
+                    return;
+                }
+                ui.add_enabled_ui(ready, |ui| {
+                    let all = Rights {
+                        mouse: true,
+                        keys: true,
+                    };
+                    if btn(
+                        ui,
+                        r(b.left() + 16., y, half, 42.),
+                        ("ask-all", ask.id),
+                        "",
+                        "Mouse e teclado",
+                        Primary,
+                    ) {
+                        answer = Some(all);
+                    }
+                    if btn(
+                        ui,
+                        r(b.left() + 24. + half, y, half, 42.),
+                        ("ask-mouse", ask.id),
+                        "",
+                        "Só o mouse",
+                        Quiet,
+                    ) {
+                        answer = Some(Rights { keys: false, ..all });
+                    }
+                });
+                if btn(
+                    ui,
+                    r(b.left() + 16., y + 48., w - 32., 40.),
+                    ("ask-no", ask.id),
+                    "",
+                    "Recusar",
+                    Ghost,
+                ) {
+                    answer = Some(none);
+                }
+            });
+        if !ask.armed() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if let Some(rights) = answer {
+            self.bridge.answer(&mut self.m, ask.id, rights);
+            if rights.any() {
+                self.m
+                    .notify(format!("{} pode controlar. F8 retira tudo.", ask.name));
             }
         }
     }

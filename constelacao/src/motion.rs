@@ -1,41 +1,26 @@
-//! Retarget from the visible position, even if a user reverses direction mid-flight.
-use eframe::egui::{Pos2, Rect};
+//! Retarget from the visible position, even if someone reverses mid-flight.
+use eframe::egui::{Id, Pos2, Rect};
+use std::collections::HashMap;
 
-#[derive(Default)]
-pub struct Motion {
-    tiles: [Option<Flight>; 8],
-    page: Entrance,
-    sheet: Entrance,
-    friend: Entrance,
-}
-#[derive(Default)]
-struct Entrance {
-    start: f64,
-    offset: f32,
-}
+/// Long enough to follow with the eyes, short enough to never wait for it.
+pub const GLIDE: f64 = 0.56;
 
 #[derive(Clone, Copy)]
 struct Flight {
     from: Rect,
     to: Rect,
     start: f64,
+    seen: f64,
 }
 
-fn decay(now: f64, start: f64, seconds: f64) -> f32 {
-    (1. - ((now - start) / seconds).clamp(0., 1.) as f32).powi(3)
+/// Fast departure and a long, soft landing.
+fn rest(now: f64, start: f64, seconds: f64) -> f32 {
+    (1. - ((now - start) / seconds).clamp(0., 1.) as f32).powi(4)
 }
-impl Entrance {
-    fn rest(&self, t: f64) -> f32 {
-        self.offset * decay(t, self.start, 0.19)
-    }
-    fn begin(&mut self, t: f64) {
-        self.offset = (self.rest(t) + 9.).min(12.);
-        self.start = t
-    }
-}
+
 impl Flight {
     fn current(&self, t: f64) -> Rect {
-        let d = decay(t, self.start, 0.235);
+        let d = rest(t, self.start, GLIDE);
         let point = |a: Pos2, b: Pos2| b + (a - b) * d;
         Rect::from_min_max(
             point(self.from.min, self.to.min),
@@ -43,46 +28,87 @@ impl Flight {
         )
     }
 }
+
+#[derive(Default)]
+pub struct Motion {
+    flights: HashMap<Id, Flight>,
+    page: Option<f64>,
+    sheet: Option<f64>,
+    /// Someone asked for reduced motion.
+    pub still: bool,
+    latest: f64,
+}
+
 impl Motion {
-    pub fn page_in(&mut self, t: f64) {
-        self.page.begin(t);
-        self.tiles = [None; 8];
+    /// Drops what left the screen, so nothing flies in from an old place.
+    pub fn frame(&mut self, now: f64) {
+        self.flights.retain(|_, f| now - f.seen < 0.3);
     }
-    pub fn friend_in(&mut self, t: f64) {
-        self.friend.begin(t)
+    pub fn moving(&self, now: f64) -> bool {
+        !self.still && now - self.latest < GLIDE
     }
-    pub fn friend_offset(&self, t: f64) -> f32 {
-        self.friend.rest(t)
+    fn begin(&mut self, now: f64) -> Option<f64> {
+        self.latest = now;
+        Some(now)
     }
-    pub fn sheet_in(&mut self, t: f64) {
-        self.sheet.begin(t)
+    pub fn page_in(&mut self, now: f64) {
+        self.page = self.begin(now);
     }
-    pub fn page_offset(&self, t: f64) -> f32 {
-        self.page.rest(t)
+    pub fn sheet_in(&mut self, now: f64) {
+        self.sheet = self.begin(now);
     }
-    pub fn sheet_offset(&self, t: f64) -> f32 {
-        self.sheet.rest(t)
+    fn offset(&self, start: Option<f64>, now: f64) -> f32 {
+        match start {
+            Some(start) if !self.still => rest(now, start, 0.42),
+            _ => 0.,
+        }
     }
-    pub fn tile(&mut self, i: usize, target: Rect, t: f64, enabled: bool) -> Rect {
-        let v = self.tiles[i].get_or_insert(Flight {
+    /// From one, when a page opens, to zero.
+    pub fn page(&self, now: f64) -> f32 {
+        self.offset(self.page, now)
+    }
+    pub fn sheet(&self, now: f64) -> f32 {
+        self.offset(self.sheet, now)
+    }
+    pub fn rect(&mut self, id: Id, target: Rect, now: f64) -> Rect {
+        let still = self.still;
+        let v = self.flights.entry(id).or_insert(Flight {
             from: target,
             to: target,
-            start: t,
+            start: now - GLIDE,
+            seen: now,
         });
-        if !enabled {
-            *v = Flight {
+        v.seen = now;
+        if still {
+            v.from = target;
+            v.to = target;
+        } else if v.to != target {
+            v.from = v.current(now);
+            v.to = target;
+            v.start = now;
+            self.latest = now;
+        }
+        self.flights[&id].current(now)
+    }
+    /// Follows a layout that changes every frame, such as a window resize.
+    pub fn snap(&mut self, id: Id, target: Rect, now: f64) {
+        self.flights.insert(
+            id,
+            Flight {
                 from: target,
                 to: target,
-                start: t,
-            }
-        } else if v.to != target {
-            *v = Flight {
-                from: v.current(t),
-                to: target,
-                start: t,
-            }
-        }
-        v.current(t)
+                start: now - GLIDE,
+                seen: now,
+            },
+        );
+    }
+    pub fn value(&mut self, id: Id, target: f32, now: f64) -> f32 {
+        self.rect(
+            id,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(target, 0.)),
+            now,
+        )
+        .right()
     }
 }
 #[cfg(test)]
@@ -92,14 +118,27 @@ mod tests {
     #[test]
     fn reverse_before_landing() {
         let mut m = Motion::default();
+        let id = Id::new("tela");
         let a = Rect::from_min_size(Pos2::ZERO, vec2(360., 175.));
         let b = a.translate(vec2(140., 35.));
-        assert_eq!(m.tile(0, a, 0., true), a);
-        m.tile(0, b, 0.1, true);
-        let pos = m.tile(0, b, 0.15, true);
+        assert_eq!(m.rect(id, a, 0.), a);
+        m.rect(id, b, 0.1);
+        let pos = m.rect(id, b, 0.15);
         assert!(pos.left() > 0. && pos.left() < 140.);
-        assert_eq!(m.tile(0, a, 0.15, true), pos);
-        assert_eq!(m.tile(0, a, 0.4, true), a);
-        assert_eq!(m.tile(0, b, 0.41, false), b);
+        assert_eq!(m.rect(id, a, 0.15), pos);
+        assert_eq!(m.rect(id, a, 0.8), a);
+        m.still = true;
+        assert_eq!(m.rect(id, b, 0.81), b);
+        assert!(!m.moving(0.82));
+    }
+    #[test]
+    fn what_left_the_screen_does_not_fly_back() {
+        let mut m = Motion::default();
+        let id = Id::new("tela");
+        let a = Rect::from_min_size(Pos2::ZERO, vec2(90., 50.));
+        let b = a.translate(vec2(500., 0.));
+        m.rect(id, a, 0.);
+        m.frame(5.);
+        assert_eq!(m.rect(id, b, 5.), b);
     }
 }

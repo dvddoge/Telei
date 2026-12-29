@@ -63,67 +63,61 @@ impl Online {
         let signup = self.signup;
         let confirm = self.verifying;
         let private = self.private;
-        let title_text = if private {
-            "Servidor privado"
+        let (title, subtitle) = if private {
+            ("Servidor privado", "Entre com o código que você recebeu.")
         } else if confirm {
-            "Confira seu e-mail"
+            (
+                "Confira seu e-mail",
+                "Enviamos um código para confirmar a conta.",
+            )
         } else if signup {
-            "Crie sua conta"
+            ("Crie sua conta", "Escolha como seus amigos vão ver você.")
         } else {
-            "Entrar no Telei"
+            ("Entrar no Telei", "Sua turma já pode estar numa sala.")
         };
-        let subtitle = if private {
-            "Conecte-se com o código do servidor."
-        } else if confirm {
-            "Digite o código de confirmação do cadastro."
-        } else if signup {
-            "Escolha como você aparece nos canais de voz."
-        } else {
-            "Entre para encontrar seus amigos."
-        };
-        let (_, hdr) = ui.allocate_space(vec2(w, 87.));
-        title(&p, hdr.left() - 1., hdr.top() + 20., w, title_text, 36., FG);
+        let (_, hdr) = ui.allocate_space(vec2(w, 76.));
+        fit(&p, hdr.left(), hdr.top() + 16., w, title, bold(27.), FG);
         fit(
             &p,
             hdr.left(),
-            hdr.top() + 58.,
+            hdr.top() + 47.,
             w,
             subtitle,
             normal(15.),
-            SOFT,
+            DIM,
         );
         if !self.error.is_empty() {
             Frame::new()
-                .fill(alpha(ROSE, 0.085))
-                .inner_margin(12)
-                .corner_radius(11)
+                .fill(alpha(RED, 0.2))
+                .inner_margin(13)
+                .corner_radius(14)
                 .show(ui, |u| {
-                    u.set_min_width((w - 24.).max(1.));
-                    u.label(RichText::new(&self.error).color(ROSE).font(normal(14.)));
+                    u.set_min_width((w - 26.).max(1.));
+                    u.label(RichText::new(&self.error).font(normal(14.)));
                 });
-            ui.add_space(12.);
+            ui.add_space(14.);
         }
         if self.client.is_some() {
             let (_, row) = ui.allocate_space(vec2(w, 65.));
             ui.place(
-                center(row.left() + 16., row.center().y, 24., 24.),
-                Spinner::new().color(IRIS),
+                center(row.left() + 14., row.center().y, 24., 24.),
+                Spinner::new().color(FG),
             );
             text(
                 &p,
-                row.left() + 44.,
+                row.left() + 42.,
                 row.center().y,
                 if self.client.as_ref().unwrap().status() == Status::Retrying {
-                    "Reconectando…"
+                    "Reconectando"
                 } else if self.restoring {
-                    "Restaurando sessão…"
+                    "Entrando na sua conta"
                 } else {
-                    "Conectando…"
+                    "Conectando"
                 },
                 bold(16.),
                 FG,
             );
-            if form_link(ui, "Cancelar", "cancel") {
+            if link(ui, "Cancelar", "cancel") {
                 if !self.restoring
                     && let Some(client) = &self.client
                     && self.remember
@@ -140,23 +134,19 @@ impl Online {
             return;
         }
         if private {
-            ui.scope(|u| {
-                u.spacing_mut().item_spacing = vec2(8., 9.);
-                u.spacing_mut().button_padding = vec2(10., 7.);
-                self.private_login(u, art);
-            });
-            ui.add_space(12.);
-            if form_link(ui, "Voltar ao login", "back") {
+            self.private_login(ui, art);
+            ui.add_space(10.);
+            if link(ui, "Voltar para a conta Telei", "back") {
                 self.mode(false, false, false);
             }
             return;
         }
         if self.saved_available && !signup && !confirm {
-            if form_link(ui, "Tentar restaurar sessão", "retry-session") {
+            if link(ui, "Tentar entrar com a sessão salva", "retry-session") {
                 self.restore();
                 return;
             }
-            if form_link(ui, "Esquecer sessão neste PC", "forget-session") {
+            if link(ui, "Esquecer a sessão salva neste PC", "forget-session") {
                 match hub::Client::clear_offline_session() {
                     Ok(()) => {
                         self.saved_available = false;
@@ -169,69 +159,20 @@ impl Online {
             ui.add_space(6.);
         }
         if signup {
-            let (_, row) = ui.allocate_space(vec2(w, 94.));
-            text(
-                &p,
-                row.left(),
-                row.top() + 10.,
-                "Seu personagem",
-                bold(14.),
-                FG,
-            );
-            for i in 0..6 {
-                let x = row.left() + 25. + (w - 50.) * i as f32 / 5.;
-                let y = row.top() + 54.;
-                let res = hit(
-                    ui,
-                    center(x, y, 50., 50.),
-                    ("pilot", i),
-                    &format!("Personagem {}", i + 1),
-                );
-                if res.clicked() {
-                    self.avatar = i;
-                }
-                let selected = self.avatar == i;
-                let t = ui.ctx().animate_bool_with_time(
-                    res.id.with("active"),
-                    selected,
-                    ui.style().animation_time,
-                );
-                art.avatar(&p, x, y - 2. * t, 39. + 4. * hover(&res) + 4. * t, i, t);
-                if selected {
-                    p.circle_filled(pos2(x + 16., y + 14.), 9., BG);
-                    solid(&p, x + 16., y + 14., ic::CHECK_CIRCLE, 18., MINT);
-                }
-            }
-            entry(
-                ui,
-                "Nome público",
-                "Seu nome",
-                ic::USER,
-                &mut self.name,
-                24,
-                false,
-            );
+            avatars(ui, art, &mut self.avatar);
+            ui.add_space(6.);
+            entry(ui, "Nome público", "Seu nome", &mut self.name, 24, false);
         }
         entry(
             ui,
             "E-mail",
             "voce@exemplo.com",
-            ic::ENVELOPE_SIMPLE,
             &mut self.email,
             254,
             false,
         );
         let submit = if confirm {
-            entry(
-                ui,
-                "Código de confirmação",
-                "Código recebido",
-                ic::KEY,
-                &mut self.code,
-                12,
-                true,
-            )
-            .0
+            entry(ui, "Código", "O código do e-mail", &mut self.code, 12, true).0
         } else {
             let (enter, toggle) = entry(
                 ui,
@@ -241,7 +182,6 @@ impl Online {
                 } else {
                     "Sua senha"
                 },
-                ic::LOCK_SIMPLE,
                 &mut self.password,
                 512,
                 !self.show_password,
@@ -251,23 +191,19 @@ impl Online {
             }
             enter
         };
-        ui.add_space(5.);
-        ui.checkbox(
-            &mut self.remember,
-            RichText::new("Manter-me conectado")
-                .font(normal(15.))
-                .color(FG),
-        )
-        .on_hover_text(
-            "Salva a sessão protegida pelo Windows. Use apenas no seu computador pessoal.",
-        );
-        ui.add_space(8.);
+        let (_, row) = ui.allocate_space(vec2(w, 44.));
+        let label = "Continuar conectado neste PC";
+        text(&p, row.left(), row.center().y, label, normal(15.), FG);
+        if switch(ui, row.right() - 23., row.center().y, label, self.remember) {
+            self.remember ^= true;
+        }
+        ui.add_space(12.);
         let (_, cta) = ui.allocate_space(vec2(w, 50.));
         if btn(
             ui,
             cta,
             "submit",
-            ic::ARROW_RIGHT,
+            "",
             if confirm {
                 "Confirmar e entrar"
             } else if signup {
@@ -280,113 +216,89 @@ impl Online {
         {
             self.submit();
         }
-        ui.add_space(12.);
+        ui.add_space(8.);
         if confirm {
             let wait = self.cooldown(Instant::now());
             if wait == 0 {
-                if form_link(ui, "Reenviar código", "resend") {
+                if link(ui, "Enviar outro código", "resend") {
                     self.code.clear();
                     self.authenticate(hub::LoginAction::Resend);
                 }
             } else {
-                let (_, b) = ui.allocate_space(vec2(w, 36.));
+                let (_, b) = ui.allocate_space(vec2(w, 38.));
                 mid(
                     &p,
                     b.center().x,
                     b.center().y,
-                    &format!("Reenviar em {wait} s"),
+                    &format!("Outro código em {wait} s"),
                     normal(14.),
-                    SOFT,
+                    DIM,
                 );
             }
-            if form_link(ui, "Entrar com senha", "signin") {
+            if link(ui, "Entrar com senha", "signin") {
+                self.mode(false, false, false);
+            }
+        } else if signup {
+            if link(ui, "Já tenho conta", "signup") {
                 self.mode(false, false, false);
             }
         } else {
-            let (_, row) = ui.allocate_space(vec2(w, 44.));
-            let (a, b) = if signup {
-                ("Já tem uma conta?", "Entrar")
-            } else {
-                ("Ainda não tem conta?", "Criar conta")
-            };
-            let aw = p.layout_no_wrap(a.to_owned(), normal(14.), SOFT).size().x;
-            let bw = p.layout_no_wrap(b.to_owned(), bold(14.), IRIS).size().x;
-            let x = row.center().x - (aw + bw + 8.) / 2.;
-            text(&p, x, row.center().y, a, normal(14.), SOFT);
-            let link = hit(
-                ui,
-                r(x + aw + 3., row.top() + 3., bw + 12., 38.),
-                "signup",
-                b,
-            );
-            text(
-                &p,
-                x + aw + 8.,
-                row.center().y,
-                b,
-                bold(14.),
-                mix(IRIS, FG, hover(&link)),
-            );
-            if link.clicked() {
-                self.mode(!signup, false, false);
+            if link(ui, "Criar conta", "signup") {
+                self.mode(true, false, false);
             }
-            if !signup {
-                ui.add_space(11.);
-                let (_, row) = ui.allocate_space(vec2(w, 55.));
-                line(&p, row.left(), row.top(), w);
-                for (i, label, glyph) in [
-                    (0, "Confirmar cadastro", ic::ENVELOPE_SIMPLE),
-                    (1, "Servidor privado", ic::HARD_DRIVES),
-                ] {
-                    if btn(
-                        ui,
-                        r(row.left() + i as f32 * w / 2., row.top() + 12., w / 2., 40.),
-                        ("other", i),
-                        if w >= 360. { glyph } else { "" },
-                        label,
-                        Ghost,
-                    ) {
-                        self.mode(false, i == 0, i == 1);
-                    }
+            let (_, row) = ui.allocate_space(vec2(w, 54.));
+            line(&p, row.left(), row.top() + 5., w);
+            for (i, label) in ["Já tenho um código", "Servidor privado"]
+                .into_iter()
+                .enumerate()
+            {
+                let half = w / 2.;
+                let b = r(row.left() + i as f32 * half, row.top() + 13., half, 40.);
+                let res = hit(ui, b, ("other", i), label);
+                let b = wash(&p, &res, 12);
+                mid(
+                    &p,
+                    b.center().x,
+                    b.center().y,
+                    label,
+                    normal(14.),
+                    mix(DIM, FG, hover(&res)),
+                );
+                if res.clicked() {
+                    self.mode(false, i == 0, i == 1);
                 }
             }
         }
     }
 }
 
+/// A labelled field. Returns whether Enter was pressed and the eye clicked.
 pub(super) fn entry(
     ui: &mut Ui,
     label: &str,
     hint: &str,
-    glyph: &str,
     value: &mut String,
     limit: usize,
     secret: bool,
 ) -> (bool, bool) {
     let p = ui.painter().clone();
-    let (_, a) = ui.allocate_space(vec2(ui.available_width(), 90.));
-    text(&p, a.left(), a.top() + 10., label, bold(14.), FG);
-    let b = r(a.left(), a.top() + 28., a.width(), 48.);
+    let (_, a) = ui.allocate_space(vec2(ui.available_width(), 84.));
+    text(&p, a.left() + 2., a.top() + 9., label, bold(14.), FG);
+    let b = r(a.left(), a.top() + 24., a.width(), 48.);
     let id = ui.make_persistent_id(("access", label));
     let focus = ui.memory(|m| m.has_focus(id));
-    let t = ui
-        .ctx()
-        .animate_bool_with_time(id.with("focus"), focus, ui.style().animation_time);
-    glow(&p, b, 13, rgb(0x9062ff), t * 0.38);
-    card(&p, b, 13, rgb(0x191625), mix(rgb(0x3a344c), IRIS, t));
-    icon(
-        &p,
-        b.left() + 23.,
-        b.center().y,
-        glyph,
-        20.,
-        mix(DIM, IRIS, t),
+    let t = ease(ui.ctx(), id.with("focus"), focus, 0.15);
+    p.rect_filled(b, 14, white(0.08 + 0.03 * t));
+    p.rect_stroke(
+        b,
+        14,
+        Stroke::new(1.5f32, alpha(FOCUS, t)),
+        StrokeKind::Inside,
     );
     let password = limit == 512;
     let inner = b
-        .shrink2(vec2(0., 8.))
-        .with_min_x(b.left() + 44.)
-        .with_max_x(b.right() - if password { 45. } else { 15. });
+        .shrink2(vec2(16., 8.))
+        .with_max_x(b.right() - if password { 48. } else { 16. });
     let edit = ui.place(
         inner,
         text_field(value, hint)
@@ -408,7 +320,7 @@ pub(super) fn entry(
                 "Ocultar senha"
             },
             if secret { ic::EYE } else { ic::EYE_SLASH },
-            SOFT,
+            DIM,
         );
     if !reveal
         && ui.input(|i| {
@@ -423,212 +335,101 @@ pub(super) fn entry(
         reveal,
     )
 }
-fn form_link(ui: &mut Ui, label: &str, key: &str) -> bool {
-    let (_, b) = ui.allocate_space(vec2(ui.available_width(), 36.));
-    let res = hit(ui, b, key, label);
+fn link(ui: &mut Ui, label: &str, key: &str) -> bool {
+    let (_, row) = ui.allocate_space(vec2(ui.available_width(), 40.));
+    let w = width(ui.painter(), label, bold(14.5)) + 28.;
+    let res = hit(
+        ui,
+        center(row.center().x, row.center().y, w, 38.),
+        key,
+        label,
+    );
+    let b = wash(ui.painter(), &res, 12);
     mid(
         ui.painter(),
         b.center().x,
         b.center().y,
         label,
-        bold(14.),
-        mix(IRIS, FG, hover(&res)),
+        bold(14.5),
+        FG,
     );
     res.clicked()
 }
 
 impl App {
+    /// The first thing anyone sees. A world, a face and one form.
     pub(crate) fn access_page(&mut self, ui: &mut Ui) {
         let b = ui.max_rect();
         let p = ui.painter().clone();
-        let slim = b.width() < 870.;
-        let gap = if slim { 12. } else { 22. };
-        let art = if slim {
-            r(
-                gap,
-                gap,
-                b.width() - gap * 2.,
-                (b.height() * 0.19).clamp(84., 160.),
-            )
-        } else {
-            r(
-                gap,
-                gap,
-                (b.width() * 0.53 - gap).min(b.width() - 486.),
-                b.height() - gap * 2.,
-            )
-        };
-        gradient(&p, b, 0., rgb(0x151224), rgb(0x0e0c17), false);
-        let i = if self.online.verifying {
+        let who = if self.online.verifying {
             4
         } else {
             self.online.avatar
         };
-        let c = COLORS[i];
-        let center_at = pos2(
-            art.left() + art.width() * if slim { 0.74 } else { 0.51 },
-            art.top() + art.height() * if slim { 0.5 } else { 0.43 },
-        );
-        let d = if slim {
-            art.height() * 1.1
+        self.sky.panorama(&p, b, [3, 1, 2, 0, 4, 5][who], 0., false);
+        shade(&p, b, 0., |y| black(0.2 + 0.5 * y * y));
+        self.drag(ui, b);
+        mark(&p, b.left() + 32., b.top() + 36., 0.8);
+        text(&p, b.left() + 76., b.top() + 36., "Telei", bold(20.), FG);
+        let wide = b.width() >= 940.;
+        let w = (b.width() - 40.).min(420.);
+        let x = if wide {
+            b.right() - w - (b.width() * 0.07).min(110.)
         } else {
-            art.width().min(art.height() * 0.87) * 0.57
+            b.center().x - w / 2.
         };
-        let time = self.clock;
-        self.sky.panorama(&p, art, i, 26., slim);
-        if slim {
-            gradient(&p, art, 26., alpha(BG, 0.68), CLEAR, true);
-        }
-        gradient(
-            &p,
-            art,
-            26.,
-            alpha(BG, 0.07),
-            alpha(rgb(0x100927), 0.53),
-            false,
-        );
-        let clip = p.with_clip_rect(art.shrink(2.).intersect(ui.clip_rect()));
-        gleam(&clip, center_at, d * 0.9, c, 0.34);
-        for j in 0..3 {
-            let n = j as f32;
-            orbit(
-                &clip,
-                center_at,
-                vec2(d * (0.56 + n * 0.17), d * (0.34 + n * 0.094)),
-                -0.36,
-                time * (0.14 + 0.05 * n) + 2.4 * n,
-                alpha(c, 0.89 - 0.16 * n),
-            );
-        }
-        if !slim {
-            for (n, dx, dy, size) in [(1, -0.56, 0.25, 0.36), (2, 0.56, -0.26, 0.41)] {
-                let pos = center_at + vec2(d * dx, d * dy);
-                self.sky.paint(
-                    &clip,
-                    center(pos.x, pos.y, d * size, d * size),
-                    (i + n) % 6,
-                    0.,
-                    0.,
-                    [0.; 4],
-                    [0., 1., 0., 2.],
-                );
-            }
-            for (dx, dy, s) in [
-                (-0.47, -0.38, 9.),
-                (0.39, 0.34, 7.),
-                (0.65, 0.09, 5.),
-                (-0.68, -0.1, 4.),
-            ] {
-                flare(
-                    &clip,
-                    center_at + vec2(d * dx, d * dy),
-                    s * (1. + 0.14 * (time * 1.4 + dx).sin()),
-                    FG,
-                );
-            }
-        }
-        if self.online.verifying {
-            letter(&clip, center_at, d / 176., time);
-        } else {
-            self.sky.paint(
-                &clip,
-                center(center_at.x, center_at.y, d, d),
-                i,
-                0.,
-                0.,
-                [0.; 4],
-                [0., 1., 0., 2.],
-            );
-        }
-        card(&p, art, 26, CLEAR, alpha(c, 0.32));
-        let pad = (art.width() * 0.08).clamp(28., 64.);
-        let x = art.left() + pad;
-        let y = if slim {
-            art.center().y
-        } else {
-            art.top() + pad
-        };
-        mark(&p, x + 3., y, 0.97);
-        title(&p, x + 52., y - 2., 122., "telei", 36., FG);
-        if !slim {
-            let size = (art.width() * 0.084).min(art.height() * 0.084).min(68.);
-            let y = art.bottom() - pad - size * 0.56;
-            title(
+        if wide {
+            let c = pos2((b.left() + x) / 2., b.center().y - 20.);
+            let size = (x - b.left()).min(b.height()) * 0.44;
+            let bob = 6. * (self.clock * 1.2).sin();
+            light(
                 &p,
-                x - 2.,
-                y - size * 1.04,
-                art.width() - pad * 1.4,
-                "Sua turma,",
-                size,
+                c + vec2(0., size * 0.56),
+                vec2(size * 0.52, size * 0.1),
+                COLORS[who],
+                0.55,
+            );
+            self.art.pilot(&p, c.x, c.y + bob, size, who);
+            mid(
+                &p,
+                c.x,
+                c.y + size * 0.5 + 84.,
+                "Sua turma na mesma sala.",
+                bold((size * 0.105).clamp(22., 36.)),
                 FG,
             );
-            title(
-                &p,
-                x - 2.,
-                y,
-                art.width() - pad * 1.4,
-                "na mesma órbita.",
-                size,
-                rgb(0xd9c5ff),
-            );
         }
-        let side = if slim {
-            b.with_min_y(art.bottom() + 4.)
-        } else {
-            b.with_min_x(art.right())
-        };
-        let w = (side.width() - 58.).min(412.);
-        let area = center(side.center().x, side.center().y, w, side.height());
+        let limit = b.height() - 72. - 20.;
+        let h = (self.form_height + 60.).min(limit);
+        let top = (b.center().y - h / 2.).max(b.top() + 68.);
+        let surface = r(x, top, w, h);
+        shadow(&p, surface, 30, 1.);
+        card(&p, surface, 30, alpha(SIDE, 0.96), white(0.1));
+        // An old version may be the very reason someone cannot enter.
+        if self.update_room() > 0. && (wide || surface.bottom() + 76. < b.bottom()) {
+            let at = if wide { b.left() + 28. } else { x };
+            self.update_notice(ui, r(at, b.bottom() - 72., 264., 52.));
+        }
         let mode = (
             self.online.signup,
             self.online.verifying,
             self.online.private,
         );
-        let h = if self.online.private {
-            if self.online.signup { 738. } else { 577. }
-        } else if self.online.signup {
-            596.
-        } else if self.online.verifying {
-            440.
-        } else {
-            478.
-        };
-        let origin = ((area.height()
-            - h
-            - if self.online.error.is_empty() {
-                0.
-            } else {
-                60.
-            })
-            / 2.)
-            .max(18.);
-        let mut u = ui.new_child(UiBuilder::new().max_rect(area).id_salt("access"));
-        u.set_clip_rect(side);
-        ScrollArea::vertical()
+        let inner = surface.shrink2(vec2(30., 30.));
+        let mut u = ui.new_child(UiBuilder::new().max_rect(inner).id_salt("access"));
+        u.set_clip_rect(surface.shrink2(vec2(20., 14.)).intersect(ui.clip_rect()));
+        let shown = ScrollArea::vertical()
             .auto_shrink([false, false])
             .id_salt(mode)
             .show(&mut u, |u| {
-                u.set_min_width(w);
-                u.add_space(
-                    origin
-                        + if self.m.reduced {
-                            0.
-                        } else {
-                            self.motion.page_offset(self.previous)
-                        },
-                );
+                u.set_max_width(inner.width());
                 self.online.form(u, &self.art);
-                u.add_space(16.);
             });
-        if mode
-            != (
-                self.online.signup,
-                self.online.verifying,
-                self.online.private,
-            )
-        {
-            self.motion.page_in(self.previous);
+        if (shown.content_size.y - self.form_height).abs() > 0.5 {
+            self.form_height = shown.content_size.y;
+            ui.ctx().request_repaint();
         }
+        self.frame_controls(ui, b, 1.);
     }
 }
 

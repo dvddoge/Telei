@@ -1,54 +1,42 @@
-//! Local domain model. There are no captures, transport handles or OS input in this module.
-use std::collections::{HashMap, HashSet};
-pub type Room = (usize, usize);
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Thread {
-    Direct(usize),
-    Channel(Room),
-}
+//! Local interface state. There are no captures, transport handles or OS input here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Page {
     Home,
     Friends,
-    Invites,
-    Explore,
-    Profile(usize),
-    Settings,
-    Chat(Thread),
+    Server,
     Call,
-    Watch,
+}
+/// How the call shows who is on air.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Stage {
+    Solo,
+    Grid,
+    #[default]
+    People,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Tab {
+    Profile,
+    Sound,
+    General,
+    Account,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Panel {
+    Settings(Tab),
     Invite,
-    Join,
     NewGroup,
-    Channel(bool),
-    People,
-    Controls,
-    Access(usize),
+    Channel,
     Source,
-    Quality,
     Mixer,
-    MixSettings,
-    Preview,
-    Mic,
-    Help,
-    Edit,
-    Add,
-    Change(Room),
-    Leave,
-    End,
+    Controls,
+    /// Rights of one viewer, open inside the same panel as `Controls`.
+    Access(usize),
     Link,
-    Devices,
-    Options,
-}
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Connection {
-    Ready,
-    Opening(f64),
-    Failed,
-    Retrying(f64),
+    /// Leaving or changing rooms ends a broadcast, so it asks first.
+    Leave,
+    Switch,
+    Update,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Guest {
@@ -69,10 +57,10 @@ impl Rights {
     }
     pub fn label(self) -> &'static str {
         match (self.mouse, self.keys) {
-            (true, true) => "Mouse e teclado",
-            (true, false) => "Mouse",
-            (false, true) => "Teclado",
-            _ => "Só assistir",
+            (true, true) => "Controla mouse e teclado",
+            (true, false) => "Controla o mouse",
+            (false, true) => "Controla o teclado",
+            _ => "Só assistindo",
         }
     }
 }
@@ -80,30 +68,13 @@ impl Rights {
 pub enum Access {
     #[default]
     Outside,
-    Pending,
     Watching(Rights),
 }
 #[derive(Clone, Debug)]
 pub struct Person {
+    pub id: u64,
     pub name: String,
-    pub status: String,
     pub avatar: usize,
-    pub friend: bool,
-}
-pub struct Group {
-    pub name: String,
-    pub text: Vec<String>,
-    pub voice: Vec<String>,
-    pub member: bool,
-    pub world: usize,
-}
-#[derive(Clone)]
-pub struct Message {
-    pub author: usize,
-    pub body: String,
-    pub when: String,
-    pub heart: bool,
-    pub stream: Option<usize>,
 }
 #[derive(Clone, Debug)]
 pub struct Track {
@@ -122,17 +93,15 @@ pub struct Studio {
     pub tracks: Vec<Track>,
 }
 pub const PROFILES: [&str; 3] = ["Jogo", "Filme", "Leitura"];
-pub const SOURCES: [(&str, &str, usize); 4] = [
-    ("Tela 1", "2560 × 1440", 0),
-    ("Tela 2", "1920 × 1080", 2),
-    ("Horizonte", "Jogo  ·  1920 × 1080", 3),
-    ("Nebulosa", "Música  ·  1280 × 720", 4),
+pub const RATES: [u32; 7] = [4, 8, 12, 18, 24, 36, 50];
+/// Fictitious sources of the demonstration.
+pub const SOURCES: [(&str, u32, u32, usize); 4] = [
+    ("Monitor 1", 2560, 1440, 0),
+    ("Monitor 2", 1920, 1080, 2),
+    ("Horizonte", 1920, 1080, 3),
+    ("Nebulosa", 1280, 720, 4),
 ];
 impl Studio {
-    pub fn format(&self) -> String {
-        let h = self.res.min([1440, 1080, 1080, 720][self.source]);
-        format!("{}p  ·  {} fps  ·  {} Mb/s", h, self.fps, self.rate)
-    }
     pub fn recommend(&mut self) {
         self.rate = match (self.res, self.fps) {
             (720, 30) => 4,
@@ -175,27 +144,14 @@ impl Default for Studio {
         }
     }
 }
-pub const ROOM_CODE: &str = "TELEI-DEMO-SALA";
-pub const CODE: &str = "TELEI-DEMO-LUNA";
 pub enum Action {
     Go(Page),
     Open(Panel),
     Back,
     Close,
-    Voice(Room),
     Disconnect,
-    ConfirmRoom(Room),
-    Send(Thread),
-    React(Thread, usize),
-    Save,
     CreateGroup,
-    CreateChannel(bool),
-    JoinGroup(usize),
-    AddFriend,
-    Accept(usize),
-    Decline(usize),
-    Invite(usize),
-    CancelInvite(usize),
+    CreateChannel,
     ChooseSource(usize),
     Resolution(u32),
     FrameRate(u32),
@@ -203,154 +159,196 @@ pub enum Action {
     SetProfile(usize),
     PublishPreset,
     Gain(usize, u8),
-    Volume(u8),
     Mouse,
     Keyboard,
     Publish,
     Stop,
-    Admit(usize),
     Refuse(usize),
     Apply(usize),
     Revoke,
-    Watch,
-    ExitViewer,
+    Look(Stage),
+    Watch(u64),
+    Listen(u64),
     Ask,
     Use,
-    Interrupt,
-    Retry,
-    #[cfg(test)]
-    Resume,
     Track(usize),
     Mic,
     Mute,
-    Pause,
     Reduce,
-    Focus(usize),
-    Grid,
+}
+pub struct Toast {
+    pub text: String,
+    pub until: f64,
+    /// A person who just went on air, one click away.
+    pub watch: Option<u64>,
 }
 pub struct Model {
+    /// Captures and transmits. The demonstration only draws.
     pub real: bool,
     pub page: Page,
     pub panel: Option<Panel>,
-    pub group: Option<usize>,
-    pub voice: Option<Room>,
+    pub voice: bool,
+    pub room: String,
     pub people: Vec<Person>,
-    pub groups: Vec<Group>,
-    pub messages: HashMap<Thread, Vec<Message>>,
-    pub drafts: HashMap<Thread, String>,
-    pub unread: HashSet<Thread>,
-    pub pending: Vec<usize>,
-    pub sent: Vec<usize>,
-    pub invited: Vec<usize>,
-    pub inbox: bool,
     pub studio: Studio,
     pub live: Option<f64>,
     pub access: [Access; 6],
     pub rights: Rights,
-    pub connection: Connection,
     pub guest: Guest,
+    pub stage: Stage,
+    /// Screens announced in the room, in the order people appear.
+    pub on_air: Vec<u64>,
+    pub focus: Option<u64>,
+    /// Only one screen is heard at a time.
+    pub sound: Option<u64>,
     pub volume: u8,
-    pub mic: bool,
-    pub muted: bool,
-    pub paused: bool,
     pub reduced: bool,
-    pub focus: Option<usize>,
     pub started: f64,
-    pub query: String,
     pub field: String,
-    pub bio: String,
     pub error: String,
-    pub toast: Option<(String, f64)>,
-    pub edit_avatar: usize,
+    pub toast: Option<Toast>,
     pub time: f64,
 }
 impl Model {
-    pub fn name(&self, i: usize) -> &str {
-        &self.people[i].name
-    }
-    pub fn room_name(&self, key: Room) -> &str {
-        &self.groups[key.0].voice[key.1]
-    }
-    pub fn members(&self) -> Vec<usize> {
-        if self.real {
-            return (0..self.people.len()).collect();
+    pub fn demo() -> Self {
+        Self {
+            real: false,
+            page: Page::Home,
+            panel: None,
+            voice: false,
+            room: String::new(),
+            people: vec![Person {
+                id: 0,
+                name: "Visitante".into(),
+                avatar: 0,
+            }],
+            studio: Default::default(),
+            live: None,
+            access: Default::default(),
+            rights: Default::default(),
+            guest: Guest::Idle,
+            stage: Stage::People,
+            on_air: vec![],
+            focus: None,
+            sound: None,
+            volume: 75,
+            reduced: false,
+            started: 0.,
+            field: String::new(),
+            error: String::new(),
+            toast: None,
+            time: 0.,
         }
-        match self.voice {
-            None => vec![],
-            Some((0, 0)) => vec![0, 1, 2, 3, 4, 5],
-            Some((0, 1)) => vec![0, 2, 4],
-            Some((0, 2)) => vec![0, 1],
-            Some((g, c)) if g < 6 && c < 2 => vec![0, 1 + g % 5],
-            _ => vec![0],
-        }
+    }
+    pub fn person(&self, id: u64) -> Option<&Person> {
+        self.people.iter().find(|p| p.id == id)
+    }
+    pub fn name_of(&self, id: u64) -> &str {
+        self.person(id).map_or("Alguém", |p| p.name.as_str())
     }
     pub fn controller(&self) -> Option<usize> {
         self.access
             .iter()
             .position(|a| matches!(a,Access::Watching(g) if g.any()))
     }
-    pub fn connected(&self) -> bool {
-        self.connection == Connection::Ready
+    pub fn audience(&self) -> usize {
+        self.access
+            .iter()
+            .filter(|a| **a != Access::Outside)
+            .count()
+    }
+    /// The screens worth receiving now. Others only cost the network of
+    /// whoever is sending them.
+    pub fn wanted(&self) -> Vec<u64> {
+        if !self.voice {
+            return vec![];
+        }
+        match self.stage {
+            Stage::People => vec![],
+            Stage::Solo => self.focus.into_iter().collect(),
+            Stage::Grid => self.side_by_side(),
+        }
+    }
+    /// Up to four screens fit without shrinking the text inside them, and
+    /// each one costs a whole video. The one being watched always stays.
+    pub fn side_by_side(&self) -> Vec<u64> {
+        let mut list: Vec<_> = self.on_air.iter().copied().take(4).collect();
+        if let Some(id) = self.focus.filter(|id| self.on_air.contains(id))
+            && !list.contains(&id)
+        {
+            list[3] = id;
+        }
+        list
     }
     pub fn notify(&mut self, t: impl Into<String>) {
-        self.toast = Some((t.into(), self.time + 2.7))
+        self.toast = Some(Toast {
+            text: t.into(),
+            until: self.time + 3.2,
+            watch: None,
+        })
     }
     pub fn step(&mut self, now: f64) {
         self.time = now;
-        if self.toast.as_ref().is_some_and(|t| t.1 < now) {
+        if self.toast.as_ref().is_some_and(|t| t.until < now) {
             self.toast = None
         }
-        if matches!(self.connection,Connection::Opening(end)|Connection::Retrying(end) if end<=now)
-        {
-            self.connection = Connection::Ready;
-        }
-        if !self.real && matches!(self.guest,Guest::Asked(end) if end<=now) && self.connected() {
+        if !self.real && matches!(self.guest,Guest::Asked(end) if end<=now) {
             self.guest = Guest::Granted;
-            self.notify("Luna autorizou o mouse na demonstração");
+            self.notify("Controle liberado na demonstração");
         }
     }
-    fn go(&mut self, p: Page) {
-        if p == Page::Call && self.voice.is_none() {
+    /// Follows who starts and stops transmitting without opening a screen
+    /// that nobody asked to see.
+    pub fn tune(&mut self, on_air: Vec<u64>) {
+        if on_air == self.on_air {
             return;
         }
-        if p != Page::Call {
-            self.mic = false
+        let old = std::mem::replace(&mut self.on_air, on_air);
+        if self.sound.is_some_and(|id| !self.on_air.contains(&id)) {
+            self.sound = None;
         }
-        if self.page == Page::Watch && p != Page::Watch {
+        if let Some(gone) = self.focus.filter(|id| !self.on_air.contains(id)) {
+            let name = self.name_of(gone).to_owned();
             self.guest = Guest::Idle;
-            self.connection = Connection::Ready
+            // Side by side keeps the others. Alone, there is nothing left to see.
+            self.focus = None;
+            if self.stage == Stage::Solo {
+                self.stage = Stage::People;
+            }
+            if self.voice {
+                self.notify(format!("{name} parou de transmitir"));
+            }
         }
-        self.group = match p {
-            Page::Chat(Thread::Channel((g, _))) => Some(g),
-            Page::Call => self.voice.map(|k| k.0),
-            _ => None,
-        };
-        if let Page::Chat(t) = p {
-            self.unread.remove(&t);
+        if self.stage == Stage::Grid && self.on_air.len() < 2 {
+            self.stage = Stage::People;
+            if let Some(&id) = self.on_air.first() {
+                self.stage = Stage::Solo;
+                self.focus = Some(id);
+                self.sound = Some(id);
+            }
         }
-        self.page = p;
-        self.panel = None;
-        self.query.clear();
-        self.error.clear();
+        if let Some(&id) = self.on_air.iter().find(|id| !old.contains(id))
+            && self.voice
+            && !self.wanted().contains(&id)
+        {
+            self.toast = Some(Toast {
+                text: format!("{} começou a transmitir", self.name_of(id)),
+                until: self.time + 7.,
+                watch: Some(id),
+            });
+        }
     }
     fn show(&mut self, p: Panel) {
         self.panel = Some(p);
         self.error.clear();
-        self.field.clear();
-        match p {
-            Panel::Edit => {
-                self.field = self.name(0).to_owned();
-                self.bio = self.people[0].status.clone();
-                self.edit_avatar = self.people[0].avatar
+        if matches!(p, Panel::NewGroup | Panel::Channel) {
+            self.field.clear();
+        }
+        if let Panel::Access(i) = p {
+            self.rights = match self.access[i] {
+                Access::Watching(g) => g,
+                Access::Outside => Rights::default(),
             }
-            Panel::Access(i) => {
-                self.rights = if let Access::Watching(g) = self.access[i] {
-                    g
-                } else {
-                    Rights::default()
-                }
-            }
-            _ => {}
         }
     }
     fn clear_access(&mut self) {
@@ -370,183 +368,38 @@ impl Model {
             track.on = false;
         }
     }
-    fn leave(&mut self) {
+    /// Nothing from one room survives into the next.
+    pub fn leave(&mut self) {
         self.stop();
-        self.voice = None;
-        self.mic = false;
+        self.voice = false;
+        self.stage = Stage::People;
+        self.on_air.clear();
         self.focus = None;
-        self.invited.clear();
-        self.connection = Connection::Ready;
-        self.paused = false;
-        self.muted = true;
-    }
-    fn valid(&mut self, limit: usize) -> bool {
-        self.field = self.field.trim().to_owned();
-        if self.field.is_empty()
-            || self.field.chars().count() > limit
-            || self.field.chars().any(char::is_control)
-        {
-            self.error = format!("Digite um nome de 1 a {limit} caracteres.");
-            false
-        } else {
-            true
+        self.sound = None;
+        self.panel = None;
+        if self.page == Page::Call {
+            self.page = Page::Home;
         }
     }
     pub fn act(&mut self, a: Action) {
         use Action::*;
         match a {
-            Watch | Open(Panel::Join) | Go(Page::Chat(_)) if self.real => {}
-            Go(p) => self.go(p),
+            Go(Page::Call) if !self.voice => {}
+            Go(p) => {
+                self.page = p;
+                self.panel = None;
+                self.error.clear();
+            }
             Open(p) => self.show(p),
             Close => {
                 self.panel = None;
                 self.error.clear()
             }
             Back => match self.panel {
-                Some(Panel::Quality) => self.show(Panel::Source),
-                Some(Panel::Mixer) if self.live.is_none() => self.show(Panel::Quality),
-                Some(Panel::Preview) => self.show(Panel::Mixer),
                 Some(Panel::Access(_)) => self.show(Panel::Controls),
                 _ => self.panel = None,
             },
-            Voice(r) => {
-                if self.voice == Some(r) {
-                    self.go(Page::Call)
-                } else if self.live.is_some() {
-                    self.show(Panel::Change(r))
-                } else {
-                    self.act(ConfirmRoom(r))
-                }
-            }
-            ConfirmRoom(r) => {
-                self.leave();
-                self.voice = Some(r);
-                self.started = self.time;
-                self.go(Page::Call);
-                self.connection = Connection::Opening(self.time + 0.65);
-            }
-            Disconnect => {
-                self.leave();
-                self.go(Page::Home);
-                self.notify("Você saiu da chamada")
-            }
-            Focus(i) => self.focus = if self.focus == Some(i) { None } else { Some(i) },
-            Grid => self.focus = None,
-            Send(t) => {
-                let msg = self.drafts.entry(t).or_default();
-                if msg.trim().is_empty() {
-                    return;
-                }
-                self.messages.entry(t).or_default().push(Message {
-                    body: msg.trim().to_string(),
-                    author: 0,
-                    when: "agora".into(),
-                    heart: false,
-                    stream: None,
-                });
-                msg.clear();
-            }
-            React(t, i) => {
-                if let Some(m) = self.messages.get_mut(&t).and_then(|v| v.get_mut(i)) {
-                    m.heart ^= true
-                }
-            }
-            Save => {
-                if self.valid(24) {
-                    if let Some(i) = (1..6).find(|&i| self.people[i].avatar == self.edit_avatar) {
-                        self.people[i].avatar = self.people[0].avatar;
-                    }
-                    self.people[0] = Person {
-                        name: self.field.clone(),
-                        status: self.bio.trim().to_string(),
-                        avatar: self.edit_avatar,
-                        friend: false,
-                    };
-                    self.panel = None;
-                    self.notify("Perfil atualizado nesta sessão")
-                }
-            }
-            CreateGroup => {
-                if self.valid(24) {
-                    let id = self.groups.len();
-                    self.groups.push(Group {
-                        name: self.field.clone(),
-                        text: vec!["geral".into()],
-                        voice: vec!["Conversa".into()],
-                        member: true,
-                        world: id % 6,
-                    });
-                    self.go(Page::Chat(Thread::Channel((id, 0))));
-                }
-            }
-            JoinGroup(g) => {
-                self.groups[g].member = true;
-                self.go(Page::Chat(Thread::Channel((g, 0))));
-            }
-            CreateChannel(voice) => {
-                if self.valid(24)
-                    && let Some(g) = self.group
-                {
-                    let list = if voice {
-                        &mut self.groups[g].voice
-                    } else {
-                        &mut self.groups[g].text
-                    };
-                    if list.iter().any(|n| n.eq_ignore_ascii_case(&self.field)) {
-                        self.error = "Esse canal já existe.".into();
-                        return;
-                    }
-                    list.push(self.field.clone());
-                    let r = (g, list.len() - 1);
-                    if voice {
-                        self.act(Voice(r))
-                    } else {
-                        self.go(Page::Chat(Thread::Channel(r)))
-                    }
-                }
-            }
-            AddFriend => {
-                if self.valid(24) {
-                    if self
-                        .people
-                        .iter()
-                        .any(|x| x.name.eq_ignore_ascii_case(&self.field))
-                    {
-                        self.error = "Esse nome já está na sua lista.".into();
-                        return;
-                    }
-                    let i = self.people.len();
-                    self.people.push(Person {
-                        name: self.field.clone(),
-                        avatar: i % 6,
-                        status: "Convite enviado".into(),
-                        friend: false,
-                    });
-                    self.sent.push(i);
-                    self.go(Page::Invites);
-                    self.notify("Pedido de amizade simulado");
-                }
-            }
-            Accept(i) => {
-                self.pending.retain(|&j| i != j);
-                self.people[i].friend = true;
-                self.notify("Amizade aceita")
-            }
-            Decline(i) => {
-                self.pending.retain(|&j| i != j);
-                self.notify("Pedido recusado")
-            }
-            CancelInvite(i) => {
-                self.sent.retain(|&j| i != j);
-                self.invited.retain(|&j| i != j);
-                self.notify("Convite cancelado")
-            }
-            Invite(i) => {
-                if !self.invited.contains(&i) {
-                    self.invited.push(i);
-                    self.notify(format!("Convite simulado para {}", self.name(i)))
-                }
-            }
+            Disconnect => self.leave(),
             ChooseSource(i) if self.live.is_none() && (self.real || i < SOURCES.len()) => {
                 self.studio.source = i
             }
@@ -558,91 +411,90 @@ impl Model {
                 self.studio.fps = v;
                 self.studio.recommend()
             }
-            BitRate(v) if self.live.is_none() && [4, 8, 12, 18, 24, 36, 50].contains(&v) => {
-                self.studio.rate = v
-            }
+            BitRate(v) if self.live.is_none() && RATES.contains(&v) => self.studio.rate = v,
             SetProfile(i) if self.live.is_none() && i < PROFILES.len() => self.studio.profile = i,
             Gain(i, v) => {
                 if let Some(track) = self.studio.tracks.get_mut(i) {
                     track.gain = v.min(100)
                 }
             }
-            Volume(v) => self.volume = v.min(100),
             Mouse => self.rights.mouse ^= true,
             Keyboard => self.rights.keys ^= true,
-            Publish if self.voice.is_some() && self.connected() && self.live.is_none() => {
+            Publish | PublishPreset if self.voice && self.live.is_none() => {
                 self.live = Some(self.time);
                 if !self.real {
-                    self.access[1] = Access::Pending;
-                    self.access[2] = Access::Watching(Rights::default());
+                    self.access[0] = Access::Watching(Rights::default());
+                    self.access[1] = Access::Watching(Rights::default());
                 }
-                self.go(Page::Call);
-                self.focus = None;
+                self.page = Page::Call;
+                self.panel = None;
             }
             Stop => {
                 self.stop();
                 self.panel = None;
-                self.notify("Transmissão encerrada e acessos revogados")
+                self.notify("Transmissão encerrada")
             }
-            Admit(_) | Refuse(_) | Apply(_) if self.real => {}
-            Admit(i) if self.live.is_some() && self.access[i] == Access::Pending => {
-                self.access[i] = Access::Watching(Rights::default())
-            }
+            Refuse(_) | Apply(_) if self.real => {}
             Refuse(i) => {
                 self.access[i] = Access::Outside;
-                self.panel = None;
-                self.notify("Acesso removido")
+                self.show(Panel::Controls);
             }
-            Apply(i)
-                if self.live.is_some()
-                    && self.connected()
-                    && matches!(self.access[i], Access::Watching(_)) =>
-            {
+            Apply(i) if self.live.is_some() && self.access[i] != Access::Outside => {
                 if self.controller().is_some_and(|c| c != i) && self.rights.any() {
-                    self.error = "Revogue o controle atual antes de trocar de pessoa.".into();
+                    self.error =
+                        "Outra pessoa está no controle. Retire o acesso dela antes.".into();
                     return;
                 }
                 self.access[i] = Access::Watching(self.rights);
                 self.show(Panel::Controls);
-                self.notify("Permissões atualizadas na demonstração");
             }
             Revoke => {
                 let active = self.controller().is_some() || self.guest != Guest::Idle;
                 self.clear_access();
-                if matches!(self.panel, Some(Panel::Access(_) | Panel::Controls)) {
-                    self.panel = None
+                if matches!(self.panel, Some(Panel::Access(_))) {
+                    self.show(Panel::Controls)
                 }
                 self.notify(if active {
-                    "Todo o controle foi revogado"
+                    "Todo o controle foi retirado"
                 } else {
-                    "Nenhuma permissão ativa"
+                    "Ninguém está no controle"
                 })
             }
-            Watch => {
-                if self.panel == Some(Panel::Join)
-                    && self.field.trim().eq_ignore_ascii_case(ROOM_CODE)
-                {
-                    self.act(Voice(self.voice.unwrap_or((0, 0))));
-                    return;
+            Watch(id) if self.voice && self.on_air.contains(&id) => {
+                if self.focus != Some(id) {
+                    self.guest = Guest::Idle;
                 }
-                if self.live.is_some() {
-                    self.panel = None;
-                    self.notify("Encerre sua transmissão antes de assistir");
-                    return;
+                self.focus = Some(id);
+                self.sound = Some(id);
+                self.stage = Stage::Solo;
+                self.page = Page::Call;
+                self.panel = None;
+                if self.toast.as_ref().is_some_and(|t| t.watch.is_some()) {
+                    self.toast = None;
                 }
-                if self.panel == Some(Panel::Join) && !self.field.trim().eq_ignore_ascii_case(CODE)
-                {
-                    self.error = "Convite inválido. Use o código de demonstração.".into();
-                    return;
-                }
-                self.inbox = false;
-                self.go(Page::Watch);
-                self.guest = Guest::Idle;
-                self.connection = Connection::Opening(self.time + 1.1);
             }
-            ExitViewer if self.real && self.voice.is_some() => self.go(Page::Call),
-            ExitViewer => self.go(Page::Home),
-            Ask if self.page == Page::Watch && self.connected() => {
+            Look(Stage::Solo) if self.voice => {
+                if let Some(id) = self
+                    .focus
+                    .filter(|id| self.on_air.contains(id))
+                    .or(self.on_air.first().copied())
+                {
+                    self.act(Watch(id));
+                }
+            }
+            Look(Stage::Grid) if self.voice && self.on_air.len() > 1 => {
+                self.guest = Guest::Idle;
+                self.stage = Stage::Grid;
+                if self.sound.is_none() {
+                    self.sound = self.focus.or(self.on_air.first().copied());
+                }
+            }
+            Look(Stage::People) => {
+                self.guest = Guest::Idle;
+                self.stage = Stage::People;
+            }
+            Listen(id) => self.sound = (self.sound != Some(id)).then_some(id),
+            Ask if self.focus.is_some() && self.stage == Stage::Solo => {
                 self.guest = Guest::Asked(self.time + 1.55)
             }
             Use => {
@@ -652,47 +504,7 @@ impl Model {
                     g => g,
                 }
             }
-            Interrupt => {
-                if self.page != Page::Watch && self.voice.is_some() {
-                    self.go(Page::Call)
-                }
-                self.clear_access();
-                self.mic = false;
-                self.studio.tracks[1].on = false;
-                self.panel = None;
-                self.connection = Connection::Failed
-            }
-            Retry => {
-                self.panel = None;
-                self.connection = Connection::Retrying(self.time + 1.5)
-            }
-            #[cfg(test)]
-            Resume => {
-                self.connection = Connection::Ready;
-                self.panel = None
-            }
             Track(i) if i < self.studio.tracks.len() => self.studio.toggle(i),
-            Mic if self.mic => self.mic = false,
-            Mic if self.panel == Some(Panel::Mic) && self.voice.is_some() && self.connected() => {
-                self.go(Page::Call);
-                self.mic = true;
-                self.paused = false;
-                self.panel = None;
-            }
-            Mic if self.voice.is_some() && self.connected() => self.show(Panel::Mic),
-            Mic => self.notify("Entre em um canal de voz para testar o microfone"),
-            Mute => {
-                self.muted ^= true;
-                self.notify(if self.muted {
-                    "Vozes silenciadas"
-                } else {
-                    "Som da demonstração ativado"
-                })
-            }
-            Pause => {
-                self.paused ^= true;
-                self.mic = false
-            }
             Reduce => self.reduced ^= true,
             _ => {}
         }

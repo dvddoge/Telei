@@ -2,7 +2,7 @@
 
 O Telei é um aplicativo em Rust para conversar por voz e compartilhar a tela nos canais de um servidor no Windows. Os participantes do canal podem assistir diretamente. O controle de mouse e teclado requer autorização de quem transmite.
 
-**Versão de teste para Windows x64.** Entre com sua conta Telei ou use um servidor privado. O modo `--demo` preserva o protótipo histórico com personagens e conversas fictícias. Ainda falta validar a mesma versão em dois computadores físicos, na rede local e pela internet.
+**Versão de teste para Windows x64.** Entre com sua conta Telei ou use um servidor privado. O modo `--demo` abre a mesma interface com pessoas e transmissões de exemplo. Ainda falta validar a mesma versão em dois computadores físicos, na rede local e pela internet.
 
 ## Conta Telei na Constelação
 
@@ -22,7 +22,7 @@ O cliente tenta renovar o token com até 60 segundos de antecedência e consulta
 
 Esta seção trata exclusivamente da função legada de cópia manual de preferências e perfil em Configurações.
 
-Na Constelação, abra **Configurações → Sincronização opcional**. A transmissão, o login no servidor de amigos e as preferências locais continuam funcionando sem Supabase. A demonstração e a interface original não usam a sincronização.
+Na Constelação, abra **Configurações → Conta**. A transmissão, o login no servidor de amigos e as preferências locais continuam funcionando sem Supabase. A demonstração e a interface original não usam a sincronização.
 
 O diagnóstico e a [interface](constelacao/src/online/cloud.rs) usam `telei::supabase::Supabase::load()`. O arquivo local fica em `%LOCALAPPDATA%\Telei\supabase.env`, na pasta de dados do usuário do Windows. O caminho independe da pasta de trabalho, tanto pelo Cargo quanto ao abrir o executável. A interface lê a configuração somente ao tentar entrar no Supabase.
 
@@ -132,7 +132,7 @@ O mixer começa desligado. A faixa **Sistema** envia o som de todos os aplicativ
 
 ### Fase 2 — Sistema de usuários
 
-- [x] Criar telas de perfil, seleção de avatar, busca de amigos e pedidos de amizade com [dados de demonstração](constelacao/src/demo.rs).
+- [x] Criar telas de perfil, seleção de avatar, busca de amigos e pedidos de amizade com [dados de demonstração](constelacao/src/online/fixtures.rs).
 - [x] Implementar cadastro, login, identidade única por servidor e gerenciamento de sessões de usuário.
 - [x] Criar o banco de dados e salvar perfis, avatares e relações de amizade.
 - [x] Conectar o envio, o aceite, a recusa e o cancelamento de pedidos a usuários reais.
@@ -201,7 +201,7 @@ Entre em um canal de voz nos dois PCs e siga o [roteiro de teste entre dois PCs]
 
 ### Testes automatizados
 
-O modo `--qa-conta` gera capturas das telas de conta, amigos, servidores e voz com dados fictícios. O modo `--fluxos` percorre a demonstração histórica.
+O modo `--qa-conta` gera capturas das telas de conta, amigos, servidores e voz com dados fictícios. O modo `--fluxos` percorre a demonstração clicando nos controles.
 
 O teste integrado de janela abre dois clientes locais no mesmo canal, anuncia a tela e verifica a aprovação do espectador. Mantém a janela estática por 11 segundos, confere a imagem após o redimensionamento e encerra a transmissão ao fechar a fonte. O teste também verifica a troca de pacotes de áudio sintéticos nos dois sentidos.
 

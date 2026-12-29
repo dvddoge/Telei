@@ -46,7 +46,9 @@ pub(crate) fn validate_profile(name: &str, status: &str, avatar: usize) -> Resul
     ensure!(
         !name.is_empty()
             && name.chars().count() <= 24
-            && name.chars().all(|c| c.is_alphanumeric() || " ._-".contains(c)),
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || " ._-".contains(c)),
         "Use de 1 a 24 letras, números, espaços, pontos, traços ou sublinhados"
     );
     ensure!(

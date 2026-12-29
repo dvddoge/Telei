@@ -41,7 +41,7 @@ fn lost_membership_clears_the_active_channel_and_microphone() {
     v.chat.groups.clear();
     v.chat.calls.clear();
     net.received(v, &mut m, &mut bridge);
-    assert!(!net.mic && net.room.is_none() && m.voice.is_none() && m.page != Page::Call);
+    assert!(!net.mic && net.room.is_none() && !m.voice && m.page != Page::Call);
     assert_eq!(bridge.name, "Alfa");
     net.logout(&mut bridge);
     assert!(net.view.is_none() && net.name.is_empty());
@@ -55,10 +55,10 @@ fn remembering_is_opt_in_and_reset_clears_session_state() {
     net.remember = true;
     net.restoring = true;
     net.saved_available = true;
-    net.watch_request = Some("old".into());
+    net.switching = Some(9);
     net.logout(&mut bridge::Bridge::default());
     assert!(!net.remember && !net.restoring && !net.saved_available);
-    assert!(net.watch_request.is_none() && net.room.is_none() && !net.mic);
+    assert!(net.switching.is_none() && net.room.is_none() && !net.mic);
 }
 
 #[test]
@@ -135,10 +135,9 @@ fn old_direct_sessions_cannot_turn_on_voice_or_open_an_inbox() {
     old.chat.speakers.insert(1, 678);
     net.received(old, &mut m, &mut bridge);
     assert!(!net.in_call() && !net.mic && net.view.as_ref().unwrap().chat.unread.is_empty());
-    m.act(Action::Open(Panel::Join));
-    m.act(Action::Watch);
-    assert!(m.panel.is_none() && m.voice.is_none() && m.page == Page::Home);
-    assert!(net.watch(0).is_none());
+    m.act(Action::Watch(1));
+    assert!(m.panel.is_none() && !m.voice && m.page == Page::Home);
+    assert!(m.focus.is_none() && net.routes().is_empty());
 }
 
 #[test]
@@ -148,12 +147,12 @@ fn only_server_owners_can_open_invites_for_the_selected_server() {
         view: Some(Arc::new(view())),
         ..Default::default()
     };
-    assert!(net.can_invite(Page::Explore));
-    assert!(!net.can_invite(Page::Friends) && !net.can_invite(Page::Watch));
+    assert!(net.can_invite(Page::Server));
+    assert!(!net.can_invite(Page::Friends) && !net.can_invite(Page::Home));
     let mut other = view();
     other.chat.groups[0].owner = 2;
     net.view = Some(Arc::new(other));
-    assert!(!net.can_invite(Page::Explore) && !net.can_invite(Page::Call));
+    assert!(!net.can_invite(Page::Server) && !net.can_invite(Page::Call));
 }
 
 #[test]
@@ -185,7 +184,7 @@ fn field_colors_survive_system_theme_hover_and_focus() {
             };
             let output = ctx.run(raw, |ctx| {
                 CentralPanel::default().show(ctx, |ui| {
-                    access::entry(ui, "E-mail", "Seu e-mail", ic::USER, &mut email, 254, false);
+                    access::entry(ui, "E-mail", "Seu e-mail", &mut email, 254, false);
                     let response = input(
                         ui,
                         r(10., 100., 360., 48.),
@@ -219,7 +218,7 @@ fn field_colors_survive_system_theme_hover_and_focus() {
                 let color = text.galley.job.sections[0].format.color;
                 assert_eq!(
                     color,
-                    if state == 0 { IRIS } else { FG },
+                    if state == 0 { HINT } else { FG },
                     "{theme:?} {label}"
                 );
             }

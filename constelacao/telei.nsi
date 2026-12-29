@@ -22,6 +22,39 @@ VIAddVersionKey "LegalCopyright" "Telei"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "PortugueseBR"
 
+Var espera
+Var reabrir
+
+; O Telei chama este instalador com /S /ATUALIZAR e fecha em seguida.
+Function .onInit
+  StrCpy $espera 0
+  StrCpy $reabrir 0
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/ATUALIZAR" $R1
+  IfErrors +2
+  StrCpy $espera 60
+  ClearErrors
+  ${GetOptions} $R0 "/REABRIR" $R1
+  IfErrors +2
+  StrCpy $reabrir 1
+  ClearErrors
+FunctionEnd
+
+Function reabrirTelei
+  StrCmp $reabrir 1 0 +3
+  IfFileExists "$INSTDIR\Telei.exe" 0 +2
+  Exec '"$INSTDIR\Telei.exe"'
+FunctionEnd
+
+; Se a copia parar no meio, a versao anterior volta ao lugar.
+Function .onInstFailed
+  IfFileExists "$INSTDIR\Telei.old" 0 +3
+  Delete "$INSTDIR\Telei.exe"
+  Rename "$INSTDIR\Telei.old" "$INSTDIR\Telei.exe"
+  Call reabrirTelei
+FunctionEnd
+
 Section
   SetShellVarContext current
   SetRegView 64
@@ -29,22 +62,34 @@ Section
   IfFileExists "$INSTDIR\Telei.exe" 0 install
   ReadRegStr $0 HKCU "${KEY}" "InstallLocation"
   StrCmp $0 "$INSTDIR" 0 conflict
+  Delete "$INSTDIR\Telei.old"
+  tentar:
+  ; O Windows nega a escrita enquanto o programa estiver aberto.
+  ClearErrors
+  FileOpen $1 "$INSTDIR\Telei.exe" a
+  IfErrors ocupado
+  FileClose $1
   ClearErrors
   Rename "$INSTDIR\Telei.exe" "$INSTDIR\Telei.old"
-  IfErrors conflict
-  ClearErrors
-  Delete "$INSTDIR\Telei.old"
-  IfErrors restore install
-  restore:
-    Rename "$INSTDIR\Telei.old" "$INSTDIR\Telei.exe"
+  IfErrors ocupado install
+  ocupado:
+    IntCmp $espera 0 conflict conflict
+    IntOp $espera $espera - 1
+    Sleep 500
+    Goto tentar
   conflict:
     MessageBox MB_OK|MB_ICONEXCLAMATION "Feche o Telei e confira a pasta de instalação antes de continuar." /SD IDOK
+    Call reabrirTelei
     SetErrorLevel 2
     Quit
   install:
   SetOutPath "$INSTDIR"
+  ClearErrors
   File "${SOURCE}\vcruntime140.dll"
   File "${SOURCE}\Telei.exe"
+  IfErrors 0 +2
+  Abort
+  Delete "$INSTDIR\Telei.old"
   WriteUninstaller "$INSTDIR\Desinstalar.exe"
   CreateShortcut "$SMPROGRAMS\Telei.lnk" "$INSTDIR\Telei.exe" "" "$INSTDIR\Telei.exe" 0
   CreateShortcut "$DESKTOP\Telei.lnk" "$INSTDIR\Telei.exe" "" "$INSTDIR\Telei.exe" 0
@@ -59,6 +104,7 @@ Section
   WriteRegDWORD HKCU "${KEY}" "NoRepair" 1
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
   WriteRegDWORD HKCU "${KEY}" "EstimatedSize" $0
+  Call reabrirTelei
 SectionEnd
 
 Section "Uninstall"

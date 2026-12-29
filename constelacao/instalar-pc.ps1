@@ -1,4 +1,4 @@
-# Gera o instalador da conta atual, sem precisar de acesso de administrador.
+﻿# Gera o instalador da conta atual, sem precisar de acesso de administrador.
 [CmdletBinding()]
 param([switch]$Instalar,[switch]$AtualizarLocal)
 $ErrorActionPreference = 'Stop'
@@ -19,8 +19,16 @@ $editor = Join-Path $cache 'winCodeSign\winCodeSign-2.6.0\rcedit-x64.exe'
 if (!(Test-Path -LiteralPath $compiler)) { $compiler = (Get-Command makensis.exe -ErrorAction Stop).Source }
 if (!(Test-Path -LiteralPath $editor)) { $editor = (Get-Command rcedit-x64.exe -ErrorAction Stop).Source }
 $exe=Join-Path $root 'target\release\telei-constelacao.exe'
-$hash=(Get-FileHash -LiteralPath $exe).Hash
+# Sem isso, o Telei só entra na conta em PCs que já têm supabase.env.
+$conteudo = [IO.File]::ReadAllText($exe, [Text.Encoding]::GetEncoding(28591))
+if ($conteudo -cnotmatch 'https://[a-z0-9]{16,}\.supabase\.co') {
+    throw 'O executável está sem a configuração da conta. Compile com compilar-social.ps1.'
+}
 $version=(Select-String -LiteralPath "$PSScriptRoot\Cargo.toml" -Pattern '^version\s*=\s*"([0-9.]+)"').Matches[0].Groups[1].Value
+if (!$conteudo.Contains("Telei/$version")) {
+    throw "O executável não é da versão $version. A última compilação pode ter falhado."
+}
+$hash=(Get-FileHash -LiteralPath $exe).Hash
 $work = (New-Item -ItemType Directory -Force -Path "$root\target\setup-telei").FullName
 $null = New-Item -ItemType Directory -Force -Path "$root\dist"
 $setup = "$root\dist\Telei-Setup-$version-$($hash.Substring(0,12)).exe"

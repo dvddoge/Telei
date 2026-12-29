@@ -1,31 +1,27 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 #[path = "../../design/movimento/src/audio.rs"]
 mod audio;
 mod bridge;
+mod call;
 mod comms;
-mod demo;
 mod hub;
-mod illustration;
 mod local;
 mod model;
 mod motion;
 mod online;
 mod paint;
-mod shader;
-mod sky;
-use illustration::Scene;
-use illustration::*;
-mod call;
-mod dialogs;
+mod panels;
 mod presets;
 mod qa;
-mod reel;
+mod shader;
 mod shell;
-mod social;
+mod sky;
 mod studio;
 #[cfg(test)]
 mod tests;
+mod update;
 use eframe::egui::*;
 use egui_phosphor::regular as ic;
 use model::*;
@@ -45,25 +41,72 @@ struct App {
     online: online::Online,
     local: Option<local::Local>,
     presets: presets::Presets,
+    updates: update::Updates,
     cmd: Option<Action>,
     sky: sky::Sky,
     art: Art,
-    demo_audio: Option<(audio::Sound, Arc<audio::Dialogue>)>,
-    levels: audio::Voices,
-    mic: Option<audio::Mic>,
+    /// Recorded voices, only in the demonstration.
+    voices: Option<(audio::Sound, Arc<audio::Dialogue>)>,
     begin: Instant,
     clock: f32,
     previous: f64,
-    sidebar: bool,
+    size: Vec2,
+    side: bool,
     drawer: bool,
-    fold: [bool; 2],
+    /// The picture rests beside the sidebar instead of under it.
+    pinned: bool,
+    menu: bool,
+    anchor: Pos2,
+    /// Last time someone touched the mouse or the keyboard.
+    moved: f64,
     full: bool,
-    reel: Option<reel::Reel>,
+    /// The screen on the stage, and the one it is covering.
+    shown: Option<u64>,
+    under: Option<(u64, f64)>,
+    heard: std::collections::HashMap<u64, f64>,
+    /// Which kind of source the studio lists.
+    windows: bool,
+    form_height: f32,
     review: Option<qa::Review>,
     restore: Option<Id>,
-    back: Page,
-    spotlight: usize,
-    friend_tab: usize,
+    window: Option<isize>,
+    hidden: bool,
+}
+/// Windows 11 rounds a window without a frame only when asked.
+fn dress(cc: &eframe::CreationContext<'_>) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::{Foundation::HWND, Graphics::Dwm::*};
+    let Ok(handle) = cc.window_handle() else {
+        return None;
+    };
+    let RawWindowHandle::Win32(h) = handle.as_raw() else {
+        return None;
+    };
+    let hwnd = HWND(h.hwnd.get() as _);
+    let round = DWMWCP_ROUND;
+    unsafe {
+        // Older versions of Windows refuse it and keep square corners.
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const round).cast(),
+            size_of_val(&round) as u32,
+        );
+    }
+    Some(h.hwnd.get())
+}
+/// Screenshots work as in any app. The window only leaves the picture while
+/// Telei itself captures the monitor, so viewers never see it inside itself.
+fn hide_from_capture(window: isize, hide: bool) {
+    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
+    let affinity = if hide {
+        WDA_EXCLUDEFROMCAPTURE
+    } else {
+        WDA_NONE
+    };
+    unsafe {
+        let _ = SetWindowDisplayAffinity(HWND(window as _), affinity);
+    }
 }
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, review: bool) -> Self {
@@ -72,30 +115,29 @@ impl App {
         let mut m = Model::demo();
         let mut bridge = bridge::Bridge::default();
         let mut online = online::Online::default();
-        if !review && !std::env::args().any(|s| s == "--demo" || s == "--filme") {
+        let demo = review || std::env::args().any(|s| s == "--demo");
+        if demo {
+            online.rehearse(&mut m, &mut bridge);
+        } else {
             bridge.configure(&mut m);
             online.restore();
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
-            if let Ok(handle) = cc.window_handle()
-                && let RawWindowHandle::Win32(h) = handle.as_raw()
-            {
-                unsafe {
-                    let _ =
-                        SetWindowDisplayAffinity(HWND(h.hwnd.get() as _), WDA_EXCLUDEFROMCAPTURE);
-                }
+        }
+        let updates = if demo {
+            update::Updates::rehearsal()
+        } else {
+            let (updates, news) = update::Updates::open();
+            if let Some(news) = news {
+                m.notify(news);
             }
-        }
-        if !review {
-            m.act(Action::Go(Page::Home))
-        }
+            updates
+        };
+        let window = dress(cc);
         let sky = sky::Sky::new(cc.wgpu_render_state.as_ref().unwrap());
         let local = local::Local::open(&mut m);
         if m.reduced {
             ctx.style_mut(|s| s.animation_time = 0.);
         }
-        let art = Art::load(ctx);
-        let demo_audio = (!m.real && !std::env::args().any(|s| s == "--qa-conta")).then(|| {
+        let voices = (demo && !review).then(|| {
             let dialogue = Arc::new(audio::Dialogue::new());
             (audio::Sound::start(dialogue.clone(), true), dialogue)
         });
@@ -103,61 +145,73 @@ impl App {
             motion: Default::default(),
             presets: presets::Presets::load(local.as_ref(), &mut m),
             m,
+            updates,
             bridge,
             local,
             online,
             sky,
-            art,
-            demo_audio,
-            levels: Default::default(),
-            mic: None,
+            art: Art::load(ctx),
+            voices,
             begin: Instant::now(),
             clock: 0.,
             previous: 0.,
-            sidebar: true,
+            size: Vec2::ZERO,
+            side: true,
             drawer: false,
-            fold: [false; 2],
+            pinned: false,
+            menu: false,
+            anchor: Pos2::ZERO,
+            moved: 0.,
             full: false,
-            reel: (!review && std::env::args().any(|s| s == "--filme"))
-                .then(|| reel::Reel::new(ctx)),
+            shown: None,
+            under: None,
+            heard: Default::default(),
+            windows: false,
+            form_height: 470.,
             review: review.then(|| qa::Review::new(ctx)),
             cmd: None,
             restore: None,
-            back: Page::Home,
-            spotlight: 1,
-            friend_tab: 0,
+            window,
+            hidden: false,
         }
     }
     fn dispatch(&mut self, ctx: &Context, a: Action) {
         let old = self.m.page;
         let dialog = self.m.panel;
-        if matches!(a, Action::Go(Page::Settings | Page::Profile(_)))
-            && !matches!(old, Page::Settings | Page::Profile(_))
-        {
-            self.back = if old == Page::Watch { Page::Home } else { old }
-        }
-        if self.m.real && self.online_action(ctx, &a) {
+        self.menu = false;
+        if self.online_action(ctx, &a) {
             ctx.request_repaint();
             return;
         }
-        let publishing = self.m.real
-            && matches!(a, Action::Publish | Action::PublishPreset)
-            && self.m.live.is_none();
+        let publishing =
+            matches!(a, Action::Publish | Action::PublishPreset) && self.m.live.is_none();
         self.bridge.dispatch(ctx, &mut self.m, a);
         if publishing && self.m.live.is_some() {
-            self.presets.remember(&mut self.m, &self.bridge);
+            if self.m.real {
+                self.presets.remember(&mut self.m, &self.bridge);
+            }
+            self.m.notify("Você está transmitindo");
         }
         if self.m.panel == Some(Panel::Source) && dialog.is_none() {
             self.presets.open();
+            self.windows = if self.m.real {
+                self.bridge.selected_window(&self.m.studio)
+            } else {
+                self.m.studio.source > 1
+            };
         }
+        self.settle(ctx, old, dialog);
+        ctx.request_repaint();
+    }
+    /// Entrances and keyboard focus after a page or a panel changes.
+    fn settle(&mut self, ctx: &Context, old: Page, dialog: Option<Panel>) {
         if self.m.page != old {
             self.motion.page_in(self.previous);
-        }
-        if self.m.panel != dialog && self.m.panel.is_some() {
-            self.motion.sheet_in(self.previous);
-        }
-        if self.m.page != old || self.m.panel != dialog || self.m.page == Page::Call {
             self.drawer = false;
+        }
+        // Moving between tabs or steps of one surface does not reopen it.
+        if dialog.is_none() && self.m.panel.is_some() {
+            self.motion.sheet_in(self.previous);
         }
         if dialog != self.m.panel || old != self.m.page {
             let id = ctx.memory(|m| m.focused());
@@ -173,10 +227,7 @@ impl App {
             {
                 ctx.memory_mut(|m| m.request_focus(id));
             }
-            if matches!(
-                self.m.panel,
-                Some(Panel::Edit | Panel::Add | Panel::Join | Panel::NewGroup | Panel::Channel(_))
-            ) {
+            if matches!(self.m.panel, Some(Panel::NewGroup | Panel::Channel)) {
                 ctx.memory_mut(|m| m.request_focus(Id::new("field")));
             }
         }
@@ -185,10 +236,6 @@ impl App {
         } else if ctx.style().animation_time == 0. {
             ctx.style_mut(|s| s.animation_time = 0.15)
         }
-        if !self.m.mic {
-            self.mic = None;
-        }
-        ctx.request_repaint();
     }
     fn act(&mut self, a: Action) {
         self.cmd = Some(a);
@@ -207,189 +254,170 @@ impl App {
             self.fullscreen(ctx)
         }
         if key(Key::Escape) {
-            if self.m.panel.is_some() {
+            if self.menu {
+                self.menu = false;
+            } else if self.m.panel.is_some() {
                 self.dispatch(ctx, Action::Back)
-            } else if self.drawer {
-                self.drawer = false
             } else if self.m.guest == Guest::Using {
                 self.dispatch(ctx, Action::Use)
-            } else if self.m.real && self.online.mic {
-                self.online.mic = false;
-            } else if self.m.mic {
-                self.dispatch(ctx, Action::Mic)
+            } else if self.drawer {
+                self.drawer = false
             } else if self.full {
                 self.fullscreen(ctx)
-            } else if self.m.focus.is_some() && self.m.page == Page::Call {
-                self.dispatch(ctx, Action::Grid)
-            } else if matches!(self.m.page, Page::Settings | Page::Profile(_)) {
-                self.dispatch(ctx, Action::Go(self.back))
-            } else if self.m.page == Page::Watch {
-                self.dispatch(ctx, Action::ExitViewer)
             }
             return;
         }
-        if self.m.panel.is_some() || (self.m.real && self.m.guest == Guest::Using) {
-            return;
-        }
-        if self.m.real && !self.online.signed_in() {
+        if self.m.panel.is_some()
+            || self.menu
+            || self.m.guest == Guest::Using
+            || !self.online.signed_in()
+        {
             return;
         }
         if ctx.input(|i| i.modifiers.command) {
             if key(Key::Home) {
-                self.online.close_room();
                 self.dispatch(ctx, Action::Go(Page::Home))
             }
-            if key(Key::B) && !(self.m.real && self.m.page == Page::Watch) {
+            if key(Key::B) {
                 self.toggle_side(ctx.content_rect().width())
             }
             if key(Key::Comma) {
-                self.dispatch(ctx, Action::Go(Page::Settings))
+                self.dispatch(ctx, Action::Open(Panel::Settings(Tab::Sound)))
             }
             if key(Key::M) {
-                if self.m.real {
-                    self.online.mic = false;
-                } else {
-                    self.dispatch(ctx, Action::Mic)
-                }
+                self.dispatch(ctx, Action::Mic)
             }
             if key(Key::D) {
-                if self.m.real {
-                    self.online.muted ^= true;
-                } else {
-                    self.dispatch(ctx, Action::Mute)
-                }
+                self.dispatch(ctx, Action::Mute)
             }
-        } else if self.m.page == Page::Call && !ctx.wants_keyboard_input() && self.m.connected() {
-            if key(Key::Space) && !self.m.real {
-                self.dispatch(ctx, Action::Pause)
-            }
-            for (i, k) in [
-                Key::Num1,
-                Key::Num2,
-                Key::Num3,
-                Key::Num4,
-                Key::Num5,
-                Key::Num6,
-                Key::Num7,
-                Key::Num8,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if key(k)
-                    && let Some(&ix) = self.m.members().get(i)
-                {
-                    self.dispatch(ctx, Action::Focus(ix))
+        } else if self.m.page == Page::Call && !ctx.wants_keyboard_input() {
+            for (k, stage) in [
+                (Key::Num1, Stage::Solo),
+                (Key::Num2, Stage::Grid),
+                (Key::Num3, Stage::People),
+            ] {
+                if key(k) {
+                    self.dispatch(ctx, Action::Look(stage))
                 }
             }
         }
     }
     fn sync(&mut self, ctx: &Context) {
-        let now = self
-            .reel
-            .as_ref()
-            .map_or_else(|| self.begin.elapsed().as_secs_f64(), reel::Reel::time);
+        let now = self.begin.elapsed().as_secs_f64();
         self.m.step(now);
+        let size = ctx.content_rect().size();
+        // While the window changes size everything follows it at once.
+        self.motion.still = self.m.reduced || size != self.size;
+        self.size = size;
+        self.motion.frame(now);
+        self.updates.tick();
         self.bridge.poll(ctx, &mut self.m);
-        if self.m.real {
-            let page = self.m.page;
-            self.online.sync(&mut self.m, &mut self.bridge);
-            if self.m.page != page {
-                self.motion.page_in(now);
-                self.drawer = false;
-            }
+        let hide = self.bridge.sees_itself();
+        if hide != self.hidden
+            && let Some(window) = self.window
+        {
+            hide_from_capture(window, hide);
+            self.hidden = hide;
+        }
+        let (page, panel) = (self.m.page, self.m.panel);
+        self.online.sync(&mut self.m, &mut self.bridge);
+        let routes = self.online.routes();
+        self.m.tune(routes.iter().map(|r| r.0).collect());
+        self.bridge.tune(ctx, &self.m, &routes);
+        if (self.m.page, self.m.panel) != (page, panel) {
+            self.settle(ctx, page, panel);
         }
         if let Some(local) = &mut self.local {
             local.update(&mut self.m, !self.bridge.failure.is_empty());
         }
-        if !self.m.paused && !self.m.reduced {
+        if !self.m.reduced {
             self.clock += (now - self.previous).min(0.08) as f32;
         }
         self.previous = now;
-        let listening =
-            !self.m.real && self.m.connected() && self.m.voice.is_some() && !self.m.paused;
-        if self.m.mic && self.mic.is_none() {
-            self.mic = Some(audio::Mic::open())
+        if ctx.input(|i| {
+            i.pointer.is_moving() || i.pointer.any_down() || i.keys_down.len() + i.events.len() > 0
+        }) || self.m.page != Page::Call
+        {
+            self.moved = now;
         }
-        if self.mic.as_ref().is_some_and(audio::Mic::failed) {
-            self.mic = None;
-            self.m.mic = false;
-            self.m
-                .notify("Microfone indisponível. Confira a entrada no Windows.");
-        }
-        if let Some((sound, dialogue)) = &self.demo_audio {
+        if let Some((sound, dialogue)) = &self.voices {
             let s = &sound.state;
+            let listening = self.online.in_call();
             s.pause.store(!listening, Release);
-
-            s.local.store(self.m.mic, Release);
-            let sample = if self.reel.is_some() || s.failed.load(Acquire) {
+            s.local.store(self.online.mic, Release);
+            s.mute.store(self.online.muted, Release);
+            let sample = if s.failed.load(Acquire) {
                 (now * audio::RATE as f64) as usize
             } else {
                 s.sample.load(Acquire)
             };
-            self.levels = if !listening {
-                Default::default()
-            } else if let Some(mic) = &self.mic {
-                let mut local = audio::Voices::default();
-                local[0] = mic.level();
-                local
-            } else {
-                dialogue.levels(sample)
-            };
-            let members = self.m.members();
-            let other_room = self
-                .levels
-                .iter()
-                .enumerate()
-                .any(|(i, v)| v[1] > 0.01 && !members.contains(&i));
-            s.mute
-                .store(self.m.muted || other_room || self.bridge.active(), Release);
-            for (i, v) in self.levels.iter_mut().enumerate() {
-                if !members.contains(&i) {
-                    *v = [0.; 4]
-                }
-            }
-            if self.m.reduced {
-                for v in &mut self.levels {
-                    *v = [0., if v[1] > 0.54 { 1. } else { 0. }, 0., 0.]
-                }
-            }
+            self.online.speak(&dialogue.levels(sample), self.m.reduced);
         }
         self.sky.frame(self.clock);
-        // Give the animated artwork the display cadence in the foreground.
-        // Incoming video has its own repaint signal.
-        let moving = !self.m.reduced
-            && !self.m.paused
-            && (!self.m.real
-                || self.m.panel.is_some()
-                || !self.online.signed_in()
-                || matches!(self.m.page, Page::Call | Page::Home | Page::Friends));
-        let animating = !self.m.reduced
-            && (self.motion.page_offset(now) > 0.01 || self.motion.sheet_offset(now) > 0.01);
-        if (moving || animating) && ctx.input(|i| i.focused) {
+        // Incoming video has its own repaint signal. Scenery and robots need
+        // the display cadence only while someone can see them.
+        let scenery = !self.m.reduced;
+        if (scenery || self.motion.moving(now)) && ctx.input(|i| i.focused) {
             ctx.request_repaint()
         } else {
             ctx.request_repaint_after(Duration::from_millis(if self.m.reduced { 120 } else { 50 }));
         }
     }
-    fn toast(&self, ctx: &Context) {
-        if let Some((s, until)) = &self.m.toast {
-            let b = ctx.content_rect();
-            let p = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("notice")));
-            let g = p.layout_no_wrap(s.clone(), bold(13.), FG);
-            let dy = if self.m.reduced {
-                0.
-            } else {
-                (1. - ((until - self.m.time) * 8.).min(1.) as f32) * 8.
-            };
-            let rect = center(b.center().x, b.bottom() - 40. + dy, g.size().x + 60., 42.);
-            card(&p, rect, 13, rgb(0x302945), rgb(0x66577e));
-            icon(&p, rect.left() + 22., rect.center().y, ic::INFO, 18., IRIS);
-            p.galley(
-                pos2(rect.left() + 39., rect.center().y - g.size().y / 2.),
-                g,
-                FG,
-            );
+    fn toast(&mut self, ctx: &Context) {
+        let Some(t) = &self.m.toast else { return };
+        let (label, watch) = (t.text.clone(), t.watch);
+        let screen = ctx.content_rect();
+        let asking = self.bridge.ask.is_some() && self.m.panel.is_none();
+        let life = (t.until - self.m.time) as f32;
+        let show = if self.m.reduced {
+            1.
+        } else {
+            (life * 6.).clamp(0., 1.)
+        };
+        let painter = ctx.layer_painter(LayerId::background());
+        let room = screen.width() - 48. - if watch.is_some() { 100. } else { 0. };
+        let w = width(&painter, &label, bold(14.)).min(room - 44.);
+        let total = w + 44. + if watch.is_some() { 94. } else { 0. };
+        let y = screen.top() + if asking { 274. } else { 74. };
+        let b = r(
+            screen.center().x - total / 2.,
+            y - 8. * (1. - show),
+            total,
+            48.,
+        );
+        let mut open = false;
+        Area::new(Id::new("notice"))
+            .order(Order::Tooltip)
+            .fixed_pos(b.min)
+            .interactable(watch.is_some())
+            .show(ctx, |ui| {
+                ui.multiply_opacity(show);
+                ui.allocate_space(b.size());
+                let p = ui.painter().clone();
+                shadow(&p, b, 17, 0.8);
+                card(&p, b, 17, POP, white(0.12));
+                fit(
+                    &p,
+                    b.left() + 22.,
+                    b.center().y,
+                    w + 1.,
+                    &label,
+                    bold(14.),
+                    FG,
+                );
+                if watch.is_some() {
+                    open = btn(
+                        ui,
+                        r(b.right() - 98., b.top() + 6., 92., 36.),
+                        "notice-watch",
+                        "",
+                        "Assistir",
+                        Primary,
+                    );
+                }
+            });
+        if open && let Some(id) = watch {
+            self.dispatch(ctx, Action::Watch(id));
         }
     }
 }
@@ -403,13 +431,11 @@ impl eframe::App for App {
             self.online = Default::default();
             telei::session::drain_workers(Duration::from_secs(4));
         }
+        self.updates.finish();
     }
     fn raw_input_hook(&mut self, _: &Context, raw: &mut RawInput) {
         if let Some(rev) = &self.review {
             rev.input(raw)
-        }
-        if let Some(film) = &self.reel {
-            film.input(raw)
         }
     }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
@@ -422,44 +448,36 @@ impl eframe::App for App {
         CentralPanel::default()
             .frame(Frame::NONE.fill(BG))
             .show(ctx, |ui| {
-                if self.m.real && !self.online.signed_in() {
-                    self.access_page(ui);
-                } else if self.m.real && self.m.page == Page::Watch {
-                    self.online_watch(ui);
-                } else {
+                if self.online.signed_in() {
                     self.shell(ui);
+                } else {
+                    self.access_page(ui);
                 }
             });
         if let Some(panel) = self.m.panel {
             self.dialog(ctx, panel);
         }
-        if let Some(key) = self.online.watch_request.take() {
-            self.bridge.request(ctx, &mut self.m, key);
-        }
+        self.more(ctx);
+        self.request(ctx);
         if let Some(a) = self.cmd.take() {
             self.dispatch(ctx, a)
         }
-        if self.m.panel.is_none() {
-            self.bridge.permission_toast(ctx);
-        }
         self.toast(ctx);
-        if let Some(film) = &mut self.reel {
-            film.finish_frame(ctx, &self.m);
-        }
+        self.edges(ctx);
     }
 }
 fn main() -> eframe::Result<()> {
     let review = std::env::args().any(|s| s == "--qa" || s == "--fluxos" || s == "--qa-conta");
+    let demo = review || std::env::args().any(|s| s == "--demo");
     let viewport = ViewportBuilder::default()
-        .with_title(
-            if review || std::env::args().any(|s| s == "--demo" || s == "--filme") {
-                "Telei  ·  Constelação  ·  Demonstração local"
-            } else {
-                "Telei  ·  Constelação"
-            },
-        )
+        .with_title(if demo {
+            "Telei (demonstração)"
+        } else {
+            "Telei"
+        })
         .with_icon(window_icon())
-        .with_inner_size(if review { [1440., 900.] } else { [1320., 820.] })
+        .with_decorations(false)
+        .with_inner_size([1440., 900.])
         .with_min_inner_size([560., 520.]);
     let options = eframe::NativeOptions {
         viewport,
@@ -470,7 +488,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "Telei Constelação",
+        "Telei",
         options,
         Box::new(move |cc| Ok(Box::new(App::new(cc, review)))),
     )

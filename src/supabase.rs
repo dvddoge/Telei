@@ -31,12 +31,20 @@ impl Supabase {
                     "LOCALAPPDATA deve ser um caminho absoluto"
                 );
                 match std::fs::read_to_string(dir.join("Telei").join("supabase.env")) {
-                    Ok(contents) => Self::parse_local(&contents),
+                    Ok(contents) => Self::local(&contents),
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::bundled(),
                     Err(err) => Err(err).context("Falha ao ler supabase.env em UTF-8"),
                 }
             },
         )
+    }
+
+    /// A file with both fields empty chooses nothing, so the edition decides.
+    fn local(contents: &str) -> Result<Option<Self>> {
+        match Self::parse_local(contents)? {
+            Some(project) => Ok(Some(project)),
+            None => Self::bundled(),
+        }
     }
 
     fn bundled() -> Result<Option<Self>> {
@@ -223,6 +231,18 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn empty_file_keeps_the_configuration_of_the_edition() {
+        let edition = option_env!("TELEI_PROJECT_URL").is_some();
+        for file in ["", include_str!("../supabase.env.example")] {
+            assert_eq!(Supabase::local(file).unwrap().is_some(), edition);
+        }
+        let own = format!("SUPABASE_URL={URL}\nSUPABASE_PUBLISHABLE_KEY={MOCK}");
+        let api = Supabase::local(&own).unwrap().unwrap();
+        assert_eq!(api.project.as_str(), "https://example.invalid/");
+        assert!(Supabase::local("SUPABASE_URL=private").is_err());
     }
 
     #[tokio::test]

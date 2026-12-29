@@ -89,7 +89,7 @@ fn only_existing_fields_round_trip() {
 fn preferences_require_confirmation_and_preserve_permissions() {
     let (mut online, tx, rx) = fake();
     let mut m = Model::demo();
-    m.page = Page::Settings;
+    m.panel = Some(Panel::Settings(crate::model::Tab::General));
     m.studio.tracks[0].on = false;
     m.studio.tracks[1].on = false;
     let before = Preferences::from_model(&m);
@@ -153,7 +153,7 @@ fn connected_settings_render_offline_and_logout_discards_pending_data() {
     let ctx = egui::Context::default();
     crate::setup(&ctx);
     let mut m = Model::demo();
-    m.page = Page::Settings;
+    m.panel = Some(Panel::Settings(crate::model::Tab::General));
     online.view = Some(Arc::new(view()));
     for preview in [None, Some(profile()), Some(Snapshot::Preferences(prefs()))] {
         online.cloud.preview = preview;
