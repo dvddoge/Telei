@@ -176,6 +176,9 @@ impl Room {
             if p.status() == Access::Pending && grant.any() {
                 return;
             }
+            if grant.any() {
+                self.device.begin();
+            }
             grant.epoch = self.epoch;
             Access::Allowed(grant)
         } else {
@@ -205,6 +208,24 @@ impl Room {
             false
         }
     }
+    // Rotate the input epoch on resume so packets queued during local use
+    // cannot move the cursor afterwards. Keep the same explicit permissions.
+    pub(crate) fn remote_turn(&mut self, id: u64) -> bool {
+        let Some(p) = self.peers.iter().find(|p| p.id == id && p.rights().any()) else {
+            return false;
+        };
+        match self.device.turn() {
+            control::Turn::Remote => true,
+            control::Turn::Local => false,
+            control::Turn::Resume => {
+                self.epoch += 1;
+                let mut grant = p.rights();
+                grant.epoch = self.epoch;
+                p.access.send_replace(Access::Allowed(grant));
+                false
+            }
+        }
+    }
     pub fn command(&mut self, id: u64, display: Display, cmd: Command) {
         let Some(p) = self.peers.iter_mut().find(|p| p.id == id) else {
             return;
@@ -213,7 +234,9 @@ impl Room {
             match cmd {
                 Command::Request if !g.any() => p.request = true,
                 Command::Input(epoch, event) if g.any() => {
-                    self.device.apply(display, g, epoch, event)
+                    if epoch == g.epoch && self.remote_turn(id) {
+                        self.device.apply(display, g, epoch, event)
+                    }
                 }
                 _ => (),
             }

@@ -1,5 +1,25 @@
 # Desempenho e recuperação
 
+## Transmissão em grupo — 29/12/2026
+
+Em um PC com Radeon RX 580 2048SP, três espectadores simultâneos receberam a cena sintética detalhada em 1080p60 por conexões diretas locais. Em 10 segundos, o espectador mais lento recebeu 59,1 FPS. A latência p95 foi de 27,8 ms. O vídeo consumiu 16,51 Mb/s por pessoa, ou cerca de 49,5 Mb/s somados, sem contar áudio e protocolos. Em redes diferentes, esse volume sai pelo upload do transmissor. O ensaio não inclui NAT, relay, dispositivos de áudio ou controle físico.
+
+Para reproduzir em uma nova sessão do PowerShell, use os comandos abaixo na raiz e feche a sessão depois do teste.
+
+```powershell
+$env:TELEI_VIEWERS='3'
+$env:TELEI_CARGA_SEGUNDOS='10'
+$env:TELEI_FOCO_60='1'
+$env:TELEI_CENA='1'
+cargo test --release --locked --offline --lib tests::load::viewer_capacity_and_latency -- --exact --nocapture
+```
+
+### Validação em redes diferentes
+
+1. Use a mesma versão nos três PCs. Mantenha A como transmissor e entre primeiro com B, depois com C. Registre rota, RTT, fila, resolução e FPS de cada espectador após 30 segundos de movimento. Repita com C antes de B, sem mudar de rede. Observe se a rota acompanha o PC ou a ordem de entrada.
+2. Teste voz antes e durante o compartilhamento. Alterne os falantes e depois fale simultaneamente. Confira os dois lados do fone e anote se o corte coincide com a subida do RTT.
+3. Em uma janela de teste, conceda controle explicitamente. Durante um arraste remoto, mova o mouse local e depois digite. Verifique a liberação do botão remoto, a pausa durante a atividade e a retomada após dois segundos de inatividade, sem repetir cliques antigos. Revogue com F8 e confirme que o controle não retorna sem uma nova autorização.
+
 ## Prévia e envio em conexão limitada — 29/12/2026
 
 Na Radeon RX 580 2048SP, o teste de janela sintética em 1080p60 com um espectador local mediu 9,2 FPS de prévia antes do ajuste e 29,8 FPS depois. O espectador recebeu 43,3 e 51,7 quadros distintos por segundo, respectivamente. Uma execução por versão, sem áudio. A prévia conta quadros produzidos para a interface. A variação no receptor também depende da carga da máquina. Na última execução, as medianas de captura e codificação foram 3,38 e 15,51 ms.

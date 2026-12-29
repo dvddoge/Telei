@@ -16,6 +16,7 @@ pub(super) struct Sample {
     /// Rate from which the light stream looks better than a starved full one.
     pub floor: u32,
     pub available: bool,
+    pub shared_relay: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -61,6 +62,9 @@ impl Ladder {
             }
             return match s.congested {
                 Some(rate) => Step::Lower(rate),
+                // A quiet low-rate relay is not evidence it can carry the full
+                // stream alongside other viewers. Reconsider on migration.
+                None if s.shared_relay => Step::Stay,
                 None if now - self.calm >= self.retry => self.go(false, now),
                 None => Step::Stay,
             };
@@ -95,6 +99,7 @@ mod tests {
             company,
             floor: 4,
             available: true,
+            shared_relay: false,
         }
     }
 
@@ -141,6 +146,17 @@ mod tests {
             }
         }
         assert!(!ladder.light && changes == 1);
+    }
+
+    #[test]
+    fn shared_relay_waits_for_direct_before_full_probe() {
+        let start = Instant::now();
+        let mut ladder = Ladder::new(true, start);
+        let mut s = sample(None, 1);
+        s.shared_relay = true;
+        let now = start + FIRST_RETRY;
+        assert_eq!(ladder.update(s, now), Step::Stay);
+        assert_eq!(ladder.update(sample(None, 1), now), Step::Full);
     }
 
     #[test]

@@ -37,6 +37,7 @@ impl View {
 struct Playback {
     samples: VecDeque<i16>,
     last: Option<u32>,
+    missing: Vec<u32>,
     primed: bool,
 }
 
@@ -45,10 +46,33 @@ impl Playback {
         let seq = u32::from_le_bytes(packet[8..HEADER].try_into().unwrap());
         if let Some(previous) = self.last {
             let gap = seq.wrapping_sub(previous);
-            if gap == 0 || gap > i32::MAX as u32 {
+            if gap > i32::MAX as u32 {
+                // Repair a reordered packet only while its entire slot is queued.
+                let age = previous.wrapping_sub(seq) as usize;
+                if let Some(index) = self.missing.iter().position(|&n| n == seq)
+                    && let Some(start) = self.samples.len().checked_sub((age + 1) * SAMPLES)
+                {
+                    self.missing.swap_remove(index);
+                    for (dst, bytes) in self
+                        .samples
+                        .iter_mut()
+                        .skip(start)
+                        .zip(packet[HEADER..].as_chunks::<2>().0)
+                    {
+                        *dst = i16::from_le_bytes(*bytes);
+                    }
+                }
                 return;
             }
-            if gap <= 3 {
+            if gap == 0 {
+                return;
+            }
+            if gap > 3 {
+                self.missing.clear();
+            } else {
+                self.missing.retain(|&n| seq.wrapping_sub(n) < 5);
+                self.missing
+                    .extend((1..gap).map(|d| previous.wrapping_add(d)));
                 self.samples
                     .extend(std::iter::repeat_n(0, (gap - 1) as usize * SAMPLES));
             }
@@ -82,7 +106,12 @@ fn open(direction: Direction) -> Result<AudioClient> {
     let mut client = DeviceEnumerator::new()?
         .get_default_device(direction)?
         .get_iaudioclient()?;
-    let format = WaveFormat::new(16, 16, SampleType::Int, RATE, 1, None);
+    let channels = if matches!(direction, Direction::Render) {
+        2
+    } else {
+        1
+    };
+    let format = WaveFormat::new(16, 16, SampleType::Int, RATE, channels, None);
     let mode = StreamMode::EventsShared {
         autoconvert: true,
         buffer_duration_hns: client.get_device_period()?.0,
@@ -132,6 +161,14 @@ fn capture(
     Ok(())
 }
 
+fn stereo(output: &[i32], pcm: &mut Vec<u8>) {
+    pcm.clear();
+    for &sample in output {
+        let bytes = (sample.clamp(-32768, 32767) as i16).to_le_bytes();
+        pcm.extend([bytes[0], bytes[1], bytes[0], bytes[1]]);
+    }
+}
+
 fn render(bus: hub::Voice, speakers: Participants, stop: &AtomicBool) -> Result<()> {
     let client = open(Direction::Render)?;
     let event = client.set_get_eventhandle()?;
@@ -164,10 +201,7 @@ fn render(bus: hub::Voice, speakers: Participants, stop: &AtomicBool) -> Result<
         for source in sources.values_mut() {
             source.mix(&mut output);
         }
-        pcm.clear();
-        for &sample in &output {
-            pcm.extend((sample.clamp(-32768, 32767) as i16).to_le_bytes());
-        }
+        stereo(&output, &mut pcm);
         writer.write_to_device(&pcm, None)?;
     }
     client.stop_stream()?;
@@ -318,6 +352,28 @@ mod tests {
         assert!(voice.device_error().is_some());
         assert!(stop.load(Acquire) && !voice.listening());
         assert!(voice.device_error().is_none());
+    }
+
+    #[test]
+    fn reordered_voice_is_repaired_and_centered() {
+        let mut src = Playback::default();
+        for (seq, value) in [(4u32, 10i16), (6, 30), (5, 20), (5, 99)] {
+            let mut packet = [0; PACKET];
+            packet[8..12].copy_from_slice(&seq.to_le_bytes());
+            for sample in packet[HEADER..].chunks_exact_mut(2) {
+                sample.copy_from_slice(&value.to_le_bytes());
+            }
+            src.push(&packet);
+        }
+        let mut sum = [0; 3 * SAMPLES];
+        src.mix(&mut sum);
+        let mut pcm = vec![];
+        stereo(&sum, &mut pcm);
+        assert_eq!(pcm.len(), 12 * SAMPLES);
+        for (i, frame) in pcm.chunks_exact(4).enumerate() {
+            let value = [10, 20, 30][i / SAMPLES];
+            assert_eq!(frame, [value, 0, value, 0]);
+        }
     }
 
     #[test]

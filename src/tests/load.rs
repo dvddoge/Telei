@@ -248,6 +248,14 @@ fn measure(f: Format, count: usize, seconds: u64) -> anyhow::Result<()> {
             .iter()
             .all(|v| !v.done() && *v.status.lock().unwrap() == Access::ViewOnly)
     );
+    assert!(
+        host.room
+            .lock()
+            .unwrap()
+            .peers
+            .iter()
+            .all(|p| p.link.starts_with("Direta IPv"))
+    );
     eprintln!("Target {} Mbps", rate.target);
     eprintln!("Encoder: {}", if enc.using_gpu() { "GPU" } else { "CPU" });
     if let Some((median, p95)) = encoding.summary() {

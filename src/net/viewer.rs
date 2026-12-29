@@ -145,8 +145,10 @@ pub(super) async fn send_video(c: &Connection, l: &Live, v: &Viewer) -> Result<(
             .receiver_count()
             .saturating_sub(usize::from(!light))
     };
+    let shared = || l.main.video.receiver_count() + l.light.video.receiver_count() > 1;
     let distant = path.relay && path.rtt() >= pacing::SEVERE_RELAY_RTT;
-    let start_light = offered() && path.relay && (company(true) > 0 || distant);
+    let start_light =
+        offered() && path.relay && (company(true) + l.light.video.receiver_count() > 0 || distant);
     if start_light && distant {
         l.light.rate_hint.fetch_min(1, Relaxed);
     }
@@ -274,6 +276,12 @@ pub(super) async fn send_video(c: &Connection, l: &Live, v: &Viewer) -> Result<(
         if next.is_some() {
             continue;
         }
+        // Also isolate a viewer that arrived first on relay, or migrated
+        // from direct while other viewers were already connected.
+        let shared_relay = path.relay && shared();
+        if shared_relay && !ladder.light && offered() {
+            congested = Some(congested.unwrap_or(floor).min(floor));
+        }
         let step = ladder.update(
             Sample {
                 congested,
@@ -281,6 +289,7 @@ pub(super) async fn send_video(c: &Connection, l: &Live, v: &Viewer) -> Result<(
                 company: company(ladder.light),
                 floor,
                 available: offered(),
+                shared_relay,
             },
             Instant::now(),
         );
@@ -407,7 +416,15 @@ pub(super) async fn guard_input(c: &Connection, l: &Live, id: u64) -> Result<()>
         told: false,
     };
     while !l.done() {
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        let controlling = {
+            let mut room = l.room.lock().unwrap();
+            let active = room.controller() == Some(id);
+            if active {
+                room.remote_turn(id);
+            }
+            active
+        };
+        tokio::time::sleep(Duration::from_millis(if controlling { 25 } else { 250 })).await;
         if silence.check(c.stats().udp_rx.datagrams, Instant::now()) {
             l.room.lock().unwrap().silence(id);
         }

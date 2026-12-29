@@ -62,18 +62,14 @@ async fn run() -> anyhow::Result<()> {
         };
         println!("{family} | UDP confirmado: {udp} | mapeamento: {mapping}");
     }
-    let addr = ep.addr();
+    let addr = telei::invite_addr(ep.addr());
     for public in report
         .global_v4
         .map(std::net::SocketAddr::V4)
         .into_iter()
         .chain(report.global_v6.map(std::net::SocketAddr::V6))
     {
-        let included = addr
-            .ip_addrs()
-            .filter(|a| !a.ip().is_loopback())
-            .take(12usize.saturating_sub(addr.relay_urls().count()))
-            .any(|a| *a == public);
+        let included = addr.ip_addrs().any(|a| *a == public);
         println!(
             "IPv{} observado no convite: {included}",
             if public.is_ipv4() { 4 } else { 6 }

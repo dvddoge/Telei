@@ -308,7 +308,11 @@ fn rapid_mouse_never_disconnects_the_viewer() -> anyhow::Result<()> {
     until(|| !host.invite.lock().unwrap().is_empty(), &[&host]);
     let guest = Live::join(&ctx, &host.invite.lock().unwrap(), "Mouse".into())?;
     let active = [&*host, &*guest];
-    until(|| host.room.lock().unwrap().peers.len() == 1, &active);
+    // watch_guest clears stale commands before publishing approval.
+    until(
+        || matches!(*guest.status.lock().unwrap(), Access::Allowed(_)),
+        &active,
+    );
     let id = host.room.lock().unwrap().peers[0].id;
     guest.send(Command::Request);
     until(|| host.room.lock().unwrap().peers[0].request, &active);
@@ -318,6 +322,18 @@ fn rapid_mouse_never_disconnects_the_viewer() -> anyhow::Result<()> {
             mouse: true,
             ..Default::default()
         }),
+    );
+    let epoch = until_grant(&guest, &active);
+
+    {
+        let mut room = host.room.lock().unwrap();
+        room.device.simulate_local_input();
+        assert!(!room.remote_turn(id));
+        assert_eq!(room.controller(), Some(id));
+    }
+    until(
+        || matches!(*guest.status.lock().unwrap(), Access::Allowed(g) if g.mouse && g.epoch != epoch),
+        &active,
     );
     let epoch = until_grant(&guest, &active);
 

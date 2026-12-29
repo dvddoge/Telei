@@ -1,7 +1,10 @@
 //! Host-side enforcement. Permissions expire with a peer and are checked for every event.
 use crate::capture::Display;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
 use windows::Win32::{
     Foundation::{HWND, POINT},
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
@@ -50,6 +53,67 @@ fn own_window(window: HWND) -> bool {
 pub struct Device {
     keys: BTreeSet<u16>,
     buttons: BTreeSet<u8>,
+    priority: Priority,
+}
+
+#[derive(Default)]
+struct Priority {
+    stamp: Option<u32>,
+    until: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Turn {
+    Remote,
+    Local,
+    Resume,
+}
+
+impl Priority {
+    fn observe(&mut self, stamp: Option<u32>, held: bool, now: Instant) -> Turn {
+        if stamp.is_none() || stamp != self.stamp || held {
+            self.until = Some(now + Duration::from_secs(2));
+        }
+        self.stamp = stamp;
+        match self.until {
+            Some(t) if now < t => Turn::Local,
+            Some(_) => {
+                self.until = None;
+                Turn::Resume
+            }
+            None => Turn::Remote,
+        }
+    }
+}
+
+// Read only the session activity timestamp, never local keystrokes.
+fn activity() -> Option<u32> {
+    if cfg!(test) {
+        return Some(0);
+    }
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    unsafe { GetLastInputInfo(&mut info).as_bool().then_some(info.dwTime) }
+}
+
+#[test]
+fn local_activity_extends_pause_and_resumes_once() {
+    let mut p = Priority {
+        stamp: Some(10),
+        until: None,
+    };
+    let now = Instant::now();
+    let at = |s| now + Duration::from_secs(s);
+    assert_eq!(p.observe(Some(10), false, now), Turn::Remote);
+    assert_eq!(p.observe(Some(11), false, now), Turn::Local);
+    assert_eq!(p.observe(Some(12), false, at(1)), Turn::Local);
+    assert_eq!(p.observe(Some(12), true, at(3)), Turn::Local);
+    assert_eq!(p.observe(Some(12), false, at(4)), Turn::Local);
+    assert_eq!(p.observe(Some(12), false, at(5)), Turn::Resume);
+    assert_eq!(p.observe(Some(12), false, at(5)), Turn::Remote);
+    assert_eq!(p.observe(None, false, at(6)), Turn::Local);
 }
 fn send(input: INPUT) -> bool {
     // Unit tests check bookkeeping and never touch the real desktop.
@@ -115,6 +179,33 @@ fn move_to(d: Display, x: u16, y: u16) -> bool {
     }
 }
 impl Device {
+    #[cfg(test)]
+    pub(crate) fn simulate_local_input(&mut self) {
+        self.priority.observe(Some(1), false, Instant::now());
+    }
+
+    pub(crate) fn begin(&mut self) {
+        self.priority = Priority {
+            stamp: activity(),
+            until: None,
+        };
+    }
+
+    pub(crate) fn turn(&mut self) -> Turn {
+        let held = !cfg!(test)
+            && self.priority.until.is_some()
+            && [
+                VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN,
+            ]
+            .iter()
+            .any(|v| unsafe { GetAsyncKeyState(v.0 as i32) < 0 });
+        let turn = self.priority.observe(activity(), held, Instant::now());
+        if turn == Turn::Local && (!self.keys.is_empty() || !self.buttons.is_empty()) {
+            self.release();
+        }
+        turn
+    }
+
     pub fn release(&mut self) {
         for k in std::mem::take(&mut self.keys) {
             key(k, false);
@@ -123,7 +214,7 @@ impl Device {
             button(b, false);
         }
     }
-    pub fn apply(&mut self, screen: Display, grant: Grant, epoch: u64, action: Action) {
+    pub(crate) fn apply(&mut self, screen: Display, grant: Grant, epoch: u64, action: Action) {
         if epoch != grant.epoch || !grant.allows(&action) {
             return;
         }
@@ -166,6 +257,8 @@ impl Device {
                 }
             }
         }
+        // SendInput also changes the Windows session timestamp.
+        self.priority.stamp = activity();
     }
 }
 impl Drop for Device {

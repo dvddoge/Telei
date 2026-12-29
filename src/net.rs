@@ -220,6 +220,52 @@ async fn endpoint(server: bool) -> Result<Endpoint> {
     .bind()
     .await?)
 }
+// Keep public candidates of both families even with many virtual adapters.
+pub fn invite_addr(a: EndpointAddr) -> EndpointAddr {
+    use std::net::IpAddr;
+    let mut ips: Vec<_> = a
+        .ip_addrs()
+        .copied()
+        .filter(|a| !a.ip().is_loopback())
+        .collect();
+    ips.sort_by_key(|a| match a.ip() {
+        IpAddr::V4(ip) => {
+            ip.is_private()
+                || ip.is_link_local()
+                || (ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]))
+        }
+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
+    });
+    if let Some(first) = ips.first()
+        && let Some(index) = ips.iter().position(|ip| ip.is_ipv6() != first.is_ipv6())
+    {
+        ips[1..=index].rotate_right(1);
+    }
+    let addrs = a
+        .relay_urls()
+        .cloned()
+        .map(TransportAddr::Relay)
+        .chain(ips.into_iter().map(TransportAddr::Ip))
+        .take(16);
+    let addr = EndpointAddr::from_parts(a.id, addrs);
+    if addr.addrs.is_empty() { a } else { addr }
+}
+
+#[test]
+fn virtual_adapters_do_not_crowd_out_public_routes() {
+    let id = iroh::SecretKey::from_bytes(&[1; 32]).public();
+    let public = [
+        "203.0.113.42:9999".parse().unwrap(),
+        "[2001:db8::1]:9999".parse().unwrap(),
+    ];
+    let ips = (1..=20)
+        .map(|i| std::net::SocketAddr::from(([10, 0, 0, i], 9999)))
+        .chain(public);
+    let addr = invite_addr(EndpointAddr::from_parts(id, ips.map(TransportAddr::Ip)));
+    assert_eq!(addr.addrs.len(), 16);
+    assert!(public.iter().all(|p| addr.ip_addrs().any(|a| a == p)));
+}
+
 async fn host(ep: &Endpoint, l: Arc<Live>, display: Option<Display>, f: Format) -> Result<()> {
     let mut secret = [0u8; 24];
     getrandom::fill(&mut secret).map_err(|_| anyhow!("Falha ao gerar convite"))?;
@@ -232,10 +278,7 @@ async fn host(ep: &Endpoint, l: Arc<Live>, display: Option<Display>, f: Format) 
                 let a=ep.addr();
                 let online=a.relay_urls().next().is_some();
                 if online || crate::LOCAL_TEST || l.since.elapsed()>Duration::from_secs(5){
-                    let addrs=a.relay_urls().cloned().map(TransportAddr::Relay)
-                        .chain(a.ip_addrs().filter(|a|!a.ip().is_loopback()).copied().map(TransportAddr::Ip)).take(12);
-                    let mut addr=EndpointAddr::from_parts(ep.id(),addrs);
-                    if addr.addrs.is_empty(){addr=a;}
+                    let addr=invite_addr(a);
                     if !addr.addrs.is_empty(){*l.invite.lock().unwrap()=Ticket{addr,secret}.text()?;}
                     let route = host_route(&l.room.lock().unwrap(), online);
                     *l.link.lock().unwrap() = route;

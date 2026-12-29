@@ -7,6 +7,8 @@ pub mod control;
 pub mod diagnostics;
 pub mod input;
 mod net;
+#[cfg(feature = "diagnostico-rede")]
+pub use net::invite_addr;
 pub mod opus;
 pub mod outbox;
 pub mod permission_toast;
