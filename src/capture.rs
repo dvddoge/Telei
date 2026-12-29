@@ -427,15 +427,19 @@ impl Capture {
             return Ok(false);
         }
         let surface: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
-        let len = (width * height * 4) as usize;
-        buf.resize(len, 0);
         unsafe {
             let tex: ID3D11Texture2D = surface.GetInterface()?;
             let mut desc = Default::default();
             tex.GetDesc(&mut desc);
-            ensure!(
-                desc.Width == w && desc.Height == h && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
-            );
+            ensure!(desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM);
+            if (desc.Width, desc.Height) != (w, h) {
+                // Rendered before Recreate took effect: the new content size on
+                // an old texture. Drop it, the next frame or refresh has it all.
+                frame.Close()?;
+                buf.clear();
+                return Ok(false);
+            }
+            buf.resize((width * height * 4) as usize, 0);
             if (width, height) != (w, h) && self.scale(&tex, (width, height), buf) {
                 frame.Close()?;
                 return Ok(true);
