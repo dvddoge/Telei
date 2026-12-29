@@ -5,7 +5,7 @@ use telei::{
     capture::{self, Target},
     codec::Format,
     control::{Action as Input, Grant},
-    session::{Access as Permission, Command, Live},
+    session::{Access as Permission, Command, Live, Profile},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -42,6 +42,7 @@ pub struct Bridge {
     pub targets: Vec<Target>,
     pub view_only: bool,
     pub stats: String,
+    pub diag: String,
     pub invite_ready: bool,
     sources: Vec<Source>,
     pub viewers: [Viewer; 6],
@@ -148,6 +149,7 @@ impl Bridge {
         self.link.clear();
         self.code.clear();
         self.stats.clear();
+        self.diag.clear();
         self.view_only = false;
         self.invite_ready = false;
     }
@@ -183,7 +185,12 @@ impl Bridge {
         self.clear();
         self.failure.clear();
         self.view_only = screen.monitor().is_none();
-        let live = Live::host(ctx, screen, format, self.channels(s), true);
+        let profile = match s.profile {
+            1 => Profile::Movie,
+            2 => Profile::Reading,
+            _ => Profile::Game,
+        };
+        let live = Live::host(ctx, screen, format, self.channels(s), true, profile);
         self.session = Some(Session {
             role: Role::Preview,
             live,
@@ -470,6 +477,7 @@ impl Bridge {
         }
         self.link = live.link.lock().unwrap().clone();
         self.stats = live.stats.lock().unwrap().clone();
+        self.diag = diagnostics(&live, role);
         self.invite_ready = role == Role::Host && !live.invite.lock().unwrap().is_empty();
         match role {
             Role::Preview => {}
@@ -572,6 +580,60 @@ impl Bridge {
 #[path = "window_test.rs"]
 mod window_test;
 
+/// A compact line for the "Conexão" dialog. On the viewer it reports the real
+/// decoded stream; on the host, the local encoder. No data leaves the machine.
+fn diagnostics(live: &Live, role: Role) -> String {
+    use telei::diagnostics::Health::*;
+    let d = &live.diagnostics;
+    let p95 = |t: &telei::diagnostics::Timing| t.summary().map(|(_, p)| p);
+    if role == Role::Viewer {
+        let l = d.link.lock().unwrap();
+        if l.codec.is_empty() {
+            return String::new();
+        }
+        let verdict = match l.health() {
+            Good => "Boa".to_string(),
+            Fair(why) | Poor(why) => why.to_string(),
+        };
+        let mut line = format!(
+            "{verdict}  ·  {} {}  ·  {} × {}",
+            l.codec,
+            if l.hardware { "GPU" } else { "CPU" },
+            l.size.0,
+            l.size.1
+        );
+        if l.light {
+            line.push_str("  ·  qualidade reduzida");
+        }
+        line.push_str(&format!(
+            "  ·  {} ms RTT  ·  {:.1}% perda  ·  fila {} ms",
+            l.rtt_ms, l.loss, l.queue_ms
+        ));
+        if l.total_drops > 0 {
+            line.push_str(&format!("  ·  {} descartes", l.total_drops));
+        }
+        if let Some(ms) = p95(&d.decode) {
+            line.push_str(&format!("  ·  decodificação p95 {ms:.1} ms",));
+        }
+        if l.audio_kbps > 0 {
+            line.push_str(&format!("  ·  áudio {} kb/s", l.audio_kbps));
+        }
+        line
+    } else {
+        let mut line = String::new();
+        if let Some(ms) = p95(&d.encode) {
+            line.push_str(&format!("Codificação p95 {ms:.1} ms",));
+        }
+        if let Some(ms) = p95(&d.encode_light) {
+            line.push_str(&format!("  ·  leve p95 {ms:.1} ms",));
+        }
+        if let Some(ms) = p95(&d.capture) {
+            line.push_str(&format!("  ·  captura p95 {ms:.1} ms",));
+        }
+        line
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,6 +647,7 @@ mod tests {
             fingerprint: format!("ABC{id}"),
             request: false,
             link: String::new(),
+            report: Default::default(),
             access,
         }
     }
@@ -597,7 +660,7 @@ mod tests {
         b.configure(&mut m);
         m.voice = Some((0, 0));
         m.act(Action::Publish);
-        let (live, _) = Live::new(&ctx, b.channels(&m.studio));
+        let live = Live::new(&ctx, b.channels(&m.studio));
         b.session = Some(Session {
             role: Role::Host,
             live: live.clone(),
@@ -686,7 +749,7 @@ mod tests {
         b.request(&ctx, &mut m, CODE.into());
         assert!(m.toast.is_some() && !b.active());
         m.act(Action::Go(Page::Watch));
-        let (live, mut rx) = Live::new(&ctx, vec![]);
+        let live = Live::new(&ctx, vec![]);
         b.session = Some(Session {
             role: Role::Viewer,
             live: live.clone(),
@@ -696,7 +759,7 @@ mod tests {
         live.show(1, 1, &[1, 2, 3, 255]);
         b.poll(&ctx, &mut m);
         b.dispatch(&ctx, &mut m, Action::Ask);
-        assert!(matches!(rx.try_recv(), Ok(Command::Request)));
+        assert!(matches!(live.outbox.try_next(), Some(Command::Request)));
         m.step(40.);
         b.poll(&ctx, &mut m);
         assert!(matches!(m.guest, Guest::Asked(_)));
@@ -707,7 +770,7 @@ mod tests {
         b.poll(&ctx, &mut m);
         assert_eq!(m.guest, Guest::Idle);
         b.dispatch(&ctx, &mut m, Action::Ask);
-        assert!(matches!(rx.try_recv(), Ok(Command::Request)));
+        assert!(matches!(live.outbox.try_next(), Some(Command::Request)));
         *live.status.lock().unwrap() = Permission::Allowed(Grant {
             keys: true,
             mouse: false,
@@ -719,8 +782,8 @@ mod tests {
         assert_eq!(m.guest, Guest::Using);
         b.dispatch(&ctx, &mut m, Action::Use);
         assert!(matches!(
-            rx.try_recv(),
-            Ok(Command::Input(42, Input::Reset))
+            live.outbox.try_next(),
+            Some(Command::Input(42, Input::Reset))
         ));
         b.dispatch(&ctx, &mut m, Action::Volume(26));
         assert_eq!(live.volume.load(Acquire), 26);
@@ -731,7 +794,7 @@ mod tests {
         assert!(!b.ready() && !b.grant.any());
         assert_eq!(m.guest, Guest::Idle);
         b.dispatch(&ctx, &mut m, Action::Ask);
-        assert!(rx.try_recv().is_err());
+        assert!(live.outbox.try_next().is_none());
         b.dispatch(&ctx, &mut m, Action::ExitViewer);
         assert!(live.done() && !b.ready() && !b.active());
     }

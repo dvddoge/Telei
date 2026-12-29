@@ -53,6 +53,7 @@ fn loopback() {
         },
         vec![Track::new(Source::System, true)],
         false,
+        crate::session::Profile::default(),
     );
     until(
         || !host.invite.lock().unwrap().is_empty() && host.frame.lock().unwrap().is_some(),
@@ -129,7 +130,7 @@ fn loopback() {
         || guest2.frame.lock().unwrap().is_some(),
         &[&host, &guest, &guest2],
     );
-    assert_eq!(host.video.receiver_count(), 2);
+    assert_eq!(host.main.video.receiver_count(), 2);
     host.room
         .lock()
         .unwrap()
@@ -179,13 +180,19 @@ fn stalled_video_rejoins_without_control() -> anyhow::Result<()> {
     let mut frames = Vec::new();
     for i in 0..8 {
         for bytes in encoder.compress(&pixels, i == 0)? {
-            frames.push((codec::is_idr(&bytes), bytes::Bytes::from(bytes)));
+            frames.push(crate::session::Packet {
+                idr: codec::is_idr(&bytes),
+                data: bytes.into(),
+                at: Instant::now(),
+                format: f,
+                kind: codec::Kind::H264,
+            });
         }
     }
-    assert!(frames.iter().any(|(idr, _)| *idr));
+    assert!(frames.iter().any(|p| p.idr));
     let ctx = egui::Context::default();
     // Real QUIC transport, synthetic frames. No desktop, microphone or OS input.
-    let (host, _) = Live::new(&ctx, vec![]);
+    let host = Live::new(&ctx, vec![]);
     net::run(
         host.clone(),
         net::Role::Host(
@@ -213,16 +220,21 @@ fn stalled_video_rejoins_without_control() -> anyhow::Result<()> {
         room.peers[0].id
     };
     let send_frames = || {
-        until(|| host.video.receiver_count() == 1, &active);
+        until(|| host.main.video.receiver_count() == 1, &active);
         for frame in &frames {
-            host.video.send(frame.clone()).unwrap();
+            host.main.video.send(frame.clone()).unwrap();
             thread::sleep(Duration::from_millis(34));
         }
         until(|| viewer.frame.lock().unwrap().is_some(), &active);
     };
     let first = peer();
     send_frames();
-    host.sound.send(bytes::Bytes::from_static(&[0; 964]))?;
+    // One 10 ms pair, as the mixer sends it: even half then its odd match.
+    for seq in 0u32..2 {
+        let mut packet = seq.to_le_bytes().to_vec();
+        packet.resize(964, 0);
+        host.sound.send(packet.into())?;
+    }
     until(|| viewer.audio.lock().unwrap().received(), &active);
     viewer.send(Command::Request);
     until(|| host.room.lock().unwrap().peers[0].request, &active);
@@ -263,5 +275,161 @@ fn stalled_video_rejoins_without_control() -> anyhow::Result<()> {
     host.room.lock().unwrap().decide(second, Access::Denied);
     until(|| viewer.done(), &[&host]);
     host.end();
+    Ok(())
+}
+
+/// A high-rate mouse used to overflow the host's command budget or the viewer
+/// send queue, ending the session. The coalescing outbox must keep it alive.
+#[test]
+fn rapid_mouse_never_disconnects_the_viewer() -> anyhow::Result<()> {
+    use super::control::Action;
+    use crate::net;
+    let ctx = egui::Context::default();
+    let host = Live::new(&ctx, vec![]);
+    net::run(
+        host.clone(),
+        net::Role::Host(
+            Some(capture::Display {
+                handle: 0,
+                x: 0,
+                y: 0,
+                w: 1280,
+                h: 720,
+            }),
+            Format {
+                w: 1280,
+                h: 720,
+                fps: 30,
+                mbps: 4,
+            },
+        ),
+    );
+    until(|| !host.invite.lock().unwrap().is_empty(), &[&host]);
+    let guest = Live::join(&ctx, &host.invite.lock().unwrap(), "Mouse".into())?;
+    let active = [&*host, &*guest];
+    until(|| host.room.lock().unwrap().peers.len() == 1, &active);
+    let id = host.room.lock().unwrap().peers[0].id;
+    guest.send(Command::Request);
+    until(|| host.room.lock().unwrap().peers[0].request, &active);
+    host.room.lock().unwrap().decide(
+        id,
+        Access::Allowed(Grant {
+            mouse: true,
+            ..Default::default()
+        }),
+    );
+    let epoch = until_grant(&guest, &active);
+
+    // Far more than 800 events a second, with clicks mixed in, for 1.5 s.
+    let start = Instant::now();
+    let mut sent = 0u64;
+    while start.elapsed() < Duration::from_millis(1500) {
+        for i in 0..200u16 {
+            guest.send(Command::Input(epoch, Action::Move(i * 300, i * 300)));
+            sent += 1;
+        }
+        guest.send(Command::Input(epoch, Action::Button(0, true, 1, 1)));
+        guest.send(Command::Input(epoch, Action::Button(0, false, 1, 1)));
+        thread::sleep(Duration::from_millis(5));
+    }
+    // The viewer stayed connected and still holds its grant.
+    for l in &active {
+        assert!(!l.done(), "sessão caiu: {:?}", l.failure.lock().unwrap());
+    }
+    assert_eq!(host.room.lock().unwrap().peers.len(), 1);
+    assert!(matches!(*guest.status.lock().unwrap(), Access::Allowed(g) if g.mouse));
+    eprintln!("{sent} eventos enviados em 1,5 s sem derrubar a sessão");
+    host.end();
+    Ok(())
+}
+
+fn until_grant(guest: &Live, active: &[&Live]) -> u64 {
+    until(
+        || matches!(*guest.status.lock().unwrap(), Access::Allowed(g) if g.mouse),
+        active,
+    );
+    match *guest.status.lock().unwrap() {
+        Access::Allowed(g) => g.epoch,
+        _ => unreachable!(),
+    }
+}
+
+/// The second quality: a capable room gets a full 1080p stream and a reduced
+/// 720p one at the same time, both decodable, the light one much smaller.
+/// (Per-viewer assignment of five fast and one slow needs two machines or a
+/// per-connection bandwidth cap; the choice logic is covered in net::ladder.)
+#[test]
+fn two_qualities_are_produced_and_decode() -> anyhow::Result<()> {
+    use crate::{
+        broadcaster::Broadcaster,
+        codec::{Codec, Media},
+    };
+    let _media = Media::start()?;
+    let ctx = egui::Context::default();
+    let f = Format {
+        w: 1920,
+        h: 1080,
+        fps: 60,
+        mbps: 18,
+    };
+    let host = Live::new(&ctx, vec![]);
+    let mut out = Broadcaster::new(&host, f);
+    let mut main_rx = host.main.video.subscribe();
+    let mut light_rx = host.light.video.subscribe();
+
+    let mut decoders: [Option<(Format, Codec)>; 2] = [None, None];
+    let mut seen = [(0u32, 0usize), (0, 0)]; // (frames at expected height, bytes)
+    let mut pixels = vec![0u8; (f.w * f.h * 4) as usize];
+    let start = Instant::now();
+    let mut n = 0usize;
+    while start.elapsed() < Duration::from_secs(3) {
+        n += 1;
+        // A moving bar keeps the scene non-static so both encoders emit.
+        for (y, row) in pixels.chunks_exact_mut(f.w as usize * 4).enumerate() {
+            let bar = (n * 11 + y / 4) % f.w as usize;
+            for (x, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let v = if x.abs_diff(bar) < 40 {
+                    230
+                } else {
+                    (x + y) as u8
+                };
+                *p = [v, v / 2, 255 - v, 255];
+            }
+        }
+        out.sync(&host)?;
+        out.push(&host, &pixels, Instant::now(), true)?;
+        for (i, rx) in [&mut main_rx, &mut light_rx].into_iter().enumerate() {
+            while let Ok(p) = rx.try_recv() {
+                let same = matches!(&decoders[i], Some((g, _)) if *g == p.format);
+                if !same {
+                    if !p.idr {
+                        continue;
+                    }
+                    decoders[i] = Some((p.format, Codec::decoder_of(p.format, p.kind)?));
+                }
+                let (_, dec) = decoders[i].as_mut().unwrap();
+                if let Some(image) = dec.decode(&p.data, true)? {
+                    let expected = if i == 0 { 1080 } else { 720 };
+                    if image.size[1] == expected {
+                        seen[i].0 += 1;
+                    }
+                    seen[i].1 += p.data.len();
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    host.end();
+    eprintln!(
+        "principal: {} quadros 1080p, {} KiB · leve: {} quadros 720p, {} KiB",
+        seen[0].0,
+        seen[0].1 / 1024,
+        seen[1].0,
+        seen[1].1 / 1024
+    );
+    assert!(seen[0].0 >= 30, "principal entregou {} quadros", seen[0].0);
+    assert!(seen[1].0 >= 15, "leve entregou {} quadros", seen[1].0);
+    // The light stream carries far fewer bytes per frame.
+    assert!(seen[1].1 * seen[0].0 as usize <= seen[0].1 * seen[1].0 as usize);
     Ok(())
 }

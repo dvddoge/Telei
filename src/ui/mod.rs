@@ -9,7 +9,7 @@ use crate::{
     capture::{self, Display},
     codec::Format,
     control::{Action, Grant},
-    session::{Access, Command, Live},
+    session::{Access, Command, Live, Profile},
 };
 use eframe::egui::*;
 use egui_phosphor::regular as ic;
@@ -147,7 +147,14 @@ impl Studio {
             mbps: self.bitrate,
         };
         self.preview = preview;
-        self.session = Some(Live::host(ctx, d, f, self.tracks.clone(), preview));
+        self.session = Some(Live::host(
+            ctx,
+            d,
+            f,
+            self.tracks.clone(),
+            preview,
+            Profile::default(),
+        ));
     }
     fn stop(&mut self, ctx: &Context) {
         if let Some(l) = self.session.take() {

@@ -1,12 +1,13 @@
 use crate::{
     audio,
     capture::Display,
-    codec::{Codec, Format, Media},
+    codec::{self, Codec, Format, Kind, Media},
     control::Grant,
     session::*,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use bytes::Bytes;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, TransportAddr,
     endpoint::{Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream, presets},
@@ -22,6 +23,24 @@ use tokio::{
 };
 const ALPN: &[u8] = b"telei/studio/1";
 const VIDEO_LIMIT: usize = 6 * 1024 * 1024;
+/// Starts a video group that describes itself. Larger than any frame, and
+/// only sent to viewers that announced `caps::LAYERS`.
+const GROUP: u32 = u32::MAX;
+
+/// Optional features, appended to handshake messages. Older versions ignore
+/// the extra bytes and are treated as supporting none of them.
+mod caps {
+    pub const LAYERS: u32 = 1;
+    pub const OPUS: u32 = 2;
+    pub const AV1: u32 = 4;
+}
+
+mod inbox;
+mod ladder;
+mod pacing;
+mod viewer;
+use inbox::{Inbox, Incoming};
+use viewer::Viewer;
 
 #[derive(Serialize, Deserialize)]
 pub struct Ticket {
@@ -64,7 +83,7 @@ impl Ticket {
 }
 pub enum Role {
     Host(Option<Display>, Format),
-    Guest(Ticket, String, mpsc::Receiver<Command>),
+    Guest(Ticket, String),
 }
 pub fn run(l: Arc<Live>, role: Role) {
     spawn_media(move || {
@@ -85,7 +104,7 @@ pub fn run(l: Arc<Live>, role: Role) {
                 r = async {
                     match role {
                         Role::Host(d, f) => host(&ep, l.clone(), d, f).await,
-                        Role::Guest(t, n, rx) => guest(&ep, l.clone(), t, n, rx).await,
+                        Role::Guest(t, n) => guest(&ep, l.clone(), t, n).await,
                     }
                 } => r,
                 _ = async {
@@ -134,13 +153,18 @@ async fn write<T: Serialize>(s: &mut SendStream, msg: &T) -> Result<()> {
     Ok(())
 }
 async fn read<T: DeserializeOwned>(r: &mut RecvStream) -> Result<T> {
+    Ok(read_with::<T>(r).await?.0)
+}
+/// Also returns the optional features appended to the message.
+async fn read_with<T: DeserializeOwned>(r: &mut RecvStream) -> Result<(T, u32)> {
     let mut size = [0; 2];
     r.read_exact(&mut size).await?;
     let n = u16::from_be_bytes(size) as usize;
     ensure!((1..=512).contains(&n), "Mensagem inválida");
     let mut data = vec![0; n];
     r.read_exact(&mut data).await?;
-    Ok(postcard::from_bytes(&data)?)
+    let (value, rest) = postcard::take_from_bytes(&data)?;
+    Ok((value, postcard::from_bytes(rest).unwrap_or(0)))
 }
 async fn endpoint(server: bool) -> Result<Endpoint> {
     // Do not let a slow relay buffer seconds of reliable video in QUIC
@@ -208,9 +232,9 @@ async fn serve(
     f: Format,
     secret: [u8; 24],
 ) -> Result<()> {
-    let (mut tx, mut rx, name) = timeout(Duration::from_secs(6), async {
+    let (mut tx, mut rx, name, features) = timeout(Duration::from_secs(6), async {
         let (tx, mut rx) = c.accept_bi().await?;
-        let (key, name): ([u8; 24], String) = read(&mut rx).await?;
+        let ((key, name), features): (([u8; 24], String), u32) = read_with(&mut rx).await?;
         ensure!(
             secret == key
                 && name.chars().count() <= 24
@@ -220,7 +244,7 @@ async fn serve(
                     .all(|c| c.is_alphanumeric() || " ._-".contains(c)),
             "Identificação inválida"
         );
-        Ok::<_, anyhow::Error>((tx, rx, name))
+        Ok::<_, anyhow::Error>((tx, rx, name, features))
     })
     .await??;
     let initial = if display.is_some() {
@@ -241,6 +265,7 @@ async fn serve(
                 link: quality(c),
                 access,
                 request: false,
+                report: Default::default(),
             },
         )?;
     }
@@ -248,7 +273,8 @@ async fn serve(
     // Preserve the two-message handshake for existing viewers.
     write(&mut tx, &Access::Pending).await?;
     write(&mut tx, &initial).await?;
-    write(&mut tx, &f).await?;
+    write(&mut tx, &(f, caps::LAYERS | caps::OPUS)).await?;
+    let v = Viewer::new(features);
     let update = async {
         loop {
             permission.changed().await?;
@@ -262,6 +288,7 @@ async fn serve(
     let inputs = async {
         let mut tick = Instant::now();
         let mut count = 0;
+        let mut helped = Instant::now() - Duration::from_secs(1);
         loop {
             let cmd: Command = read(&mut rx).await?;
             if tick.elapsed() >= Duration::from_secs(1) {
@@ -273,101 +300,50 @@ async fn serve(
             if l.done() {
                 break;
             }
+            if matches!(cmd, Command::Refresh) {
+                if helped.elapsed() >= Duration::from_millis(500) {
+                    helped = Instant::now();
+                    v.refresh(l);
+                }
+                continue;
+            }
             if let Some(monitor) = display {
                 l.room.lock().unwrap().command(id, monitor, cmd);
             }
         }
         Ok(())
     };
-    let datagrams = async {
-        let mut audio = l.sound.subscribe();
-        while !l.done() {
-            match audio.recv().await {
-                Ok(p) => {
-                    c.send_datagram(p)?;
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                _ => break,
-            }
-        }
-        Ok(())
-    };
     let monitor = async {
+        let mut loss = crate::diagnostics::Loss::default();
+        let mut drops = 0;
         while !l.done() {
             tokio::time::sleep(Duration::from_secs(1)).await;
+            let stats = c.stats();
+            let lost = loss.sample(stats.sent_packets, stats.lost_packets);
+            let report = v.report(c, lost, &mut drops);
             if let Some(p) = l.room.lock().unwrap().peers.iter_mut().find(|p| p.id == id) {
                 p.link = quality(c);
+                p.report = report;
             }
         }
         Ok(())
     };
-    tokio::select! {r=update=>r,r=inputs=>r,r=datagrams=>r,r=monitor=>r,r=send_video(c,l)=>r}
+    tokio::select! {
+        r = update => r,
+        r = inputs => r,
+        r = monitor => r,
+        r = viewer::send_audio(c, l, &v) => r,
+        r = viewer::guard_input(c, l, id) => r,
+        r = viewer::send_video(c, l, &v) => r,
+    }
 }
 
-mod pacing;
-use pacing::PathBudget;
-
-// Each GOP is independent. Reset an obsolete stream instead of replaying a backlog.
-async fn send_video(c: &Connection, l: &Live) -> Result<()> {
-    let mut path = PathBudget::new(c);
-    if path.relay {
-        l.rate_hint.fetch_min(4, Relaxed);
-    }
-    let mut frames = l.video.subscribe();
-    let mut current: Option<SendStream> = None;
-    l.refresh.store(true, Release);
-    while !l.done() {
-        let (idr, data) = match frames.recv().await {
-            Ok(frame) => frame,
-            Err(broadcast::error::RecvError::Lagged(_)) => {
-                l.congested.store(true, Relaxed);
-                if let Some(mut s) = current.take() {
-                    let _ = s.reset(1u32.into());
-                }
-                l.refresh.store(true, Release);
-                continue;
-            }
-            _ => break,
-        };
-        if idr {
-            if let Some(mut s) = current.take() {
-                s.finish()?;
-            }
-            current = Some(c.open_uni().await?);
-        }
-        let Some(s) = current.as_mut() else { continue };
-        ensure!(data.len() <= VIDEO_LIMIT);
-        let len = data.len();
-        let start = Instant::now();
-        let sent = timeout(Duration::from_millis(if idr { 900 } else { 300 }), async {
-            #[cfg(test)]
-            path.shape(len).await;
-            let header = bytes::Bytes::copy_from_slice(&(len as u32).to_be_bytes());
-            s.write_all_chunks(&mut [header, data]).await
-        })
-        .await;
-        path.record(c, l, len, start.elapsed());
-        match sent {
-            Ok(done) => done?,
-            Err(_) => {
-                l.congested.store(true, Relaxed);
-                let _ = s.reset(1u32.into());
-                current = None;
-                l.refresh.store(true, Release);
-            }
-        }
-    }
-    Ok(())
-}
-
-async fn guest(
-    ep: &Endpoint,
-    l: Arc<Live>,
-    t: Ticket,
-    name: String,
-    mut commands: mpsc::Receiver<Command>,
-) -> Result<()> {
+async fn guest(ep: &Endpoint, l: Arc<Live>, t: Ticket, name: String) -> Result<()> {
     *l.fingerprint.lock().unwrap() = fingerprint(ep.id());
+    let av1 = tokio::task::spawn_blocking(codec::can_decode_av1)
+        .await
+        .unwrap_or(false);
+    let features = caps::LAYERS | caps::OPUS | if av1 { caps::AV1 } else { 0 };
     let mut playing = false;
     const RETRIES: usize = 3;
     for attempt in 0..=RETRIES {
@@ -381,12 +357,12 @@ async fn guest(
             _ if attempt > 0 && attempt < RETRIES => continue,
             _ => bail!("Sala indisponível. Confira o convite e a rede."),
         };
-        let result = watch_guest(&c, &l, &t, &name, &mut commands, &mut playing).await;
+        let result = watch_guest(&c, &l, &t, &name, features, &mut playing).await;
         let was_approved = matches!(
             *l.status.lock().unwrap(),
             Access::Allowed(_) | Access::ViewOnly
         );
-        clear_guest(&l, &mut commands);
+        clear_guest(&l);
         // Never retry a refusal, explicit removal, invalid stream or normal shutdown.
         let transient = matches!(
             c.close_reason(),
@@ -402,12 +378,13 @@ async fn guest(
     unreachable!()
 }
 
-fn clear_guest(l: &Live, commands: &mut mpsc::Receiver<Command>) {
+fn clear_guest(l: &Live) {
     *l.status.lock().unwrap() = Access::Pending;
     *l.audio.lock().unwrap() = Default::default();
     *l.frame.lock().unwrap() = None;
     l.stats.lock().unwrap().clear();
-    while commands.try_recv().is_ok() {}
+    l.diagnostics.reset_viewer();
+    l.outbox.clear();
 }
 
 async fn watch_guest(
@@ -415,11 +392,11 @@ async fn watch_guest(
     l: &Arc<Live>,
     t: &Ticket,
     name: &str,
-    commands: &mut mpsc::Receiver<Command>,
+    features: u32,
     playing: &mut bool,
 ) -> Result<()> {
     let (mut tx, mut rx) = c.open_bi().await?;
-    write(&mut tx, &(t.secret, name)).await?;
+    write(&mut tx, &(t.secret, name, features)).await?;
     let initial: Access = timeout(Duration::from_secs(10), read(&mut rx))
         .await?
         .context("Convite recusado ou sala cheia")?;
@@ -437,9 +414,9 @@ async fn watch_guest(
                 ..
             })
     ));
-    let f: Format = read(&mut rx).await?;
+    let (f, host): (Format, u32) = read_with(&mut rx).await?;
     f.validate()?;
-    while commands.try_recv().is_ok() {}
+    l.outbox.clear();
     *l.status.lock().unwrap() = approval;
     if !crate::LOCAL_TEST && !*playing {
         *playing = true;
@@ -460,9 +437,10 @@ async fn watch_guest(
         Ok(())
     };
     let control = async {
-        while let Some(cmd) = commands.recv().await {
-            write(&mut tx, &cmd).await?;
+        loop {
+            write(&mut tx, &l.outbox.next().await).await?;
         }
+        #[allow(unreachable_code)]
         Ok(())
     };
     let receive = async {
@@ -473,40 +451,40 @@ async fn watch_guest(
         Ok(())
     };
     let stats = async {
+        let mut loss = crate::diagnostics::Loss::default();
         while !l.done() {
             *l.link.lock().unwrap() = quality(c);
+            let stats = c.stats();
+            // Seen from here only acknowledgments and commands are sent.
+            let lost = loss.sample(stats.sent_packets, stats.lost_packets);
+            let paths = c.paths();
+            if let Some(p) = paths.iter().find(|p| p.is_selected()) {
+                let mut link = l.diagnostics.link.lock().unwrap();
+                (link.relay, link.loss) = (!p.is_ip(), lost);
+                link.rtt_ms = p.rtt().as_millis() as u32;
+                link.audio_kbps = l.audio.lock().unwrap().kbps();
+            }
             tokio::time::sleep(Duration::from_millis(600)).await;
         }
         Ok(())
     };
-    tokio::select! {r=updates=>r,r=control=>r,r=receive=>r,r=stats=>r,r=receive_video(c,l,f)=>r}
+    tokio::select! {r=updates=>r,r=control=>r,r=receive=>r,r=stats=>r,r=receive_video(c,l,f,host)=>r}
 }
-async fn receive_video(c: &Connection, l: &Arc<Live>, f: Format) -> Result<()> {
-    let (send, mut recv) = mpsc::channel::<Vec<u8>>(6);
+async fn receive_video(c: &Connection, l: &Arc<Live>, f: Format, host: u32) -> Result<()> {
+    struct Close(Arc<Inbox>);
+    impl Drop for Close {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let inbox = Arc::new(Inbox::default());
+    let _close = Close(inbox.clone());
     // Per-connection channel. A decoder finishing after a disconnect cannot
     // replace a new session's frame or stop the next connection.
     let (output, mut decoded) = mpsc::channel::<Result<Arc<eframe::egui::ColorImage>>>(1);
+    let (queue, live) = (inbox.clone(), l.clone());
     spawn_media(move || {
-        let run = || -> Result<()> {
-            let _media = Media::start()?;
-            let mut dec = Codec::decoder(f)?;
-            let mut skipped = 0;
-            while let Some(bytes) = recv.blocking_recv() {
-                // Preserve predictive references, but avoid converting frames
-                // that are already obsolete when the GPU is catching up.
-                // Never starve display or its timeout watchdog on a slow CPU.
-                let present = recv.len() < 5 || skipped >= 2;
-                skipped = if present { 0 } else { skipped + 1 };
-                if let Some(rgba) = dec.decode(&bytes, present)?
-                    && output.blocking_send(Ok(rgba)).is_err()
-                {
-                    break;
-                }
-            }
-            Ok(())
-        };
-        let mut run = run;
-        if let Err(e) = run() {
+        if let Err(e) = decode(&live, &queue, &output) {
             let _ = output.blocking_send(Err(e.context("Decodificação")));
         }
     });
@@ -520,6 +498,7 @@ async fn receive_video(c: &Connection, l: &Arc<Live>, f: Format) -> Result<()> {
                 .await
                 .context("Sem vídeo do anfitrião")?
                 .context("Decodificador encerrado")??;
+            let [w, h] = rgba.size;
             l.present(rgba);
             count += 1;
             if epoch.elapsed() >= Duration::from_secs(1) {
@@ -528,9 +507,7 @@ async fn receive_video(c: &Connection, l: &Arc<Live>, f: Format) -> Result<()> {
                     now.saturating_sub(received) as f32 * 8e-6 / epoch.elapsed().as_secs_f32();
                 received = now;
                 *l.stats.lock().unwrap() = format!(
-                    "{} × {}   ·   {:.0} fps   ·   {mbps:.1} Mb/s recebidos",
-                    f.w,
-                    f.h,
+                    "{w} × {h}   ·   {:.0} fps   ·   {mbps:.1} Mb/s recebidos",
                     count as f32 / epoch.elapsed().as_secs_f32()
                 );
                 epoch = Instant::now();
@@ -539,20 +516,117 @@ async fn receive_video(c: &Connection, l: &Arc<Live>, f: Format) -> Result<()> {
         }
         Ok(())
     };
-    tokio::select! {r=display=>r, r=read_video(c,l,send)=>r}
+    // Ask for a keyframe instead of playing seconds of old video.
+    let catch_up = async {
+        let mut asked = Instant::now() - Duration::from_secs(1);
+        let mut before = 0;
+        let mut window = Instant::now();
+        while !l.done() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let count = &l.diagnostics;
+            count
+                .queue_ms
+                .store(inbox.age().as_millis() as u32, Relaxed);
+            if host & caps::LAYERS != 0
+                && inbox.stale()
+                && asked.elapsed() >= Duration::from_secs(1)
+            {
+                asked = Instant::now();
+                l.outbox.push(Command::Refresh);
+            }
+            if window.elapsed() >= Duration::from_secs(3) {
+                window = Instant::now();
+                let total = count.skipped.load(Relaxed);
+                let mut link = count.link.lock().unwrap();
+                link.drops = (total - before) as u32;
+                link.total_drops = total;
+                link.queue_ms = count.queue_ms.load(Relaxed);
+                before = total;
+            }
+        }
+        Ok(())
+    };
+    tokio::select! {r=display=>r, r=catch_up=>r, r=read_video(c,l,&inbox,f)=>r}
 }
-async fn read_video(c: &Connection, l: &Live, send: mpsc::Sender<Vec<u8>>) -> Result<()> {
-    while !l.done() {
-        let mut s = c.accept_uni().await?;
-        let mut size = [0; 4];
-        while s.read_exact(&mut size).await.is_ok() {
-            let n = u32::from_be_bytes(size) as usize;
-            ensure!((1..=VIDEO_LIMIT).contains(&n));
-            let mut frame = vec![0; n];
-            if s.read_exact(&mut frame).await.is_err() {
+
+fn decode(
+    l: &Live,
+    inbox: &Inbox,
+    output: &mpsc::Sender<Result<Arc<eframe::egui::ColorImage>>>,
+) -> Result<()> {
+    let _media = Media::start()?;
+    let mut decoder: Option<(Format, Kind, Codec)> = None;
+    let mut skipped = 0;
+    while let Some((frame, left)) = inbox.pop() {
+        let same = matches!(&decoder, Some((f, k, _)) if (*f, *k) == (frame.format, frame.kind));
+        if !same {
+            // A new shape or codec always starts with its own keyframe.
+            if !frame.idr {
+                continue;
+            }
+            // Release the old hardware session first.
+            drop(decoder.take());
+            let codec = Codec::decoder_of(frame.format, frame.kind)?;
+            decoder = Some((frame.format, frame.kind, codec));
+        }
+        let (_, _, dec) = decoder.as_mut().unwrap();
+        // Preserve predictive references, but avoid converting frames
+        // that are already obsolete when the GPU is catching up.
+        // Never starve display or its timeout watchdog on a slow CPU.
+        let present = left < 5 || skipped >= 2;
+        skipped = if present { 0 } else { skipped + 1 };
+        let start = Instant::now();
+        let image = dec.decode(&frame.data, present)?;
+        l.diagnostics.queued.store(left as u32, Relaxed);
+        if let Some(rgba) = image {
+            l.diagnostics.decode.record(start.elapsed());
+            let mut link = l.diagnostics.link.lock().unwrap();
+            link.size = (frame.format.w, frame.format.h);
+            link.codec = frame.kind.name();
+            link.hardware = dec.decoding_on_gpu();
+            drop(link);
+            if output.blocking_send(Ok(rgba)).is_err() {
                 break;
             }
-            send.send(frame).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn read_video(c: &Connection, l: &Live, inbox: &Inbox, f: Format) -> Result<()> {
+    while !l.done() {
+        let mut s = c.accept_uni().await?;
+        let (mut format, mut kind) = (f, Kind::H264);
+        let mut size = [0; 4];
+        while s.read_exact(&mut size).await.is_ok() {
+            let n = u32::from_be_bytes(size);
+            if n == GROUP {
+                let mut len = [0];
+                s.read_exact(&mut len).await?;
+                let mut body = vec![0; len[0] as usize];
+                s.read_exact(&mut body).await?;
+                (format, kind) = postcard::from_bytes(&body)?;
+                format.validate()?;
+                l.diagnostics.link.lock().unwrap().light =
+                    (format.w, format.h, format.fps) != (f.w, f.h, f.fps);
+                continue;
+            }
+            let n = n as usize;
+            ensure!((1..=VIDEO_LIMIT).contains(&n));
+            let mut data = vec![0; n];
+            if s.read_exact(&mut data).await.is_err() {
+                break;
+            }
+            let skipped = inbox
+                .push(Incoming {
+                    idr: kind.is_key(&data),
+                    data,
+                    at: Instant::now(),
+                    format,
+                    kind,
+                })
+                .await;
+            l.diagnostics.skipped.fetch_add(skipped as u64, Relaxed);
         }
     }
     Ok(())

@@ -521,7 +521,7 @@ fn fit(w: u32, h: u32, tw: u32, th: u32) -> (u32, u32, u32, u32) {
     ((tw - cw) / 2, (th - ch) / 2, cw, ch)
 }
 
-fn resize(src: &[u8], w: u32, h: u32, pitch: usize, out: &mut [u8], tw: u32, th: u32) {
+pub(crate) fn resize(src: &[u8], w: u32, h: u32, pitch: usize, out: &mut [u8], tw: u32, th: u32) {
     fn coord(i: u32, src: u32, dst: u32) -> (usize, usize, u32) {
         let n = ((2 * i + 1) as u64 * src as u64 * 128 / dst as u64).saturating_sub(128) as u32;
         (

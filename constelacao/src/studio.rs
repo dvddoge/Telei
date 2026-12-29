@@ -531,11 +531,12 @@ impl App {
     fn video_settings(&mut self, ui: &mut Ui, b: Rect) {
         let p = ui.painter().clone();
         let s = &self.m.studio;
-        let row = (b.height() - 19.) / 3.;
+        let row = (b.height() - 19.) / 4.;
         for (k, (label, values)) in [
             ("Resolução máxima", &[720, 1080, 1440][..]),
             ("Quadros por segundo", &[30, 60][..]),
             ("Taxa de bits por pessoa", &[4, 8, 12, 18, 24, 36, 50][..]),
+            ("Perfil", &[0, 1, 2][..]),
         ]
         .into_iter()
         .enumerate()
@@ -559,19 +560,28 @@ impl App {
                     step - 8.,
                     (row - 32.).min(44.),
                 );
-                let on = [s.res, s.fps, s.rate][k] == val;
+                let on = if k == 3 {
+                    s.profile as u32
+                } else {
+                    [s.res, s.fps, s.rate][k]
+                } == val;
                 if btn(
                     ui,
                     a,
                     ("format", k, j),
                     if on && k < 2 { ic::CHECK } else { "" },
-                    &format!("{val}{}", ["p", " fps", ""][k]),
+                    &if k == 3 {
+                        crate::model::PROFILES[val as usize].to_string()
+                    } else {
+                        format!("{val}{}", ["p", " fps", ""][k])
+                    },
                     if on { Selected } else { Quiet },
                 ) {
                     self.cmd = Some(match k {
                         0 => Action::Resolution(val),
                         1 => Action::FrameRate(val),
-                        _ => Action::BitRate(val),
+                        2 => Action::BitRate(val),
+                        _ => Action::SetProfile(val as usize),
                     });
                 }
             }

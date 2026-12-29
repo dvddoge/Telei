@@ -2,8 +2,9 @@
 //! No system audio, desktop capture, relay, or remote input.
 use super::*;
 use crate::{
-    codec::{self, Media},
+    codec::{self, Codec, Media},
     net,
+    session::Packet,
 };
 use std::sync::Arc;
 use windows::Win32::{
@@ -41,7 +42,7 @@ fn measure(f: Format, count: usize, seconds: u64) -> anyhow::Result<()> {
 
     let mut rate = Bitrate::new(f.mbps);
     let ctx = egui::Context::default();
-    let (host, _) = Live::new(&ctx, vec![]);
+    let host = Live::new(&ctx, vec![]);
     let mut sessions = Sessions(vec![host.clone()]);
     net::run(host.clone(), net::Role::Host(None, f));
     until(|| !host.invite.lock().unwrap().is_empty(), &[&host]);
@@ -66,7 +67,7 @@ fn measure(f: Format, count: usize, seconds: u64) -> anyhow::Result<()> {
             .iter()
             .all(|p| !p.rights().any())
     );
-    until(|| host.video.receiver_count() == count, &lives);
+    until(|| host.main.video.receiver_count() == count, &lives);
     let viewers = &lives[1..];
     let width = f.w as usize;
     let mut pixels = [30, 53, 98, 255].repeat((f.w * f.h) as usize);
@@ -89,7 +90,11 @@ fn measure(f: Format, count: usize, seconds: u64) -> anyhow::Result<()> {
             }
         }
     }
-    let mut enc = rate.open(&host, f)?;
+    rate.start(&host.main);
+    let mut enc = Codec::encoder(Format {
+        mbps: rate.target,
+        ..f
+    })?;
     let times = std::sync::Mutex::new(Vec::<Instant>::new());
     let mut squared_error = 0u64;
     let mut samples = 0u64;
@@ -186,10 +191,11 @@ fn measure(f: Format, count: usize, seconds: u64) -> anyhow::Result<()> {
                     row[(x - 8) * 4..x * 4].fill(40);
                     row[x * 4..(x + 80) * 4].fill(212);
                 }
-                rate.adjust(&host, &mut enc)?;
+                rate.adjust(&host.main, &mut enc)?;
                 times.lock().unwrap().push(Instant::now());
                 let force = last_key.elapsed() >= Duration::from_millis(250)
                     && host
+                        .main
                         .refresh
                         .swap(false, std::sync::atomic::Ordering::AcqRel)
                     || last_key.elapsed() >= Duration::from_secs(4);
@@ -207,7 +213,14 @@ fn measure(f: Format, count: usize, seconds: u64) -> anyhow::Result<()> {
                         );
                     }
                     bytes += data.len();
-                    host.video.send((codec::is_idr(&data), data.into()))?;
+                    let idr = codec::is_idr(&data);
+                    host.main.video.send(Packet {
+                        idr,
+                        data: data.into(),
+                        at: Instant::now(),
+                        format: f,
+                        kind: codec::Kind::H264,
+                    })?;
                 }
                 due = (due + period).max(Instant::now() - period);
                 thread::sleep(due.saturating_duration_since(Instant::now()));

@@ -1,11 +1,15 @@
 //! Shared Windows media, transport and session implementation for both Telei clients.
 pub mod audio;
+mod broadcaster;
 pub mod capture;
 pub mod codec;
 pub mod control;
+pub mod diagnostics;
 pub mod input;
-pub mod permission_toast;
 mod net;
+pub mod opus;
+pub mod outbox;
+pub mod permission_toast;
 pub mod session;
 pub mod supabase;
 

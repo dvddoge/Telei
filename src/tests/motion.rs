@@ -143,6 +143,7 @@ fn moving_window() -> anyhow::Result<()> {
         },
         vec![],
         false,
+        crate::session::Profile::default(),
     );
     until(|| !host.invite.lock().unwrap().is_empty(), &[&host]);
     let mut guests = Vec::new();

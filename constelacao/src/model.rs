@@ -117,8 +117,11 @@ pub struct Studio {
     pub res: u32,
     pub fps: u32,
     pub rate: u32,
+    /// 0 jogo, 1 filme, 2 leitura. Decides what a slow viewer gives up first.
+    pub profile: usize,
     pub tracks: Vec<Track>,
 }
+pub const PROFILES: [&str; 3] = ["Jogo", "Filme", "Leitura"];
 pub const SOURCES: [(&str, &str, usize); 4] = [
     ("Tela 1", "2560 × 1440", 0),
     ("Tela 2", "1920 × 1080", 2),
@@ -161,6 +164,7 @@ impl Default for Studio {
             res: 1080,
             fps: 60,
             rate: 18,
+            profile: 0,
             tracks: ["Sistema", "Microfone", "Horizonte", "Nebulosa", "Navegador"]
                 .map(|name| Track {
                     name: name.into(),
@@ -196,6 +200,7 @@ pub enum Action {
     Resolution(u32),
     FrameRate(u32),
     BitRate(u32),
+    SetProfile(usize),
     Gain(usize, u8),
     Volume(u8),
     Mouse,
@@ -555,6 +560,7 @@ impl Model {
             BitRate(v) if self.live.is_none() && [4, 8, 12, 18, 24, 36, 50].contains(&v) => {
                 self.studio.rate = v
             }
+            SetProfile(i) if self.live.is_none() && i < PROFILES.len() => self.studio.profile = i,
             Gain(i, v) => {
                 if let Some(track) = self.studio.tracks.get_mut(i) {
                     track.gain = v.min(100)

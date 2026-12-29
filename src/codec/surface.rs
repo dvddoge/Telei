@@ -88,7 +88,7 @@ impl Codec {
     /// Only call right before a keyframe, which needs no earlier reference.
     pub(super) fn leave_gpu(&mut self) {
         self.pace = Pace::default();
-        if let Ok(software) = Self::new(self.fmt, false) {
+        if let Ok(software) = Self::software_decoder(self.fmt, self.kind) {
             #[cfg(test)]
             eprintln!("DXVA abaixo do ritmo do vídeo, alternando para CPU");
             *self = software;

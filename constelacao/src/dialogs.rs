@@ -54,7 +54,7 @@ impl App {
             ),
             Mic => ("Testar microfone local", ic::MICROPHONE, 145.),
             Help => ("Ajuda e atalhos", ic::KEYBOARD, 356.),
-            Link => ("Conexão", ic::CELL_SIGNAL_FULL, 158.),
+            Link => ("Conexão", ic::CELL_SIGNAL_FULL, 212.),
             NewGroup => ("Criar servidor", ic::PLANET, 137.),
             Channel(voice) => (
                 if voice {
@@ -259,9 +259,12 @@ impl App {
                     Link if self.bridge.active()=>{
                         text(&p,x,y+20.,&self.bridge.link,bold(18.),MINT);
                         fit(&p,x,y+99.,w-6.,if self.bridge.stats.is_empty() {"Aguardando vídeo…"}else{&self.bridge.stats},normal(14.),SOFT);
+                        if !self.bridge.diag.is_empty(){
+                            paragraph(&p,x,y+122.,w-6.,&self.bridge.diag,DIM);
+                        }
                         if self.m.page==Page::Watch {
                             text(&p,x,y+60.,format!("Seu código  ·  {}",self.bridge.code),bold(15.),FG);
-                            text(&p,x,y+135.,if self.bridge.view_only {"Janela  ·  Somente visualização"} else {"Compare o código com o anfitrião. Esc pausa o controle."},normal(13.),SOFT);
+                            text(&p,x,y+189.,if self.bridge.view_only {"Janela  ·  Somente visualização"} else {"Compare o código com o anfitrião. Esc pausa o controle."},normal(13.),SOFT);
                         }else{
                             text(&p,x,y+60.,if self.bridge.view_only {"Janela  ·  Somente visualização"}else{"Monitor inteiro"},normal(14.),FG);
                             footer=("Espectadores",Action::Open(Controls),Primary);

@@ -54,12 +54,27 @@ impl Hardware {
 impl Codec {
     pub fn encoder(f: Format) -> Result<Self> {
         f.validate()?;
-        Self::hardware_encoder(f).or_else(|_| Self::new(f, true))
+        Self::hardware_encoder(f, Kind::H264).or_else(|_| Self::new(f, true))
+    }
+    pub(crate) fn encoder_of(f: Format, kind: Kind) -> Result<Self> {
+        match kind {
+            Kind::H264 => Self::encoder(f),
+            Kind::Av1 => {
+                f.validate()?;
+                Self::hardware_encoder(f, kind)
+            }
+        }
+    }
+    pub(crate) fn decoding_on_gpu(&self) -> bool {
+        self.dxva.is_some()
+    }
+    pub fn kind(&self) -> Kind {
+        self.kind
     }
     pub fn using_gpu(&self) -> bool {
         self.hardware.is_some()
     }
-    fn hardware_encoder(f: Format) -> Result<Self> {
+    fn hardware_encoder(f: Format, codec: Kind) -> Result<Self> {
         unsafe {
             let mut list = std::ptr::null_mut();
             let mut count = 0;
@@ -71,7 +86,7 @@ impl Codec {
                 MFT_CATEGORY_VIDEO_ENCODER,
                 MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
                 Some(&kind(MFVideoFormat_NV12)),
-                Some(&kind(MFVideoFormat_H264)),
+                Some(&kind(codec.subtype())),
                 &mut list,
                 &mut count,
             )?;
@@ -97,7 +112,7 @@ impl Codec {
                     events,
                     inputs: 0,
                 };
-                if let Ok(codec) = Self::configure(f, true, mft, Some(hw)) {
+                if let Ok(codec) = Self::configure(f, codec, true, mft, Some(hw)) {
                     return Ok(codec);
                 }
             }
@@ -108,18 +123,57 @@ impl Codec {
 
 impl Codec {
     pub(crate) fn decoder(f: Format) -> Result<Self> {
+        Self::decoder_of(f, Kind::H264)
+    }
+    pub(crate) fn decoder_of(f: Format, kind: Kind) -> Result<Self> {
         f.validate()?;
         #[cfg(test)]
         if std::env::var_os("TELEI_SOFTWARE").is_some() {
-            return Self::new(f, false);
+            return Self::software_decoder(f, kind);
         }
-        Self::dxva_decoder(f).or_else(|_| Self::new(f, false))
+        Self::dxva_decoder(f, kind).or_else(|_| Self::software_decoder(f, kind))
     }
-    fn dxva_decoder(f: Format) -> Result<Self> {
+    pub(super) fn software_decoder(f: Format, kind: Kind) -> Result<Self> {
+        match kind {
+            Kind::H264 => Self::new(f, false),
+            Kind::Av1 => Self::configure(f, kind, false, Self::av1_transform()?, None),
+        }
+    }
+    fn av1_transform() -> Result<IMFTransform> {
+        let input = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: MFVideoFormat_AV1,
+        };
+        let mut list = std::ptr::null_mut();
+        let mut count = 0;
+        unsafe {
+            MFTEnumEx(
+                MFT_CATEGORY_VIDEO_DECODER,
+                MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                Some(&input),
+                None,
+                &mut list,
+                &mut count,
+            )?;
+            let found: Vec<_> = (0..count as usize)
+                .filter_map(|i| list.add(i).read())
+                .collect();
+            CoTaskMemFree(Some(list.cast()));
+            found
+                .iter()
+                .find_map(|a| a.ActivateObject::<IMFTransform>().ok())
+                .context("Decodificador AV1 não instalado")
+        }
+    }
+    fn dxva_decoder(f: Format, kind: Kind) -> Result<Self> {
         use windows::Win32::Graphics::{Direct3D::D3D_DRIVER_TYPE_HARDWARE, Direct3D11::*};
         unsafe {
-            let mft: IMFTransform =
-                CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)?;
+            let mft: IMFTransform = match kind {
+                Kind::H264 => {
+                    CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)?
+                }
+                Kind::Av1 => Self::av1_transform()?,
+            };
             ensure!(mft.GetAttributes()?.GetUINT32(&MF_SA_D3D11_AWARE)? != 0);
             let mut device = None;
             D3D11CreateDevice(
@@ -143,7 +197,7 @@ impl Codec {
             let manager = manager.context("Sem gerenciador de vídeo")?;
             manager.ResetDevice(&device, token)?;
             mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
-            let mut codec = Self::configure(f, false, mft, None)?;
+            let mut codec = Self::configure(f, kind, false, mft, None)?;
             codec.dxva = Some(manager);
             Ok(codec)
         }

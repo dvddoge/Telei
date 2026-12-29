@@ -52,6 +52,10 @@ pub struct Device {
     buttons: BTreeSet<u8>,
 }
 fn send(input: INPUT) -> bool {
+    // Unit tests check bookkeeping and never touch the real desktop.
+    if cfg!(test) {
+        return true;
+    }
     unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) == 1 }
 }
 fn key(code: u16, down: bool) -> bool {

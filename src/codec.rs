@@ -15,11 +15,40 @@ use windows::{
     core::{GUID, Interface},
 };
 use yuv::*;
+mod av1;
 mod hardware;
 mod surface;
+pub(crate) use av1::can_decode as can_decode_av1;
 use hardware::Hardware;
 use surface::{Pace, Readback};
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    #[default]
+    H264,
+    Av1,
+}
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::Av1 => "AV1",
+        }
+    }
+    fn subtype(self) -> GUID {
+        match self {
+            Self::H264 => MFVideoFormat_H264,
+            Self::Av1 => MFVideoFormat_AV1,
+        }
+    }
+    pub(crate) fn is_key(self, data: &[u8]) -> bool {
+        match self {
+            Self::H264 => is_idr(data),
+            Self::Av1 => av1::is_key(data),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Format {
     pub w: u32,
     pub h: u32,
@@ -62,6 +91,7 @@ impl Drop for Media {
 
 pub struct Codec {
     mft: IMFTransform,
+    kind: Kind,
     hardware: Option<Hardware>,
     dxva: Option<IMFDXGIDeviceManager>,
     readback: Option<Readback>,
@@ -120,12 +150,13 @@ impl Codec {
                 CLSID_MSH264DecoderMFT
             };
             let mft: IMFTransform = CoCreateInstance(&class, None, CLSCTX_INPROC_SERVER)?;
-            Self::configure(f, encode, mft, None)
+            Self::configure(f, Kind::H264, encode, mft, None)
         }
     }
 
     fn configure(
         f: Format,
+        kind: Kind,
         encode: bool,
         mft: IMFTransform,
         hardware: Option<Hardware>,
@@ -133,6 +164,7 @@ impl Codec {
         unsafe {
             let mut this = Self {
                 mft,
+                kind,
                 hardware,
                 dxva: None,
                 readback: None,
@@ -153,7 +185,7 @@ impl Codec {
                 let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
             }
             this.set(CODECAPI_AVLowLatencyMode, true.into());
-            let compressed = media_type(f, MFVideoFormat_H264)?;
+            let compressed = media_type(f, kind.subtype())?;
             if encode {
                 this.set(
                     CODECAPI_AVEncCommonQualityVsSpeed,
@@ -177,7 +209,11 @@ impl Codec {
                 this.set(CODECAPI_AVEncMPVGOPSize, (f.fps * 4).into());
                 this.set(CODECAPI_AVEncMPVDefaultBPictureCount, 0u32.into());
                 compressed.SetUINT32(&MF_MT_AVG_BITRATE, f.mbps * 1_000_000)?;
-                compressed.SetUINT32(&MF_MT_MPEG2_PROFILE, 77)?;
+                match kind {
+                    Kind::H264 => compressed.SetUINT32(&MF_MT_MPEG2_PROFILE, 77)?,
+                    Kind::Av1 => compressed
+                        .SetUINT32(&MF_MT_VIDEO_PROFILE, eAVEncAV1VProfile_Main_420_8.0 as u32)?,
+                }
                 t.SetOutputType(0, &compressed, 0)?;
                 t.SetInputType(0, &media_type(f, MFVideoFormat_NV12)?, 0)?;
             } else {
@@ -240,7 +276,9 @@ impl Codec {
             if let Some(hw) = self.hardware.as_mut() {
                 hw.wait(true)?;
             }
-            self.mft.ProcessInput(0, &s, 0).context("Entrada H.264")?;
+            self.mft
+                .ProcessInput(0, &s, 0)
+                .context("Entrada de vídeo")?;
             if let Some(hw) = self.hardware.as_mut() {
                 hw.wait(false)?;
             }
@@ -277,7 +315,7 @@ impl Codec {
                         self.decoder_type()?;
                         continue;
                     }
-                    other => other.context("Saída H.264")?,
+                    other => other.context("Saída de vídeo")?,
                 }
                 let Some(s) = s else { break };
                 if !present {
@@ -349,7 +387,7 @@ impl Codec {
         // Some MFTs acknowledge MeanBitRate while continuing to send the old
         // rate. Start a new GOP with a fresh output type instead.
         *self = if self.using_gpu() {
-            Self::encoder(format)?
+            Self::encoder_of(format, self.kind)?
         } else {
             Self::new(format, true)?
         };
@@ -364,9 +402,13 @@ impl Codec {
         }
         if output.as_mut().map_or(true, |batch| {
             let mut key = false;
-            for data in batch.iter_mut().filter(|data| is_idr(data)) {
+            for data in batch.iter_mut().filter(|data| self.kind.is_key(data)) {
                 key = true;
-                if !prepare_keyframe(data, &mut self.parameter_sets) {
+                let ready = match self.kind {
+                    Kind::H264 => prepare_keyframe(data, &mut self.parameter_sets),
+                    Kind::Av1 => av1::prepare_key(data, &mut self.parameter_sets),
+                };
+                if !ready {
                     return true;
                 }
             }
@@ -377,6 +419,8 @@ impl Codec {
                 "GPU indisponível, alternando para CPU: {:?}",
                 output.as_ref().err()
             );
+            // There is no software AV1 here. The caller goes back to H.264.
+            ensure!(self.kind == Kind::H264, "Codificador AV1 indisponível");
             *self = Self::new(self.fmt, true)?;
             return self.encode_frame(bgra, true);
         }
@@ -410,8 +454,11 @@ impl Codec {
         }
         let input = sample(len, Some(&self.nv12))?;
         let mut encoded = Vec::new();
-        self.submit(input, true, |_, bytes| {
-            encoded.push(without_padding(bytes).to_vec());
+        self.submit(input, true, |this, bytes| {
+            encoded.push(match this.kind {
+                Kind::H264 => without_padding(bytes).to_vec(),
+                Kind::Av1 => av1::without_padding(bytes),
+            });
             Ok(())
         })?;
         Ok(encoded)
@@ -422,11 +469,11 @@ impl Codec {
             .map(|image| image.as_raw().to_vec()))
     }
     pub(crate) fn decode(&mut self, data: &[u8], present: bool) -> Result<Option<Arc<ColorImage>>> {
-        if self.require_key && !is_idr(data) {
+        if self.require_key && !self.kind.is_key(data) {
             return Ok(None);
         }
         self.require_key = false;
-        if self.pace.behind && is_idr(data) {
+        if self.pace.behind && self.kind.is_key(data) {
             self.leave_gpu();
         }
         let started = Instant::now();
@@ -442,7 +489,7 @@ impl Codec {
         if result.is_err() && self.dxva.is_some() {
             #[cfg(test)]
             eprintln!("DXVA fallback: {result:?}");
-            *self = Self::new(self.fmt, false)?;
+            *self = Self::software_decoder(self.fmt, self.kind)?;
             self.require_key = true;
             return self.decode(data, present);
         }
@@ -691,6 +738,100 @@ mod tests {
             keyframes >= 2 && decoded >= 31,
             "{keyframes} IDR, {decoded} imagens"
         );
+        Ok(())
+    }
+
+    /// Same picture, rate and code path. Prints the comparison and checks that
+    /// AV1 is decodable from any keyframe.
+    #[test]
+    fn av1_and_h264_side_by_side() -> Result<()> {
+        let _media = Media::start()?;
+        let (w, h) = (1280usize, 720usize);
+        let scene: Vec<u8> = (0..h)
+            .flat_map(|y| (0..w * 2).map(move |x| (x % w, y)))
+            .flat_map(|(x, y)| {
+                let light = if (x / 53 + y / 29) % 2 == 0 { 40 } else { 0 };
+                let p = light + (x * 7 + y * 3 + x * y / 53) % 13;
+                [
+                    (35 + p + (x / 7 + y / 5) % 120) as u8,
+                    (48 + p + (x / 12 + y / 3) % 140) as u8,
+                    (27 + p + (x / 6 + y / 3) % 165) as u8,
+                    255,
+                ]
+            })
+            .collect();
+        for (mbps, shear) in [(2, false), (2, true), (4, true)] {
+            for kind in [Kind::H264, Kind::Av1] {
+                let f = Format {
+                    w: w as u32,
+                    h: h as u32,
+                    fps: 30,
+                    mbps,
+                };
+                let (Ok(mut enc), Ok(mut dec)) =
+                    (Codec::encoder_of(f, kind), Codec::decoder_of(f, kind))
+                else {
+                    eprintln!("{} indisponível nesta máquina", kind.name());
+                    continue;
+                };
+                let (mut bytes, mut shown, mut keys) = (0, 0, 0);
+                let (mut error, mut count) = (0u64, 0u64);
+                let (mut encode, mut decode) = (Duration::ZERO, Duration::ZERO);
+                for i in 0..90usize {
+                    // Rows at different speeds defeat plain motion vectors,
+                    // like a turning game camera.
+                    let pixels: Vec<u8> = scene
+                        .chunks_exact(w * 8)
+                        .enumerate()
+                        .flat_map(|(y, row)| {
+                            let speed = if shear { 3 + y * 24 / h } else { 6 };
+                            let left = i * speed % w * 4;
+                            &row[left..left + w * 4]
+                        })
+                        .copied()
+                        .collect();
+                    let start = Instant::now();
+                    let batch = enc.compress(&pixels, i == 0 || i == 45)?;
+                    encode += start.elapsed();
+                    for data in batch {
+                        bytes += data.len();
+                        if kind.is_key(&data) {
+                            keys += 1;
+                            // A viewer that joins here has no earlier state.
+                            if i == 45 {
+                                dec = Codec::decoder_of(f, kind)?;
+                            }
+                        }
+                        let start = Instant::now();
+                        let image = dec.decode(&data, true)?;
+                        decode += start.elapsed();
+                        let Some(image) = image else { continue };
+                        shown += 1;
+                        for (a, b) in image
+                            .pixels
+                            .iter()
+                            .zip(pixels.as_chunks::<4>().0)
+                            .step_by(97)
+                        {
+                            for (a, b) in [(a.b(), b[0]), (a.g(), b[1]), (a.r(), b[2])] {
+                                error += (a as i64 - b as i64).pow(2) as u64;
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+                let psnr = 10. * (65025. * count as f64 / error.max(1) as f64).log10();
+                eprintln!(
+                    "{} alvo {mbps}, camadas {shear} | {:.2} Mb/s | {psnr:.2} dB | {shown} imagens, {keys} chaves | codificar {:.1} ms, decodificar {:.1} ms",
+                    kind.name(),
+                    bytes as f64 * 8e-6 / 3.,
+                    encode.as_secs_f64() * 1e3 / 90.,
+                    decode.as_secs_f64() * 1e3 / 90.
+                );
+                assert!(keys >= 2 && shown >= 88, "{keys} chaves, {shown} imagens");
+                assert!(psnr > 20., "Imagem corrompida");
+            }
+        }
         Ok(())
     }
 

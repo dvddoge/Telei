@@ -103,7 +103,7 @@ mod tests {
     #[test]
     fn toast_selections_never_follow_a_reused_slot() {
         let ctx = Context::default();
-        let (live, _) = Live::new(&ctx, vec![]);
+        let live = Live::new(&ctx, vec![]);
         let mut toast = PermissionToast::default();
         let (access, _) = tokio::sync::watch::channel(Access::Allowed(Grant::default()));
         live.room.lock().unwrap().peers.push(Peer {
@@ -113,6 +113,7 @@ mod tests {
             access,
             request: true,
             link: String::new(),
+            report: Default::default(),
         });
         let draw = |toast: &mut PermissionToast| {
             let _ = ctx.run(RawInput::default(), |ctx| toast.show(ctx, &live));

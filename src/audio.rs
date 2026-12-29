@@ -260,14 +260,30 @@ pub fn mixer(live: Arc<Live>) {
     }
 }
 
+/// Compressed 10 ms packets start with this and are never 964 bytes long.
+pub const OPUS_TAG: [u8; 2] = *b"TO";
+const OPUS_HEAD: usize = 6;
+
 #[derive(Default)]
 pub struct Buffer {
     samples: VecDeque<u8>,
     seq: Option<u32>,
+    decoder: Option<crate::opus::Decoder>,
+    meter: Option<(Instant, usize, u32)>,
 }
 impl Buffer {
     pub fn push(&mut self, p: &[u8]) {
+        let (start, bytes, _) = self.meter.get_or_insert((Instant::now(), 0, 0));
+        *bytes += p.len();
+        let elapsed = start.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            let kbps = (*bytes as f64 * 8e-3 / elapsed.as_secs_f64()) as u32;
+            self.meter = Some((Instant::now(), 0, kbps));
+        }
         if p.len() != 964 {
+            if p.starts_with(&OPUS_TAG) && p.len() > OPUS_HEAD {
+                self.push_opus(p);
+            }
             return;
         }
         let seq = u32::from_le_bytes(p[..4].try_into().unwrap());
@@ -283,8 +299,55 @@ impl Buffer {
         }
         self.seq = Some(seq);
         self.samples.extend(&p[4..]);
+        self.trim();
+    }
+    fn trim(&mut self) {
         let extra = self.samples.len().saturating_sub(960 * 10);
         self.samples.drain(..extra);
+    }
+    /// Received rate, counting only the audio payload.
+    pub fn kbps(&self) -> u32 {
+        self.meter.map_or(0, |m| {
+            if m.0.elapsed() < Duration::from_secs(3) {
+                m.2
+            } else {
+                0
+            }
+        })
+    }
+
+    fn push_opus(&mut self, p: &[u8]) {
+        let seq = u32::from_le_bytes(p[2..OPUS_HEAD].try_into().unwrap());
+        let gap = self.seq.map_or(1, |last| seq.wrapping_sub(last));
+        if gap == 0 || gap > i32::MAX as u32 {
+            return;
+        }
+        if self.decoder.is_none() {
+            self.decoder = crate::opus::Decoder::new(48_000, 2).ok();
+        }
+        let Some(decoder) = self.decoder.as_mut() else {
+            return;
+        };
+        self.seq = Some(seq);
+        let mut pcm = [0i16; SAMPLES];
+        let mut add = |pcm: &[i16]| {
+            for v in pcm {
+                self.samples.extend(v.to_le_bytes());
+            }
+        };
+        // Up to 30 ms is rebuilt from what was just playing. Longer gaps
+        // would only smear, so playback resumes with fresh sound.
+        if gap <= 4 {
+            for _ in 1..gap {
+                if decoder.conceal(&mut pcm).is_ok() {
+                    add(&pcm);
+                }
+            }
+        }
+        if decoder.decode(&p[OPUS_HEAD..], &mut pcm).is_ok() {
+            add(&pcm);
+        }
+        self.trim();
     }
 }
 pub fn play(live: Arc<Live>) -> Result<()> {

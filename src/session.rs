@@ -1,9 +1,12 @@
 use crate::{
     audio::{self, Track},
+    broadcaster::Broadcaster,
     capture::{Capture, Display, Target},
-    codec::{self, Codec, Format, Media},
+    codec::{Codec, Format, Kind, Media},
     control::{self, Action, Device, Grant},
+    diagnostics::{Diagnostics, Link},
     net,
+    outbox::Outbox,
 };
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -17,7 +20,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, watch};
 // Windows can unload the media DLLs while a detached decoder is still
 // releasing COM objects. Track workers until app shutdown, never blocking
 // the render thread when switching between sources or calls.
@@ -59,6 +62,51 @@ pub enum Access {
 pub enum Command {
     Request,
     Input(u64, Action),
+    /// The viewer fell behind and needs a keyframe. Only sent to hosts that
+    /// announced support, since older ones reject unknown commands.
+    Refresh,
+}
+
+/// What the picture is used for. Decides what a slow viewer gives up first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Profile {
+    #[default]
+    Game,
+    Movie,
+    Reading,
+}
+
+#[derive(Clone, Debug)]
+pub struct Packet {
+    pub idr: bool,
+    pub data: Bytes,
+    /// When the picture was captured. Bounds how old a sent frame can be.
+    pub at: Instant,
+    pub format: Format,
+    pub kind: Kind,
+}
+
+/// One encoded stream and the feedback of the people watching it.
+pub struct Layer {
+    pub video: broadcast::Sender<Packet>,
+    pub refresh: AtomicBool,
+    pub(crate) congested: AtomicBool,
+    pub(crate) rate_hint: AtomicU32,
+    pub(crate) rate: AtomicU32,
+    /// Viewers that only decode H.264.
+    pub(crate) legacy: AtomicU32,
+}
+impl Default for Layer {
+    fn default() -> Self {
+        Self {
+            video: broadcast::channel(18).0,
+            refresh: true.into(),
+            congested: false.into(),
+            rate_hint: u32::MAX.into(),
+            rate: 0.into(),
+            legacy: 0.into(),
+        }
+    }
 }
 pub struct Peer {
     pub id: u64,
@@ -67,6 +115,7 @@ pub struct Peer {
     pub access: watch::Sender<Access>,
     pub request: bool,
     pub link: String,
+    pub report: Link,
 }
 impl Peer {
     pub fn status(&self) -> Access {
@@ -141,6 +190,12 @@ impl Room {
         self.peers.retain(|p| p.id != id);
         self.endpoints.retain(|_, v| *v != id);
     }
+    /// The controller's network went silent. Never leave a key held down.
+    pub(crate) fn silence(&mut self, id: u64) {
+        if self.controller() == Some(id) {
+            self.device.release();
+        }
+    }
     pub fn revoke(&mut self) -> bool {
         if let Some(id) = self.controller() {
             self.decide(id, Access::Allowed(Grant::default()));
@@ -176,13 +231,18 @@ pub struct Live {
     pub frame: Mutex<Option<Arc<egui::ColorImage>>>,
     pub stats: Mutex<String>,
     pub sound: broadcast::Sender<Bytes>,
-    pub video: broadcast::Sender<(bool, Bytes)>,
-    pub refresh: AtomicBool,
-    pub(crate) congested: AtomicBool,
-    pub(crate) rate_hint: AtomicU32,
+    pub main: Layer,
+    pub light: Layer,
+    /// Ceiling of the light stream in Mb/s. Zero while it does not exist.
+    pub(crate) light_rate: AtomicU32,
+    /// Opt-in. The host only uses it when every viewer can decode it.
+    pub av1: AtomicBool,
+    profile: Profile,
+    pub diagnostics: Diagnostics,
+    presented: Mutex<Option<Instant>>,
     pub audio: Mutex<audio::Buffer>,
     pub volume: AtomicU8,
-    pub commands: mpsc::Sender<Command>,
+    pub outbox: Outbox,
     pub status: Mutex<Access>,
     pub link: Mutex<String>,
     pub since: Instant,
@@ -190,36 +250,41 @@ pub struct Live {
     ctx: egui::Context,
 }
 impl Live {
-    pub fn new(ctx: &egui::Context, tracks: Vec<Track>) -> (Arc<Self>, mpsc::Receiver<Command>) {
-        let (commands, rx) = mpsc::channel(128);
-        (
-            Arc::new(Self {
-                ctx: ctx.clone(),
-                stop: false.into(),
-                pending: Default::default(),
-                published: false.into(),
-                failure: Default::default(),
-                notice: Default::default(),
-                invite: Default::default(),
-                room: Default::default(),
-                tracks: Mutex::new(tracks),
-                frame: Default::default(),
-                stats: Default::default(),
-                refresh: true.into(),
-                congested: false.into(),
-                rate_hint: u32::MAX.into(),
-                sound: broadcast::channel(10).0,
-                video: broadcast::channel(18).0,
-                audio: Default::default(),
-                volume: 100.into(),
-                commands,
-                status: Mutex::new(Access::Pending),
-                link: Mutex::new("Conectando…".into()),
-                since: Instant::now(),
-                fingerprint: Default::default(),
-            }),
-            rx,
-        )
+    pub fn new(ctx: &egui::Context, tracks: Vec<Track>) -> Arc<Self> {
+        Self::with(ctx, tracks, Profile::default())
+    }
+    fn with(ctx: &egui::Context, tracks: Vec<Track>, profile: Profile) -> Arc<Self> {
+        Arc::new(Self {
+            ctx: ctx.clone(),
+            stop: false.into(),
+            pending: Default::default(),
+            published: false.into(),
+            failure: Default::default(),
+            notice: Default::default(),
+            invite: Default::default(),
+            room: Default::default(),
+            tracks: Mutex::new(tracks),
+            frame: Default::default(),
+            stats: Default::default(),
+            main: Layer::default(),
+            light: Layer::default(),
+            light_rate: 0.into(),
+            av1: false.into(),
+            profile,
+            diagnostics: Default::default(),
+            presented: Default::default(),
+            sound: broadcast::channel(10).0,
+            audio: Default::default(),
+            volume: 100.into(),
+            outbox: Default::default(),
+            status: Mutex::new(Access::Pending),
+            link: Mutex::new("Conectando…".into()),
+            since: Instant::now(),
+            fingerprint: Default::default(),
+        })
+    }
+    pub fn profile(&self) -> Profile {
+        self.profile
     }
     pub fn done(&self) -> bool {
         self.stop.load(Acquire)
@@ -249,11 +314,25 @@ impl Live {
         )));
     }
     pub(crate) fn present(&self, image: Arc<egui::ColorImage>) {
-        *self.frame.lock().unwrap() = Some(image);
+        let old = self.frame.lock().unwrap().replace(image);
+        let count = &self.diagnostics;
+        if old.is_some() {
+            count.replaced.fetch_add(1, Relaxed);
+        }
+        count.shown.fetch_add(1, Relaxed);
+        *self.presented.lock().unwrap() = Some(Instant::now());
         self.ctx.request_repaint();
     }
+    /// The newest picture, if the interface has not drawn it yet.
+    pub fn take_frame(&self) -> Option<Arc<egui::ColorImage>> {
+        let image = self.frame.lock().unwrap().take()?;
+        if let Some(at) = self.presented.lock().unwrap().take() {
+            self.diagnostics.present.record(at.elapsed());
+        }
+        Some(image)
+    }
     pub fn send(&self, command: Command) {
-        if self.commands.try_send(command).is_err() {
+        if !self.outbox.push(command) {
             self.fail("Canal de controle congestionado. A sessão foi encerrada por segurança.");
         }
     }
@@ -263,10 +342,11 @@ impl Live {
         f: Format,
         tracks: Vec<Track>,
         preview: bool,
+        profile: Profile,
     ) -> Arc<Self> {
         let screen = screen.into();
         let monitor = screen.monitor();
-        let (live, _) = Self::new(ctx, tracks);
+        let live = Self::with(ctx, tracks, profile);
         live.room.lock().unwrap().view_only = monitor.is_none();
         *live.pending.lock().unwrap() = Some((monitor, f));
         let l = live.clone();
@@ -309,8 +389,8 @@ impl Live {
     }
     pub fn join(ctx: &egui::Context, ticket: &str, name: String) -> Result<Arc<Self>> {
         let ticket = net::Ticket::read(ticket)?;
-        let (live, rx) = Self::new(ctx, vec![]);
-        net::run(live.clone(), net::Role::Guest(ticket, name, rx));
+        let live = Self::new(ctx, vec![]);
+        net::run(live.clone(), net::Role::Guest(ticket, name));
         Ok(live)
     }
 }
@@ -333,15 +413,11 @@ impl Bitrate {
             tick: Instant::now(),
         }
     }
-    pub(crate) fn open(&mut self, l: &Live, format: Format) -> Result<Codec> {
+    pub(crate) fn start(&mut self, l: &Layer) {
         self.target = l.rate_hint.swap(u32::MAX, Relaxed).clamp(1, self.ceiling);
         self.tick = Instant::now();
         self.last_change = self.tick;
         self.stable = 0;
-        Codec::encoder(Format {
-            mbps: self.target,
-            ..format
-        })
     }
     fn sample(&mut self, congested: bool, hint: u32) -> bool {
         let before = self.target;
@@ -362,7 +438,7 @@ impl Bitrate {
         }
         self.target != before
     }
-    pub(crate) fn adjust(&mut self, l: &Live, enc: &mut Codec) -> Result<()> {
+    pub(crate) fn adjust(&mut self, l: &Layer, enc: &mut Codec) -> Result<()> {
         if self.tick.elapsed() < Duration::from_millis(500)
             && l.rate_hint.load(Relaxed) >= self.target
         {
@@ -406,7 +482,7 @@ fn bitrate_bounds_and_recovery_over_a_long_session() {
     }
 }
 
-fn produce(l: &Live, screen: Target, f: Format) -> Result<()> {
+fn produce(l: &Arc<Live>, screen: Target, f: Format) -> Result<()> {
     use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
     struct Apartment;
     impl Drop for Apartment {
@@ -421,19 +497,15 @@ fn produce(l: &Live, screen: Target, f: Format) -> Result<()> {
     let _media = Media::start()?;
     f.validate()?;
     let mut cap = Capture::new(screen.clone()).context("Captura do Windows")?;
-    let mut encoder = None;
+    let mut out = Broadcaster::new(l, f);
     let mut promoted = false;
-    let mut rate = Bitrate::new(f.mbps);
     let mut frame = Vec::new();
     let (w, h) = (f.w, f.h);
     let mut last = Instant::now();
     let mut refreshed = false;
     let mut last_view = last - Duration::from_secs(1);
-    let mut last_key = last - Duration::from_secs(4);
-    let mut last_sent = last;
+    let mut captured = last;
     let mut stats = last;
-    let mut frames = 0;
-    let mut bytes = 0;
     let period = Duration::from_secs_f64(1. / f.fps as f64);
     let mut due = Instant::now();
     while !l.done() {
@@ -444,19 +516,14 @@ fn produce(l: &Live, screen: Target, f: Format) -> Result<()> {
             last = Instant::now();
             refreshed = false;
         }
-        let watching = l.video.receiver_count() > 0;
-        if watching && promoted {
-            if let Some(enc) = encoder.as_mut() {
-                rate.adjust(l, enc)?;
-            } else {
-                encoder = Some(rate.open(l, f).context("Codificador H.264 do Windows")?);
-            }
-        } else if !watching && encoder.is_some() {
-            encoder = None;
-            l.congested.store(false, Relaxed);
-        }
+        let watching = promoted && out.sync(l)?;
         let had_frame = !frame.is_empty();
+        let start = Instant::now();
         let new = cap.read(w, h, &mut frame)?;
+        if new {
+            captured = start;
+            l.diagnostics.capture.record(start.elapsed());
+        }
         if had_frame && frame.is_empty() {
             last = Instant::now();
             refreshed = false;
@@ -474,13 +541,7 @@ fn produce(l: &Live, screen: Target, f: Format) -> Result<()> {
             last.elapsed() < Duration::from_secs(10),
             "Sem novos quadros da fonte"
         );
-        if !frame.is_empty()
-            && (new
-                || (watching
-                    && ((l.refresh.load(Relaxed)
-                        && last_key.elapsed() >= Duration::from_millis(250))
-                        || last_sent.elapsed() >= Duration::from_secs(1))))
-        {
+        if !frame.is_empty() && (new || (watching && out.due(l))) {
             if last_view.elapsed() >= Duration::from_millis(if preview { 33 } else { 100 }) {
                 let step = (w / 680).max(1) as usize;
                 let (pw, ph) = (w as usize / step, h as usize / step);
@@ -493,22 +554,10 @@ fn produce(l: &Live, screen: Target, f: Format) -> Result<()> {
                 l.show(pw as u32, ph as u32, &rgba);
                 last_view = Instant::now();
             }
-            if watching && let Some(enc) = encoder.as_mut() {
-                // Simultaneous viewers and slow links must not trigger a storm
-                // of large IDR frames on the shared encoder.
-                let force = (last_key.elapsed() >= Duration::from_millis(250)
-                    && l.refresh.swap(false, AcqRel))
-                    || last_key.elapsed() >= Duration::from_secs(4);
-                for data in enc.compress(&frame, force)? {
-                    let idr = codec::is_idr(&data);
-                    if idr {
-                        last_key = Instant::now();
-                    }
-                    last_sent = Instant::now();
-                    bytes += data.len();
-                    frames += 1;
-                    let _ = l.video.send((idr, Bytes::from(data)));
-                }
+            if watching {
+                // A repeated picture is not late, only unchanged.
+                let at = if new { captured } else { Instant::now() };
+                out.push(l, &frame, at, new)?;
             }
         }
         if stats.elapsed() >= Duration::from_secs(1) {
@@ -516,21 +565,18 @@ fn produce(l: &Live, screen: Target, f: Format) -> Result<()> {
             let seconds = stats.elapsed().as_secs_f32();
             *l.stats.lock().unwrap() = if watching {
                 format!(
-                    "{:.0} fps   ·   {:.1} Mb/s   ·   alvo {} Mb/s   ·   {}",
-                    frames as f32 / seconds,
-                    bytes as f32 * 8e-6 / seconds,
-                    rate.target,
-                    if encoder.as_ref().is_some_and(Codec::using_gpu) {
-                        "GPU"
-                    } else {
-                        "CPU"
-                    }
+                    "{:.0} fps   ·   {:.1} Mb/s   ·   alvo {} Mb/s   ·   {} {}",
+                    out.main.frames as f32 / seconds,
+                    out.main.bytes as f32 * 8e-6 / seconds,
+                    out.main.rate.target,
+                    out.main.kind().name(),
+                    if out.main.using_gpu() { "GPU" } else { "CPU" }
                 )
             } else {
                 String::new()
             };
-            frames = 0;
-            bytes = 0;
+            out.main.frames = 0;
+            out.main.bytes = 0;
             stats = Instant::now();
         }
         // Poll just past a missing refresh instead of losing another full

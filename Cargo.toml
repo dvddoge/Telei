@@ -28,6 +28,7 @@ serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["alloc"] }
 wasapi = "0.28"
 yuv = "0.8"
+unsafe-libopus = "0.2.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 windows = { version = "0.62", features = [
     "Data_Json",
