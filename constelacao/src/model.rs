@@ -201,6 +201,7 @@ pub enum Action {
     FrameRate(u32),
     BitRate(u32),
     SetProfile(usize),
+    PublishPreset,
     Gain(usize, u8),
     Volume(u8),
     Mouse,

@@ -61,6 +61,16 @@ fn fixture() {
 #[test]
 #[ignore = "Windows interativo. Abre uma janela de teste branca temporária, sem rede externa."]
 fn window_broadcast() {
+    run_broadcast(false)
+}
+
+#[test]
+#[ignore = "Windows interativo. Usa apenas a janela sintética e WebRTC local."]
+fn window_preset_publish() {
+    run_broadcast(true)
+}
+
+fn run_broadcast(quick: bool) {
     const { assert!(telei::LOCAL_TEST) };
     if std::env::var_os("TELEI_WINDOW_FIXTURE").is_some() {
         fixture();
@@ -116,17 +126,22 @@ fn window_broadcast() {
     assert!(h.studio.tracks.iter().all(|t| !t.on));
     host.refresh(&mut h);
     assert_eq!(selected(&host), Some(h.studio.source));
-    host.dispatch(&ctx, &mut h, Action::Open(Panel::Preview));
-    wait_for!({
-        host.poll(&ctx, &mut h);
-        host.ready()
-    });
-    let preview = host.session.as_ref().unwrap().live.clone();
-    assert!(preview.invite.lock().unwrap().is_empty());
-    host.dispatch(&ctx, &mut h, Action::Publish);
+    if quick {
+        host.dispatch(&ctx, &mut h, Action::PublishPreset);
+        assert!(h.live.is_some() && h.panel.is_none());
+    } else {
+        host.dispatch(&ctx, &mut h, Action::Open(Panel::Preview));
+        wait_for!({
+            host.poll(&ctx, &mut h);
+            host.ready()
+        });
+        let preview = host.session.as_ref().unwrap().live.clone();
+        assert!(preview.invite.lock().unwrap().is_empty());
+        host.dispatch(&ctx, &mut h, Action::Publish);
+        assert!(Arc::ptr_eq(&preview, &host.session.as_ref().unwrap().live));
+    }
     assert!(host.view_only);
     let live = host.session.as_ref().unwrap().live.clone();
-    assert!(Arc::ptr_eq(&preview, &live));
     assert!(!live.publish());
     wait_for!(!live.invite.lock().unwrap().is_empty());
     assert_eq!(h.panel, None);

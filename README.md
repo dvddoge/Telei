@@ -152,7 +152,7 @@ O [servidor social](constelacao/src/hub.rs) aceita até 128 contas. O arquivo `%
 
 1. Em **Amigos → Adicionar amigo**, procure pelo nome público. A outra pessoa aceita em **Pedidos**.
 2. Use **Criar servidor** e, como proprietário, **Convidar ao servidor**. O acesso é liberado imediatamente. Cada pessoa escolhe quando entrar no canal de voz. O microfone começa desligado.
-3. Entrem no mesmo canal. Clique em **Transmitir tela**, escolha uma janela ou monitor e confira a prévia. A faixa **Sistema** envia todo o som do PC, inclusive ao compartilhar uma janela.
+3. Entrem no mesmo canal. Clique em **Transmitir tela**. Em um preset salvo, **Usar** transmite imediatamente e **Editar** permite revisar a configuração. Na configuração manual, escolha uma janela ou monitor e confira a prévia. A [transmissão de tela](docs/TESTE-WEBRTC.md) usa exclusivamente WebRTC P2P. A faixa **Sistema** envia todo o som do PC, inclusive ao compartilhar uma janela.
 4. Clique em **Iniciar transmissão**. No outro PC, use **Assistir** no cartão de quem transmite. A conexão pode usar um retransmissor.
 5. Confira a identificação do espectador antes de aprovar o pedido. Compartilhar uma janela permite somente visualização. Ao transmitir o monitor, o controle remoto exige autorização separada. **F8** revoga o controle.
 6. Encerre a transmissão para continuar apenas com a voz. Sair do canal encerra a transmissão.

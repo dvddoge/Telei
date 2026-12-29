@@ -140,7 +140,9 @@ impl App {
             ctx.request_repaint();
             return;
         }
-        let publishing = self.m.real && matches!(a, Action::Publish) && self.m.live.is_none();
+        let publishing = self.m.real
+            && matches!(a, Action::Publish | Action::PublishPreset)
+            && self.m.live.is_none();
         self.bridge.dispatch(ctx, &mut self.m, a);
         if publishing && self.m.live.is_some() {
             self.presets.remember(&mut self.m, &self.bridge);

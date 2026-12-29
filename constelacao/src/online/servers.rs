@@ -51,7 +51,7 @@ impl App {
             | Action::Voice(_)
             | Action::CreateChannel(false) => return true,
             Action::Open(Panel::Invite) if !self.online.can_invite(self.m.page) => return true,
-            Action::Open(Panel::Source) | Action::Publish
+            Action::Open(Panel::Source) | Action::Publish | Action::PublishPreset
                 if !self.online.in_call() || self.online.joining.is_some() =>
             {
                 self.m.notify("Entre em um canal de voz primeiro.");

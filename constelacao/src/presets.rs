@@ -25,6 +25,8 @@ struct Preset {
     res: u32,
     fps: u32,
     rate: u32,
+    #[serde(default)]
+    profile: usize,
     // System and microphone first, then selected applications by name and PID.
     tracks: Vec<(String, bool, u8)>,
 }
@@ -37,6 +39,7 @@ impl Preset {
             res: s.res,
             fps: s.fps,
             rate: s.rate,
+            profile: s.profile,
             tracks: s
                 .tracks
                 .iter()
@@ -50,6 +53,7 @@ impl Preset {
         [720, 1080, 1440].contains(&self.res)
             && [30, 60].contains(&self.fps)
             && [4, 8, 12, 18, 24, 36, 50].contains(&self.rate)
+            && self.profile < crate::model::PROFILES.len()
             && self.tracks.len() >= 2
             && self.tracks.iter().all(|(_, _, g)| *g <= 100)
             && (!self.tracks[0].1 || self.tracks.len() == 2)
@@ -70,6 +74,7 @@ impl Preset {
         s.res = self.res;
         s.fps = self.fps;
         s.rate = self.rate;
+        s.profile = self.profile;
         s.source = self.source_index(bridge).unwrap_or(usize::MAX);
         for t in &mut s.tracks {
             t.on = false;
@@ -157,7 +162,7 @@ impl Presets {
         self.persist(m);
     }
     pub fn open(&mut self) {
-        self.visible = self.library.last.is_some();
+        self.visible = self.library.last.is_some() || !self.library.named.is_empty();
         self.editor = None;
         self.name.clear();
     }
@@ -213,7 +218,7 @@ impl App {
             &p,
             x,
             y + 74.,
-            "Escolha um preset para conferir a prévia.",
+            "Clique em Usar para transmitir imediatamente.",
             normal(14.),
             SOFT,
         );
@@ -224,9 +229,10 @@ impl App {
             ui,
             area,
             "presets",
-            (lib.named.len() + 1) as f32 * 99.,
+            (lib.named.len() + usize::from(lib.last.is_some())) as f32 * 99.,
             |u, b| {
                 for (i, item) in lib.last.iter().chain(&lib.named).enumerate() {
+                    let named = i.checked_sub(usize::from(lib.last.is_some()));
                     let row = r(b.left(), b.top() + i as f32 * 99., b.width() - 12., 90.);
                     let cy = row.center().y;
                     let end = row.right();
@@ -288,7 +294,12 @@ impl App {
                     );
                     if btn(
                         u,
-                        r(end - 117., cy - if i == 0 { 19. } else { 36. }, 105., 36.),
+                        r(
+                            end - 117.,
+                            cy - if named.is_none() { 19. } else { 36. },
+                            105.,
+                            36.,
+                        ),
                         ("use-preset", i),
                         "",
                         "Usar",
@@ -296,7 +307,7 @@ impl App {
                     ) {
                         choice = Some((item.clone(), None));
                     }
-                    if i > 0
+                    if let Some(index) = named
                         && btn(
                             u,
                             r(end - 117., cy + 3., 105., 32.),
@@ -306,7 +317,7 @@ impl App {
                             Ghost,
                         )
                     {
-                        choice = Some((item.clone(), Some(i - 1)));
+                        choice = Some((item.clone(), Some(index)));
                     }
                 }
             },
@@ -338,10 +349,18 @@ impl App {
             self.presets.editor = editor;
             self.presets.name = preset.name.clone();
             let next = preset.apply(&mut self.m, &mut self.bridge);
-            if next != Panel::Source {
-                self.act(Action::Open(next));
+            if let Some(action) = preset_action(next, editor) {
+                self.act(action);
             }
         }
+    }
+}
+
+fn preset_action(next: Panel, editor: Option<usize>) -> Option<Action> {
+    match (next, editor) {
+        (Panel::Source, _) => None,
+        (Panel::Preview, None) => Some(Action::PublishPreset),
+        _ => Some(Action::Open(next)),
     }
 }
 
@@ -349,6 +368,23 @@ impl App {
 mod tests {
     use super::*;
     use telei::capture::Display;
+
+    #[test]
+    fn use_publishes_only_a_complete_preset() {
+        assert!(matches!(
+            preset_action(Panel::Preview, None),
+            Some(Action::PublishPreset)
+        ));
+        assert!(matches!(
+            preset_action(Panel::Preview, Some(0)),
+            Some(Action::Open(Panel::Preview))
+        ));
+        assert!(matches!(
+            preset_action(Panel::Mixer, None),
+            Some(Action::Open(Panel::Mixer))
+        ));
+        assert!(preset_action(Panel::Source, None).is_none());
+    }
 
     #[test]
     fn first_run_then_reuse_edit_and_reselect_missing_source() {
@@ -372,6 +408,7 @@ mod tests {
         presets.open();
         assert!(!presets.visible);
         m.studio.res = 720;
+        m.studio.profile = 2;
         m.studio.tracks[1].on = true;
         m.studio.tracks[1].gain = 63;
         presets.remember(&mut m, &b);
@@ -392,6 +429,9 @@ mod tests {
         assert_eq!(lib.named.len(), 1);
         assert_eq!(lib.named[0].name, "Aula");
         assert!(lib.named[0].valid());
+        let mut old = serde_json::to_value(&lib.named[0]).unwrap();
+        old.as_object_mut().unwrap().remove("profile");
+        assert_eq!(serde_json::from_value::<Preset>(old).unwrap().profile, 0);
         assert_eq!(lib.last.unwrap().fps, 60);
         m.studio = Studio::default();
         m.studio.tracks.truncate(2);
@@ -405,6 +445,7 @@ mod tests {
             .into(),
         );
         assert_eq!(lib.named[0].apply(&mut m, &mut b), Panel::Preview);
+        assert_eq!(m.studio.profile, 2);
         assert_eq!((m.studio.source, m.studio.res, m.studio.fps), (1, 720, 30));
         assert!(m.studio.tracks[1].on);
         assert_eq!(m.studio.tracks[1].gain, 63);

@@ -140,6 +140,16 @@ impl Supabase {
         })
     }
 
+    pub(crate) fn realtime_url(&self) -> Result<Url> {
+        let mut url = self.project.join("realtime/v1/websocket")?;
+        url.set_scheme("wss")
+            .map_err(|_| anyhow::anyhow!("Supabase inválido"))?;
+        url.query_pairs_mut()
+            .append_pair("apikey", self.key.to_str()?)
+            .append_pair("vsn", "1.0.0");
+        Ok(url)
+    }
+
     fn health_request(&self) -> Result<Request> {
         self.get(self.project.join("/auth/v1/health")?)
     }

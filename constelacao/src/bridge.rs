@@ -289,6 +289,27 @@ impl Bridge {
         let mix = matches!(a, Action::Track(_) | Action::Gain(..));
         let role = self.session.as_ref().map(|s| s.role);
         match a {
+            Action::PublishPreset => {
+                if panel != Some(Panel::Source)
+                    || self.active()
+                    || m.live.is_some()
+                    || m.voice.is_none()
+                    || !m.connected()
+                {
+                    return;
+                }
+                // Validate the saved target through the same capture path as a
+                // manual preview, then publish without opening the preview UI.
+                self.preview(ctx, m);
+                if let Some(s) = self.session.as_mut()
+                    && s.live.publish()
+                {
+                    s.role = Role::Host;
+                    m.act(Action::Publish);
+                    m.notify("Transmissão iniciada no canal");
+                }
+                return;
+            }
             Action::Publish => {
                 if role == Some(Role::Preview)
                     && self.ready()

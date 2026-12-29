@@ -1,0 +1,161 @@
+use super::*;
+use crate::broadcaster::Broadcaster;
+
+fn session() -> Arc<Live> {
+    Live::new(&eframe::egui::Context::default(), vec![])
+}
+const SCREEN: Display = Display {
+    handle: 0,
+    x: 0,
+    y: 0,
+    w: 640,
+    h: 360,
+};
+
+async fn until(check: impl Fn() -> bool) -> Result<()> {
+    timeout(Duration::from_secs(8), async {
+        while !check() {
+            sleep(Duration::from_millis(15)).await
+        }
+    })
+    .await?;
+    Ok(())
+}
+async fn exercise(h: &Arc<Live>, g: &Arc<Live>) -> Result<()> {
+    until(|| {
+        matches!(*g.status.lock().unwrap(), Access::Allowed(_)) && h.main.video.receiver_count() > 0
+    })
+    .await?;
+
+    ensure!(h.room.lock().unwrap().controller().is_none());
+    let host = h.clone();
+    let samples = tokio::task::spawn_blocking(move || -> Result<()> {
+        let _media = Media::start()?;
+        let f = Format {
+            w: 640,
+            h: 360,
+            fps: 30,
+            mbps: 4,
+        };
+        let mut encoder = Broadcaster::new(&host, f);
+        let mut pixels = vec![0u8; 640 * 360 * 4];
+        for n in 0..24u32 {
+            for (j, v) in pixels.iter_mut().enumerate() {
+                *v = ((j / 11) as u32 + n) as u8;
+            }
+            encoder.sync(&host)?;
+            encoder.push(&host, &pixels, true)?;
+            for k in 0..6 {
+                let mut data = vec![0u8; 964];
+                data[..4].copy_from_slice(&(n * 6 + k).to_le_bytes());
+                let _ = host.sound.send(data.into());
+            }
+            std::thread::sleep(Duration::from_millis(32));
+        }
+        Ok(())
+    });
+    g.send(Command::Request);
+    until(|| h.room.lock().unwrap().peers.iter().any(|p| p.request)).await?;
+    let id = h
+        .room
+        .lock()
+        .unwrap()
+        .peers
+        .iter()
+        .find(|p| p.request)
+        .unwrap()
+        .id;
+    h.room.lock().unwrap().decide(
+        id,
+        Access::Allowed(Grant {
+            mouse: true,
+            keys: true,
+            epoch: 0,
+        }),
+    );
+    until(|| matches!(*g.status.lock().unwrap(),Access::Allowed(v) if v.mouse && v.keys)).await?;
+    let epoch = h
+        .room
+        .lock()
+        .unwrap()
+        .peers
+        .iter()
+        .find(|p| p.id == id)
+        .unwrap()
+        .rights()
+        .epoch;
+    h.room.lock().unwrap().device.simulate_local_input();
+    until(|| matches!(*g.status.lock().unwrap(),Access::Allowed(v) if v.mouse && v.keys && v.epoch!=epoch)).await?;
+    let epoch = h
+        .room
+        .lock()
+        .unwrap()
+        .peers
+        .iter()
+        .find(|p| p.id == id)
+        .unwrap()
+        .rights()
+        .epoch;
+    g.send(Command::Input(epoch, crate::control::Action::Reset));
+    ensure!(h.room.lock().unwrap().revoke());
+    until(|| matches!(*g.status.lock().unwrap(),Access::Allowed(v) if !v.any())).await?;
+    samples.await??;
+    until(|| g.frame.lock().unwrap().is_some() && g.audio.lock().unwrap().received()).await?;
+    ensure!(g.take_frame().unwrap().size == [640, 360]);
+    ensure!(g.link.lock().unwrap().contains("RTT"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn local_transport() -> Result<()> {
+    let (h, g) = (session(), session());
+    let (mut a, mut b) = (Wire::new(false).await?, Wire::new(false).await?);
+    let (host_key, guest_key) = (Identity::new(), Identity::new());
+    let i = host_key.invite()?;
+    let parsed = Invite::parse(&i.text()?["telei1-rtc1-".len()..])?;
+    let encrypted = guest_key.seal(i.host(), parsed, &b.local(true).await?)?;
+    ensure!(Identity::new().open(&encrypted, i).is_none());
+    let mut corrupted = encrypted.clone();
+    corrupted["data"] = serde_json::json!("AAAA");
+    ensure!(host_key.open(&corrupted, i).is_none());
+    let (from, offer) = host_key.open(&encrypted, i).context("offer")?;
+    a.pc.set_remote_description(offer).await?;
+    let answer = host_key.seal(from, i, &a.local(false).await?)?;
+    b.pc.set_remote_description(guest_key.open(&answer, i).context("answer")?.1)
+        .await?;
+    tokio::try_join!(a.ready(), b.ready())?;
+    let result = tokio::select! {
+        r=media::serve(&h,&mut a,Some(SCREEN),1,short(from))=>r.context("host"),
+        r=media::watch(&g,&mut b,"Teste".into())=>r.context("guest"),
+        r=exercise(&h,&g)=>r.context("exercise"),
+    };
+    h.end();
+    g.end();
+    a.pc.close().await?;
+    b.pc.close().await?;
+    result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "sinalização externa em canal efêmero e STUN, somente imagens sintéticas"]
+async fn realtime_stun() -> Result<()> {
+    let (h, g, other) = (session(), session(), session());
+    let join = |viewer: Arc<Live>, name: String| async {
+        until(|| !h.invite.lock().unwrap().is_empty()).await?;
+        let i = Invite::parse(&h.invite.lock().unwrap()["telei1-rtc1-".len()..])?;
+        guest(viewer, i, name).await
+    };
+    tokio::select! {
+        r=host(h.clone(),Some(SCREEN))=>r.context("Supabase host"),
+        r=join(g.clone(),"Teste".into())=>r.context("Supabase guest 1"),
+        r=join(other.clone(),"Segundo".into())=>r.context("Supabase guest 2"),
+        r=async{
+            timeout(Duration::from_secs(35),async{while h.main.video.receiver_count()<2{sleep(Duration::from_millis(50)).await}}).await?;
+            exercise(&h,&g).await?;
+            ensure!(other.take_frame().context("second viewer")?.size==[640,360]);
+            ensure!(other.audio.lock().unwrap().received());
+            ensure!(matches!(*other.status.lock().unwrap(),Access::Allowed(v) if !v.any()));
+            Ok::<_,anyhow::Error>(())
+        }=>r.context("exercise"),
+    }
+}

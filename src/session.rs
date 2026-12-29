@@ -136,9 +136,11 @@ pub struct Room {
     epoch: u64,
     view_only: bool,
     // Match the full endpoint ID, never the abbreviated code shown by the UI.
+    #[cfg(test)]
     endpoints: std::collections::HashMap<iroh::EndpointId, u64>,
 }
 impl Room {
+    #[cfg(test)]
     pub(crate) fn admit_request(&mut self, endpoint: iroh::EndpointId, peer: Peer) -> Result<()> {
         // A half-open connection might still occupy a slot after a network change.
         if let Some(&old) = self.endpoints.get(&endpoint) {
@@ -192,6 +194,7 @@ impl Room {
             self.device.release();
         }
         self.peers.retain(|p| p.id != id);
+        #[cfg(test)]
         self.endpoints.retain(|_, v| *v != id);
     }
     /// The controller's network went silent. Never leave a key held down.
@@ -318,6 +321,7 @@ impl Live {
         let mut room = self.room.lock().unwrap();
         room.revoke();
         room.peers.clear();
+        #[cfg(test)]
         room.endpoints.clear();
         self.ctx.request_repaint();
     }
@@ -388,7 +392,7 @@ impl Live {
     /// Promote the existing preview. The capture item stays on its original
     /// Windows worker and is released there before COM shuts down.
     pub fn publish(self: &Arc<Self>) -> bool {
-        let Some((monitor, format)) = self.pending.lock().unwrap().take() else {
+        let Some((monitor, _format)) = self.pending.lock().unwrap().take() else {
             return false;
         };
         if self.done() {
@@ -397,7 +401,10 @@ impl Live {
         self.published.store(true, Release);
         let l = self.clone();
         spawn_media(move || audio::mixer(l));
-        net::run(self.clone(), net::Role::Host(monitor, format));
+        #[cfg(not(test))]
+        net::rtc::start(self.clone(), net::rtc::Role::Host(monitor));
+        #[cfg(test)]
+        net::run(self.clone(), net::Role::Host(monitor, _format));
         if monitor.is_some() {
             let l = self.clone();
             spawn_media(move || {
@@ -412,10 +419,23 @@ impl Live {
         true
     }
     pub fn join(ctx: &egui::Context, ticket: &str, name: String) -> Result<Arc<Self>> {
-        let ticket = net::Ticket::read(ticket)?;
-        let live = Self::new(ctx, vec![]);
-        net::run(live.clone(), net::Role::Guest(ticket, name));
-        Ok(live)
+        if let Some(code) = ticket.strip_prefix("telei1-rtc1-") {
+            let live = Self::new(ctx, vec![]);
+            net::rtc::start(
+                live.clone(),
+                net::rtc::Role::Guest(net::rtc::Invite::parse(code)?, name),
+            );
+            return Ok(live);
+        }
+        #[cfg(test)]
+        {
+            let ticket = net::Ticket::read(ticket)?;
+            let live = Self::new(ctx, vec![]);
+            net::run(live.clone(), net::Role::Guest(ticket, name));
+            Ok(live)
+        }
+        #[cfg(not(test))]
+        anyhow::bail!("Convite incompatível. Atualize o Telei nos dois computadores.")
     }
 }
 // One encoder per source. A short feedback interval bounds the time spent
