@@ -104,6 +104,7 @@ fn measure(f: Format, count: usize, seconds: u64) -> anyhow::Result<()> {
     let mut warm_count = vec![0usize; count];
     let mut last_id = vec![0usize; count];
     let mut warm_latency = Vec::new();
+    let encoding = crate::diagnostics::Timing::default();
 
     let mut received = vec![0; count];
     let mut bytes = 0usize;
@@ -199,7 +200,10 @@ fn measure(f: Format, count: usize, seconds: u64) -> anyhow::Result<()> {
                         .refresh
                         .swap(false, std::sync::atomic::Ordering::AcqRel)
                     || last_key.elapsed() >= Duration::from_secs(4);
-                for data in enc.compress(&pixels, force)? {
+                let start_encode = Instant::now();
+                let batch = enc.compress(&pixels, force)?;
+                encoding.record(start_encode.elapsed());
+                for data in batch {
                     if codec::is_idr(&data) {
                         last_key = Instant::now();
                     }
@@ -246,6 +250,9 @@ fn measure(f: Format, count: usize, seconds: u64) -> anyhow::Result<()> {
     );
     eprintln!("Target {} Mbps", rate.target);
     eprintln!("Encoder: {}", if enc.using_gpu() { "GPU" } else { "CPU" });
+    if let Some((median, p95)) = encoding.summary() {
+        eprintln!("Codificação recente: p50 {median:.1} ms, p95 {p95:.1} ms");
+    }
     if samples > 0 {
         let psnr = 10.0 * (65025. * samples as f64 / squared_error.max(1) as f64).log10();
         eprintln!("PSNR RGB (amostra): {psnr:.2} dB");
@@ -280,9 +287,17 @@ fn viewer_capacity_and_latency() -> anyhow::Result<()> {
     if let Ok(duration) = std::env::var("TELEI_CARGA_SEGUNDOS") {
         let seconds = duration.parse::<u64>()?;
         anyhow::ensure!((1..=3600).contains(&seconds));
+        let viewers = std::env::var("TELEI_VIEWERS")
+            .ok()
+            .map(|s| s.parse::<usize>())
+            .transpose()?;
+        anyhow::ensure!(matches!(viewers, None | Some(1 | 3 | 6)));
         for (w, h, fps, mbps) in [(1280, 720, 30, 4), (1920, 1080, 60, 12)] {
             for count in [1, 3, 6] {
-                if std::env::var_os("TELEI_FOCO_60").is_some() && (fps != 60 || count == 3) {
+                if viewers.is_some_and(|n| count != n)
+                    || (std::env::var_os("TELEI_FOCO_60").is_some()
+                        && (fps != 60 || (viewers.is_none() && count == 3)))
+                {
                     continue;
                 }
                 let mbps = if fps == 60 && std::env::var_os("TELEI_CENA").is_some() {

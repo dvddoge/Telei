@@ -142,6 +142,10 @@ fn sample(size: u32, bytes: Option<&[u8]>) -> Result<IMFSample> {
 
 impl Codec {
     pub fn new(f: Format, encode: bool) -> Result<Self> {
+        Self::software(f, encode, f.mbps.saturating_mul(1_000_000))
+    }
+
+    pub(crate) fn software(f: Format, encode: bool, bps: u32) -> Result<Self> {
         f.validate()?;
         unsafe {
             let class = if encode {
@@ -150,7 +154,7 @@ impl Codec {
                 CLSID_MSH264DecoderMFT
             };
             let mft: IMFTransform = CoCreateInstance(&class, None, CLSCTX_INPROC_SERVER)?;
-            Self::configure(f, Kind::H264, encode, mft, None)
+            Self::configure_at(f, Kind::H264, encode, mft, None, bps)
         }
     }
 
@@ -160,6 +164,17 @@ impl Codec {
         encode: bool,
         mft: IMFTransform,
         hardware: Option<Hardware>,
+    ) -> Result<Self> {
+        Self::configure_at(f, kind, encode, mft, hardware, f.mbps * 1_000_000)
+    }
+
+    fn configure_at(
+        f: Format,
+        kind: Kind,
+        encode: bool,
+        mft: IMFTransform,
+        hardware: Option<Hardware>,
+        bps: u32,
     ) -> Result<Self> {
         unsafe {
             let mut this = Self {
@@ -208,7 +223,7 @@ impl Codec {
                 this.set(CODECAPI_AVEncCommonLowLatency, true.into());
                 this.set(CODECAPI_AVEncMPVGOPSize, (f.fps * 4).into());
                 this.set(CODECAPI_AVEncMPVDefaultBPictureCount, 0u32.into());
-                compressed.SetUINT32(&MF_MT_AVG_BITRATE, f.mbps * 1_000_000)?;
+                compressed.SetUINT32(&MF_MT_AVG_BITRATE, bps)?;
                 match kind {
                     Kind::H264 => compressed.SetUINT32(&MF_MT_MPEG2_PROFILE, 77)?,
                     Kind::Av1 => compressed

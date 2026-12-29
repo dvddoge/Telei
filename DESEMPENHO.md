@@ -1,5 +1,23 @@
 # Desempenho e recuperação
 
+## Prévia e envio em conexão limitada — 29/12/2026
+
+Na Radeon RX 580 2048SP, o teste de janela sintética em 1080p60 com um espectador local mediu 9,2 FPS de prévia antes do ajuste e 29,8 FPS depois. O espectador recebeu 43,3 e 51,7 quadros distintos por segundo, respectivamente. Uma execução por versão, sem áudio. A prévia conta quadros produzidos para a interface. A variação no receptor também depende da carga da máquina. Na última execução, as medianas de captura e codificação foram 3,38 e 15,51 ms.
+
+O teste sintético com limite de 400 kb/s usa o transmissor com duas qualidades. Antes da adaptação, o observador ficou sem novos quadros entre os segundos 4 e 12. A versão final sustentou 10 FPS em 320 × 180 nesse intervalo e voltou a 1080p no segundo 42,8, após liberar a banda no segundo 12. O simulador também foi corrigido para cancelar a fila de bytes de escritas interrompidas. O ensaio não reproduz o RTT de 2.000 ms observado via relay nem mede a banda real disponível entre os PCs.
+
+Para repetir em uma sessão nova do PowerShell, execute na raiz e feche a sessão ao terminar. O primeiro teste captura somente sua própria janela de teste. O segundo usa imagens geradas em memória.
+
+```powershell
+$env:TELEI_VIEWERS = '1'
+cargo test --release --locked --lib tests::motion::moving_window -- --ignored --exact --nocapture
+$env:TELEI_TEST_RELAY_KBPS = '400'
+$env:TELEI_TEST_RELAY_SECONDS = '12'
+cargo test --release --locked --lib tests::recovery::constrained_relay_keeps_moving -- --ignored --exact --nocapture
+```
+
+Pendência na mesma máquina — o teste `gpu_scaling_matches_the_cpu_picture` mediu 26,6 dB ao ajustar 900 × 1300 para 1280 × 720, abaixo do mínimo de 28 dB. O compartilhamento de monitor 1920 × 1080 em resolução nativa dispensa esse redimensionamento.
+
 ## Como reproduzir
 
 Na raiz, execute em Windows x64 com as ferramentas de compilação do projeto.

@@ -8,8 +8,13 @@ publish = false
 
 [features]
 qa = []
+diagnostico-rede = ["iroh/unstable-net-report"]
 # Disable relays and audio playback in downstream integration tests.
 local-test = []
+
+[[example]]
+name = "rede"
+required-features = ["diagnostico-rede"]
 
 [dependencies]
 serde_json = "1"

@@ -269,6 +269,8 @@ impl Broadcaster {
 fn run_light(l: &Live, slot: &Slot, (w, h): (u32, u32), format: Format) -> Result<()> {
     let _media = Media::start()?;
     let mut stream = Stream::new(format);
+    let mut rescue_since: Option<Instant> = None;
+    let mut stats_since = Instant::now();
     let (mut pixels, mut small) = (Vec::new(), Vec::new());
     loop {
         let fresh = {
@@ -287,12 +289,50 @@ fn run_light(l: &Live, slot: &Slot, (w, h): (u32, u32), format: Format) -> Resul
             }
             fresh
         };
-        if !stream.sync(l, &l.light).context("Segunda qualidade")? {
+        if l.light.video.receiver_count() == 0 {
+            continue;
+        }
+        // The normal controller works in whole Mb/s. At its floor use a
+        // smaller independent H.264 stream, never drop predicted packets.
+        if l.light
+            .rate_hint
+            .compare_exchange(1, u32::MAX, AcqRel, Relaxed)
+            .is_ok()
+        {
+            if rescue_since.is_none() {
+                let short = format.w.min(format.h);
+                let scaled = |v: u32| (v * short.min(180) / short) & !1;
+                let small = Format {
+                    w: scaled(format.w),
+                    h: scaled(format.h),
+                    fps: 30,
+                    mbps: 1,
+                };
+                stream = Stream::new(small);
+                // Keep the negotiated 30 Hz time base but submit fewer frames
+                // to leave room for QUIC and audio on a saturated relay.
+                stream.encoder = Some(Codec::software(small, true, 300_000)?);
+                l.light.refresh.store(true, Release);
+            }
+            rescue_since = Some(Instant::now());
+        }
+        if rescue_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(12)) {
+            stream = Stream::new(format);
+            rescue_since = None;
+            l.light.rate_hint.fetch_min(1, Relaxed);
+            l.light.refresh.store(true, Release);
+        }
+        if rescue_since.is_some() {
+            if stream.encoder.is_some() && stream.last_sent.elapsed() < Duration::from_millis(78) {
+                continue;
+            }
+        } else if !stream.sync(l, &l.light).context("Segunda qualidade")? {
             continue;
         }
         if !fresh {
             continue;
         }
+        let format = stream.format;
         let picture = if (w, h) == (format.w, format.h) {
             &pixels
         } else {
@@ -302,6 +342,22 @@ fn run_light(l: &Live, slot: &Slot, (w, h): (u32, u32), format: Format) -> Resul
             &small
         };
         stream.push(&l.light, picture, &l.diagnostics.encode_light)?;
+        if stats_since.elapsed() >= Duration::from_secs(1) {
+            let seconds = stats_since.elapsed().as_secs_f32();
+            if l.main.video.receiver_count() == 0 {
+                *l.stats.lock().unwrap() = format!(
+                    "{}p leve · {:.0} fps · {:.2} Mb/s · {} {}",
+                    format.h,
+                    stream.frames as f32 / seconds,
+                    stream.bytes as f32 * 8e-6 / seconds,
+                    stream.kind().name(),
+                    if stream.using_gpu() { "GPU" } else { "CPU" }
+                );
+            }
+            stream.frames = 0;
+            stream.bytes = 0;
+            stats_since = Instant::now();
+        }
     }
 }
 

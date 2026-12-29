@@ -145,7 +145,11 @@ pub(super) async fn send_video(c: &Connection, l: &Live, v: &Viewer) -> Result<(
             .receiver_count()
             .saturating_sub(usize::from(!light))
     };
-    let start_light = offered() && path.relay && company(true) > 0;
+    let distant = path.relay && path.rtt() >= pacing::SEVERE_RELAY_RTT;
+    let start_light = offered() && path.relay && (company(true) > 0 || distant);
+    if start_light && distant {
+        l.light.rate_hint.fetch_min(1, Relaxed);
+    }
     let mut ladder = Ladder::new(start_light, Instant::now());
     let pick = |light: bool| if light { &l.light } else { &l.main };
     if company(true) == 0 || (path.relay && !start_light) {
@@ -265,7 +269,7 @@ pub(super) async fn send_video(c: &Connection, l: &Live, v: &Viewer) -> Result<(
             v.behind.store(0, Relaxed);
         } else if !ladder.light && v.behind.load(Relaxed) >= 3 && offered() {
             v.behind.store(0, Relaxed);
-            congested = Some(floor);
+            congested = Some(congested.map_or(floor, |rate| rate.min(floor)));
         }
         if next.is_some() {
             continue;
@@ -286,7 +290,12 @@ pub(super) async fn send_video(c: &Connection, l: &Live, v: &Viewer) -> Result<(
                 seat.layer.rate_hint.fetch_min(rate.max(1), Relaxed);
                 seat.layer.congested.store(true, Relaxed);
             }
-            Step::Light => next = Some(Seat::new(&l.light, v)),
+            Step::Light => {
+                if let Some(rate) = congested {
+                    l.light.rate_hint.fetch_min(rate, Relaxed);
+                }
+                next = Some(Seat::new(&l.light, v));
+            }
             Step::Full => {
                 if company(true) == 0 {
                     // Nobody else depends on it. Climb instead of jumping.

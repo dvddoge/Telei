@@ -176,6 +176,10 @@ fn moving_window() -> anyhow::Result<()> {
     for g in &guests {
         g.frame.lock().unwrap().take();
     }
+    let preview_start = host
+        .diagnostics
+        .shown
+        .load(std::sync::atomic::Ordering::Relaxed);
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(6) {
         for (i, g) in guests.iter().enumerate() {
@@ -196,6 +200,17 @@ fn moving_window() -> anyhow::Result<()> {
         thread::sleep(Duration::from_millis(1));
     }
     let elapsed = started.elapsed().as_secs_f64();
+    let preview = host
+        .diagnostics
+        .shown
+        .load(std::sync::atomic::Ordering::Relaxed)
+        - preview_start;
+    eprintln!(
+        "Prévia {:.1} fps | captura p50/p95 {:?} ms | codificação p50/p95 {:?} ms",
+        preview as f64 / elapsed,
+        host.diagnostics.capture.summary(),
+        host.diagnostics.encode.summary()
+    );
     let fps: Vec<_> = frames.iter().map(|&n| n as f64 / elapsed).collect();
     eprintln!(
         "WGC {h}p: {} | FPS distintos {fps:.1?}",
@@ -209,5 +224,6 @@ fn moving_window() -> anyhow::Result<()> {
     child.stdin.take();
     assert!(child.wait()?.success());
     assert!(fps.iter().all(|&f| f >= 30.));
+    assert!(preview as f64 / elapsed >= 20., "Prévia abaixo de 20 FPS");
     Ok(())
 }

@@ -24,6 +24,69 @@ const LIGHT: Format = Format {
 };
 const TICK: Duration = Duration::from_millis(33);
 
+// Run alone: the test shaper is configured per process, not per connection.
+#[test]
+#[ignore = "Set TELEI_TEST_RELAY_KBPS=400 and TELEI_TEST_RELAY_SECONDS=12"]
+fn constrained_relay_keeps_moving() -> anyhow::Result<()> {
+    assert_eq!(std::env::var("TELEI_TEST_RELAY_KBPS").as_deref(), Ok("400"));
+    assert_eq!(
+        std::env::var("TELEI_TEST_RELAY_SECONDS").as_deref(),
+        Ok("12")
+    );
+    let _media = Media::start()?;
+    let f = Format {
+        w: 1920,
+        h: 1080,
+        fps: 60,
+        mbps: 18,
+    };
+    let (host, guests) = room(f, 1)?;
+    let guest = &guests[0];
+    host.main.rate_hint.store(4, Relaxed);
+    let mut out = Broadcaster::new(&host, f);
+    let mut image = vec![0u8; (f.w * f.h * 4) as usize];
+    let start = Instant::now();
+    let mut tick = start;
+    let mut shown = 0;
+    let mut n = 0usize;
+    let mut recovered = false;
+    while start.elapsed() < Duration::from_secs(56) {
+        n += 1;
+        for (y, row) in image.chunks_exact_mut(f.w as usize * 4).enumerate() {
+            for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let shift = x + n * 7;
+                let v = (shift / 3 + y / 4 + (shift / 41 + y / 37) % 2 * 92) as u8;
+                *pixel = [v, v / 2, 255 - v, 255];
+            }
+        }
+        out.sync(&host)?;
+        out.push(&host, &image, true)?;
+        if let Some(frame) = guest.take_frame() {
+            match start.elapsed().as_secs() {
+                4..=11 => shown += 1,
+                12.. if frame.size[1] == 1080 => {
+                    recovered = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        tick = (tick + Duration::from_micros(16667)).max(Instant::now());
+        thread::sleep(tick.saturating_duration_since(Instant::now()));
+    }
+    eprintln!(
+        "400 kb/s: {:.1} fps após aquecimento. Voltou a 1080p: {recovered} em {:.1}s de teste",
+        shown as f32 / 8.,
+        start.elapsed().as_secs_f32()
+    );
+    let connected = !guest.done();
+    host.end();
+    guest.end();
+    assert!(connected && shown >= 8 * 8, "{shown} frames em 8 segundos");
+    assert!(recovered);
+    Ok(())
+}
+
 struct Source {
     encoder: Codec,
     format: Format,

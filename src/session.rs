@@ -504,7 +504,8 @@ fn produce(l: &Arc<Live>, screen: Target, f: Format) -> Result<()> {
     let (w, h) = (f.w, f.h);
     let mut last = Instant::now();
     let mut refreshed = false;
-    let mut last_view = last - Duration::from_secs(1);
+    let mut next_view = last;
+    let preview_period = Duration::from_secs(1) / 30;
     let mut stats = last;
     let period = Duration::from_secs_f64(1. / f.fps as f64);
     let mut due = Instant::now();
@@ -541,17 +542,28 @@ fn produce(l: &Arc<Live>, screen: Target, f: Format) -> Result<()> {
             "Sem novos quadros da fonte"
         );
         if !frame.is_empty() && (new || (watching && out.due(l))) {
-            if last_view.elapsed() >= Duration::from_millis(if preview { 33 } else { 100 }) {
-                let step = (w / 680).max(1) as usize;
-                let (pw, ph) = (w as usize / step, h as usize / step);
-                let mut rgba = Vec::with_capacity(pw * ph * 4);
-                for row in frame.chunks_exact(w as usize * 4).step_by(step).take(ph) {
-                    for p in row.as_chunks::<4>().0.iter().step_by(step).take(pw) {
-                        rgba.extend([p[2], p[1], p[0], 255]);
-                    }
+            let now = Instant::now();
+            if now >= next_view {
+                // Keep the preview on a separate 30 Hz clock. Rounding each
+                // interval up to a capture boundary loses frames at 60 Hz.
+                next_view += preview_period;
+                if next_view <= now {
+                    next_view = now + preview_period;
                 }
-                l.show(pw as u32, ph as u32, &rgba);
-                last_view = Instant::now();
+                let step = w.div_ceil(680) as usize;
+                let (pw, ph) = (w as usize / step, h as usize / step);
+                let mut pixels = Vec::with_capacity(pw * ph);
+                for row in frame.chunks_exact(w as usize * 4).step_by(step).take(ph) {
+                    pixels.extend(
+                        row.as_chunks::<4>()
+                            .0
+                            .iter()
+                            .step_by(step)
+                            .take(pw)
+                            .map(|p| egui::Color32::from_rgb(p[2], p[1], p[0])),
+                    );
+                }
+                l.present(Arc::new(egui::ColorImage::new([pw, ph], pixels)));
             }
             if watching {
                 out.push(l, &frame, new)?;
@@ -560,18 +572,18 @@ fn produce(l: &Arc<Live>, screen: Target, f: Format) -> Result<()> {
         if stats.elapsed() >= Duration::from_secs(1) {
             screen.check()?;
             let seconds = stats.elapsed().as_secs_f32();
-            *l.stats.lock().unwrap() = if watching {
-                format!(
+            if watching && l.main.video.receiver_count() > 0 {
+                *l.stats.lock().unwrap() = format!(
                     "{:.0} fps   ·   {:.1} Mb/s   ·   alvo {} Mb/s   ·   {} {}",
                     out.main.frames as f32 / seconds,
                     out.main.bytes as f32 * 8e-6 / seconds,
                     out.main.rate.target,
                     out.main.kind().name(),
                     if out.main.using_gpu() { "GPU" } else { "CPU" }
-                )
-            } else {
-                String::new()
-            };
+                );
+            } else if !watching {
+                l.stats.lock().unwrap().clear();
+            }
             out.main.frames = 0;
             out.main.bytes = 0;
             stats = Instant::now();

@@ -138,11 +138,44 @@ fn quality(c: &Connection) -> String {
         .map(|p| {
             format!(
                 "{} · {} ms RTT",
-                if p.is_ip() { "Direta" } else { "Relay" },
+                match p.remote_addr() {
+                    TransportAddr::Ip(a) if a.is_ipv6() => "Direta IPv6",
+                    TransportAddr::Ip(_) => "Direta IPv4",
+                    _ => "Relay",
+                },
                 p.rtt().as_millis()
             )
         })
         .unwrap_or_else(|| "Negociando rota…".into())
+}
+
+// Iroh negotiates additional paths on the authenticated connection. Avoid
+// filling the initial relay with a large keyframe while UDP is being probed.
+async fn prefer_direct(c: &Connection) {
+    let mut paths = c.paths_stream();
+    let _ = timeout(
+        Duration::from_secs(2),
+        paths.wait_any(|p| p.is_ip() && p.is_selected()),
+    )
+    .await;
+}
+
+fn host_route(room: &Room, online: bool) -> String {
+    match room.peers.as_slice() {
+        [] if online => "Internet".into(),
+        [] => "Rede local".into(),
+        [peer] => peer.link.clone(),
+        peers => {
+            let ready = peers.iter().filter(|p| !p.report.codec.is_empty());
+            let direct = ready.clone().filter(|p| !p.report.relay).count();
+            let relay = ready.filter(|p| p.report.relay).count();
+            if direct + relay < peers.len() {
+                "Negociando rotas…".into()
+            } else {
+                format!("Direta: {direct} · Relay: {relay}")
+            }
+        }
+    }
 }
 async fn write<T: Serialize>(s: &mut SendStream, msg: &T) -> Result<()> {
     let mut data = vec![0, 0];
@@ -204,7 +237,8 @@ async fn host(ep: &Endpoint, l: Arc<Live>, display: Option<Display>, f: Format) 
                     let mut addr=EndpointAddr::from_parts(ep.id(),addrs);
                     if addr.addrs.is_empty(){addr=a;}
                     if !addr.addrs.is_empty(){*l.invite.lock().unwrap()=Ticket{addr,secret}.text()?;}
-                    *l.link.lock().unwrap()=if online{"Internet".into()}else{"Rede local".into()};
+                    let route = host_route(&l.room.lock().unwrap(), online);
+                    *l.link.lock().unwrap() = route;
                 }
             }
             inc=ep.accept()=>{
@@ -334,15 +368,22 @@ async fn serve(
         r = monitor => r,
         r = viewer::send_audio(c, l, &v) => r,
         r = viewer::guard_input(c, l, id) => r,
-        r = viewer::send_video(c, l, &v) => r,
+        r = async {
+            prefer_direct(c).await;
+            viewer::send_video(c, l, &v).await
+        } => r,
     }
 }
 
 async fn guest(ep: &Endpoint, l: Arc<Live>, t: Ticket, name: String) -> Result<()> {
     *l.fingerprint.lock().unwrap() = fingerprint(ep.id());
-    let av1 = tokio::task::spawn_blocking(codec::can_decode_av1)
-        .await
-        .unwrap_or(false);
+    // The viewer initiates NAT traversal. Give address discovery a bounded
+    // head start in parallel with codec detection. LAN-only invites never wait.
+    let probe = tokio::task::spawn_blocking(codec::can_decode_av1);
+    if t.addr.relay_urls().next().is_some() && !crate::LOCAL_TEST {
+        let _ = timeout(Duration::from_millis(1200), ep.online()).await;
+    }
+    let av1 = probe.await.unwrap_or(false);
     let features = caps::LAYERS | caps::OPUS | if av1 { caps::AV1 } else { 0 };
     let mut playing = false;
     const RETRIES: usize = 3;
@@ -641,4 +682,30 @@ fn invalid_ticket() {
     for t in ["", "telei1-", "telei1-a", "https://example.com"] {
         assert!(Ticket::read(t).is_err());
     }
+}
+
+#[tokio::test]
+async fn local_video_selects_direct_in_both_directions() -> Result<()> {
+    let a = endpoint(true).await?;
+    let b = endpoint(true).await?;
+    for (sender, viewer) in [(&a, &b), (&b, &a)] {
+        let (tx, rx) = timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                async { Ok::<_, anyhow::Error>(sender.accept().await.context("closed")?.await?) },
+                async { Ok::<_, anyhow::Error>(viewer.connect(sender.addr(), ALPN).await?) },
+            )
+        })
+        .await??;
+        timeout(Duration::from_millis(500), prefer_direct(&tx)).await?;
+        for connection in [&tx, &rx] {
+            let label = quality(connection);
+            assert!(label.starts_with("Direta IPv"), "{label}");
+            assert!(!label.contains("127.0.0.1") && !label.contains("::1"));
+        }
+        tx.close(0u32.into(), b"done");
+        timeout(Duration::from_secs(3), rx.closed()).await?;
+    }
+    a.close().await;
+    b.close().await;
+    Ok(())
 }
