@@ -165,14 +165,37 @@ fn button(id: u8, down: bool) -> bool {
     };
     mouse(flags, 0)
 }
-fn move_to(d: Display, x: u16, y: u16) -> bool {
-    let project = |v: u16, n: u32| (v as u64 * (n - 1) as u64 / 65535) as i32;
-    let point = POINT {
+fn display_point(d: Display, x: u16, y: u16) -> POINT {
+    let project = |v: u16, n: u32| ((v as u64 * (n - 1) as u64 + 32767) / 65535) as i32;
+    POINT {
         x: d.x + project(x, d.w),
         y: d.y + project(y, d.h),
+    }
+}
+
+#[test]
+fn remote_mouse_reaches_secondary_monitor_edges() {
+    let d = Display {
+        handle: 0,
+        x: -2560,
+        y: -100,
+        w: 2560,
+        h: 1440,
     };
+    for (x, px) in [(0, -2560), (32768, -1280), (u16::MAX, -1)] {
+        for (y, py) in [(0, -100), (32768, 620), (u16::MAX, 1339)] {
+            let p = display_point(d, x, y);
+            assert_eq!((p.x, p.y), (px, py));
+        }
+    }
+}
+
+fn move_to(d: Display, x: u16, y: u16, hover_only: bool) -> bool {
+    let point = display_point(d, x, y);
     unsafe {
-        if own_window(WindowFromPoint(point)) {
+        // Telei may cover most of the monitor while excluded from capture.
+        // Only an unpressed pointer may cross it, never clicks or drags.
+        if !hover_only && own_window(WindowFromPoint(point)) {
             return false;
         }
         SetCursorPos(point.x, point.y).is_ok()
@@ -221,15 +244,16 @@ impl Device {
         match action {
             Action::Reset => self.release(),
             Action::Move(x, y) => {
-                move_to(screen, x, y);
+                move_to(screen, x, y, self.buttons.is_empty());
             }
             Action::Button(b, down, x, y) => {
                 if down {
-                    if move_to(screen, x, y) && !self.buttons.contains(&b) && button(b, true) {
+                    if move_to(screen, x, y, false) && !self.buttons.contains(&b) && button(b, true)
+                    {
                         self.buttons.insert(b);
                     }
                 } else if self.buttons.remove(&b) {
-                    move_to(screen, x, y);
+                    move_to(screen, x, y, false);
                     button(b, false);
                 }
             }
