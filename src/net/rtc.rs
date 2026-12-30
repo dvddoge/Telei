@@ -14,6 +14,9 @@ use webrtc::{
     },
 };
 mod media;
+mod trace;
+use trace::Trace;
+pub use trace::start_log;
 mod signal;
 #[cfg(test)]
 mod tests;
@@ -86,6 +89,7 @@ pub(crate) fn start(l: Arc<Live>, role: Role) {
 }
 
 struct Wire {
+    trace: Trace,
     pc: Pc,
     ctrl: Arc<Dc>,
     video: Arc<Dc>,
@@ -125,7 +129,7 @@ async fn channel(
     Ok((dc, rx))
 }
 impl Wire {
-    async fn new(stun: bool) -> Result<Self> {
+    async fn new(stun: bool, trace: Trace) -> Result<Self> {
         let mut settings = SettingEngine::default();
         settings.set_include_loopback_candidate(!stun);
         let api = APIBuilder::new().with_setting_engine(settings).build();
@@ -145,10 +149,12 @@ impl Wire {
                 ..Default::default()
             })
             .await?;
+        trace.observe(&pc);
         let (ctrl, control) = channel(&pc, 0, "control", 256).await?;
         let (video, frames) = channel(&pc, 1, "screen", 64).await?;
         let (audio, sound) = channel(&pc, 2, "audio", 16).await?;
         Ok(Self {
+            trace,
             pc,
             ctrl,
             video,
@@ -166,8 +172,14 @@ impl Wire {
         };
         let mut done = self.pc.gathering_complete_promise().await;
         self.pc.set_local_description(d).await?;
-        let _ = timeout(Duration::from_secs(6), done.recv()).await;
+        let gathered = timeout(Duration::from_secs(6), done.recv()).await;
+        self.trace.event(if gathered.is_ok() {
+            "coleta=concluida"
+        } else {
+            "coleta=timeout"
+        });
         let d = self.pc.local_description().await.context(DIRECT)?;
+        self.trace.candidates("local", &d);
         ensure!(
             d.sdp.contains("a=candidate:"),
             "Nenhuma interface de rede disponível para WebRTC."
@@ -175,7 +187,7 @@ impl Wire {
         Ok(d)
     }
     async fn ready(&self) -> Result<()> {
-        timeout(JOIN, async {
+        let outcome = timeout(JOIN, async {
             while [&self.ctrl, &self.video, &self.audio]
                 .iter()
                 .any(|d| d.ready_state() != RTCDataChannelState::Open)
@@ -189,7 +201,17 @@ impl Wire {
             Ok::<_, anyhow::Error>(())
         })
         .await
-        .context(DIRECT)?
+        .context(DIRECT)
+        .and_then(|r| r);
+        self.trace.event(if outcome.is_ok() {
+            "canais=abertos"
+        } else if matches!(self.pc.connection_state(), State::Closed | State::Failed) {
+            "canais=falha"
+        } else {
+            "canais=timeout"
+        });
+        self.trace.snapshot(self).await;
+        outcome
     }
 }
 
@@ -205,17 +227,18 @@ async fn connect(i: Invite) -> Result<Signal> {
 async fn host(l: Arc<Live>, display: Option<Display>) -> Result<()> {
     let key = Arc::new(Identity::new());
     let i = key.invite()?;
-    let mut signal = connect(i).await?;
+    let host_trace = Trace::new("sala", 1);
+    let mut signal = host_trace.step("supabase", connect(i).await)?;
     *l.invite.lock().unwrap() = i.text()?;
     *l.fingerprint.lock().unwrap() = short(key.id());
     let mut beat = tokio::time::interval(Duration::from_secs(20));
     let mut status = tokio::time::interval(Duration::from_millis(500));
     let mut jobs = tokio::task::JoinSet::new();
     let mut seen = std::collections::HashSet::new();
-    let (tx, mut rx) = mpsc::channel(8);
+    let (tx, mut rx) = mpsc::channel::<(Trace, serde_json::Value)>(8);
     loop {
         tokio::select! {
-            _=beat.tick()=>signal.heartbeat().await?,
+            _=beat.tick()=>signal.heartbeat().await.inspect_err(|_|host_trace.event("heartbeat=falha"))?,
             _=status.tick()=>{
                 let room=l.room.lock().unwrap();
                 *l.link.lock().unwrap()=match room.peers.as_slice(){
@@ -224,22 +247,25 @@ async fn host(l: Arc<Live>, display: Option<Display>) -> Result<()> {
                     peers=>format!("WebRTC · {} diretas",peers.len())
                 };
             }
-            Some(v)=rx.recv()=>signal.broadcast(v).await?,
+            Some((trace,v))=rx.recv()=>trace.step("resposta_enviada",signal.broadcast(v).await)?,
             Some(_)=jobs.join_next(),if !jobs.is_empty()=>(),
             msg=signal.next(&key,i)=>{
-                let (from,offer)=msg?;
-                if jobs.len()>=8 || seen.len()>=4096 || !seen.insert(from){continue}
+                let (from,offer)=host_trace.step("oferta_recebida",msg)?;
+                if jobs.len()>=8 || seen.len()>=4096 || !seen.insert(from){host_trace.event("oferta_ignorada=limite_ou_repeticao");continue}
                 let id=seen.len() as u64;
                 let (key,tx,l)=(key.clone(),tx.clone(),l.clone());
                 jobs.spawn(async move{
-                    let mut wire=Wire::new(!cfg!(feature="local-test")).await?;
+                    let trace=Trace::new("transmissor",id);
+                    trace.candidates("remoto",&offer);
+                    let mut wire=trace.step("criar_peer",Wire::new(!cfg!(feature="local-test"),trace).await)?;
                     let result=async{
-                        wire.pc.set_remote_description(offer).await?;
-                        let answer=wire.local(false).await?;
-                        tx.send(key.seal(from,i,&answer)?).await?;
+                        trace.step("aceitar_oferta",wire.pc.set_remote_description(offer).await)?;
+                        let answer=trace.step("criar_resposta",wire.local(false).await)?;
+                        tx.send((trace,key.seal(from,i,&answer)?)).await?;
                         wire.ready().await?;
                         media::serve(&l,&mut wire,display,id,short(from)).await
                     }.await;
+                    trace.event(if result.is_err() {"fim=falha"} else {"fim=normal"});
                     l.room.lock().unwrap().remove(id);
                     let _=wire.pc.close().await;
                     result
@@ -250,34 +276,52 @@ async fn host(l: Arc<Live>, display: Option<Display>) -> Result<()> {
 }
 async fn guest(l: Arc<Live>, i: Invite, name: String) -> Result<()> {
     // Retry only negotiation. Never reconnect an established control session.
-    let mut wire = match negotiate(&l, i).await {
+    let mut wire = match negotiate(&l, i, 1).await {
         Ok(wire) => wire,
         Err(_) if !l.done() => {
             *l.link.lock().unwrap() = "WebRTC · tentando outra rota direta…".into();
             sleep(Duration::from_millis(500)).await;
-            negotiate(&l, i).await?
+            negotiate(&l, i, 2).await?
         }
         Err(e) => return Err(e),
     };
     let result = media::watch(&l, &mut wire, name).await;
+    wire.trace.event(if result.is_err() {
+        "midia=falha"
+    } else {
+        "fim=normal"
+    });
     let _ = wire.pc.close().await;
     result
 }
 
 // Each offer needs a fresh identity because the host rejects replayed offers.
-async fn negotiate(l: &Live, i: Invite) -> Result<Wire> {
+async fn negotiate(l: &Live, i: Invite, attempt: u64) -> Result<Wire> {
+    let trace = Trace::new("espectador", attempt);
     let key = Identity::new();
     *l.fingerprint.lock().unwrap() = short(key.id());
-    let wire = Wire::new(!cfg!(feature = "local-test")).await?;
+    let wire = trace.step(
+        "criar_peer",
+        Wire::new(!cfg!(feature = "local-test"), trace).await,
+    )?;
     let result = async {
-        let offer = wire.local(true).await?;
-        let mut signal = connect(i).await?;
-        signal.broadcast(key.seal(i.host(), i, &offer)?).await?;
-        let (_, answer) = timeout(JOIN, signal.next(&key, i))
+        let offer = trace.step("criar_oferta", wire.local(true).await)?;
+        let mut signal = trace.step("supabase", connect(i).await)?;
+        trace.step(
+            "oferta_enviada",
+            signal.broadcast(key.seal(i.host(), i, &offer)?).await,
+        )?;
+        let response = timeout(JOIN, signal.next(&key, i))
             .await
-            .context("Sem resposta WebRTC. Verifique se a transmissão continua ativa.")??;
+            .inspect_err(|_| trace.event("resposta=timeout"))
+            .context("Sem resposta WebRTC. Verifique se a transmissão continua ativa.")?;
+        let (_, answer) = trace.step("resposta_recebida", response)?;
+        trace.candidates("remoto", &answer);
         drop(signal);
-        wire.pc.set_remote_description(answer).await?;
+        trace.step(
+            "aceitar_resposta",
+            wire.pc.set_remote_description(answer).await,
+        )?;
         wire.ready().await
     }
     .await;

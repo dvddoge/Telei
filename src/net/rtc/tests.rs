@@ -109,7 +109,10 @@ async fn exercise(h: &Arc<Live>, g: &Arc<Live>) -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn local_transport() -> Result<()> {
     let (h, g) = (session(), session());
-    let (mut a, mut b) = (Wire::new(false).await?, Wire::new(false).await?);
+    let (mut a, mut b) = (
+        Wire::new(false, Trace::new("transmissor", 1)).await?,
+        Wire::new(false, Trace::new("espectador", 1)).await?,
+    );
     let (host_key, guest_key) = (Identity::new(), Identity::new());
     let i = host_key.invite()?;
     let parsed = Invite::parse(&i.text()?["telei1-rtc1-".len()..])?;
@@ -147,6 +150,9 @@ async fn local_transport() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "sinalização externa em canal efêmero e STUN, somente imagens sintéticas"]
 async fn realtime_stun() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("telei-rtc-test-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    start_log(&dir, "test");
     let (h, g, other) = (session(), session(), session());
     let join = |viewer: Arc<Live>, name: String| async {
         until(|| !h.invite.lock().unwrap().is_empty()).await?;
@@ -160,6 +166,13 @@ async fn realtime_stun() -> Result<()> {
         r=async{
             timeout(Duration::from_secs(35),async{while h.main.video.receiver_count()<2{sleep(Duration::from_millis(50)).await}}).await?;
             exercise(&h,&g).await?;
+            let log = std::fs::read_to_string(dir.join("webrtc.log"))?;
+            for marker in ["transmissor#", "espectador#", "local host4=", "remoto host4=", "canais=abertos", "pares="] {
+                ensure!(log.contains(marker), "missing {marker}");
+            }
+            ensure!(!log.contains("a=candidate:") && !log.contains("telei1-") && !log.contains("sb_publishable_"));
+            std::fs::remove_file(dir.join("webrtc.log"))?;
+            std::fs::remove_dir(&dir)?;
             ensure!(other.take_frame().context("second viewer")?.size==[640,360]);
             ensure!(other.audio.lock().unwrap().received());
             ensure!(matches!(*other.status.lock().unwrap(),Access::Allowed(v) if !v.any()));

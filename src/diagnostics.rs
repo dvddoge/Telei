@@ -1,4 +1,5 @@
 //! Numbers for the optional connection panel. Nothing here leaves the device.
+pub use crate::net::rtc::start_log as start_webrtc_log;
 use std::{
     collections::VecDeque,
     sync::{

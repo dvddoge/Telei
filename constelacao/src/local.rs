@@ -95,7 +95,9 @@ impl Local {
             return None;
         }
         let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Telei");
-        Self::load(m, dir)
+        let local = Self::load(m, dir)?;
+        telei::diagnostics::start_webrtc_log(&local.dir, env!("CARGO_PKG_VERSION"));
+        Some(local)
     }
 
     fn load(m: &mut Model, dir: PathBuf) -> Option<Self> {

@@ -21,3 +21,22 @@ Extraia a pasta inteira em cada PC e abra Telei.exe. Use a versão atual nos doi
 ## Limites
 
 O vídeo codificado, o áudio da transmissão em Opus e os comandos passam por três canais de dados WebRTC. O envio continua individual por espectador. O RTT mede a ida e volta pelo canal de controle. A negociação depende do acesso ao Supabase e de conectividade direta entre as duas redes.
+
+## Diagnóstico de conexão a partir da 0.3.5
+
+1. Atualizem o Telei nos dois PCs. Anotem o horário e quem vai transmitir primeiro.
+2. Compartilhem uma tela com um espectador. Aguardem a conexão ou o erro final, incluindo a segunda tentativa automática. Depois, invertam os papéis.
+3. Em cada PC, pressione Win + R e abra `%LOCALAPPDATA%\Telei`. Copie `webrtc.log` logo após o teste. Se o começo tiver saído do arquivo, consulte também `webrtc-anterior.log`. O arquivo gira ao atingir 256 KiB.
+4. Separem os arquivos por PC e compartilhem apenas o trecho do teste. O registro é local e não inclui IPs, portas, credenciais, convites, nomes nem mídia.
+
+Cada linha mostra versão, hora Unix em milissegundos, papel, contador local e tempo desde o início da tentativa. Os contadores são independentes em cada PC. Compare pela hora e pela ordem dos testes.
+
+| Evento | O que verificar |
+| --- | --- |
+| `supabase=falha` | A sinalização não chegou a entrar no canal. |
+| `resposta=timeout` | Procure `oferta_recebida` e `resposta_enviada` no transmissor. |
+| `host4/host6` e `srflx4/srflx6` | Quantidades de candidatos de interface e descobertos via STUN, por família IP. Zero em srflx sozinho não prova bloqueio. |
+| `coleta=timeout` | A negociação usou os candidatos disponíveis ao fim do prazo. |
+| `pares`, `sucesso`, `falha`, `nomeados` | Estado dos pares ICE no momento da leitura. Alguns ainda podem estar em teste. |
+| `canais=timeout` | Compare ICE, DTLS e os três canais. Se ICE conectou, investigue a abertura dos canais antes de atribuir a falha à rota. |
+| `canais=abertos` | A negociação terminou. Falhas posteriores pertencem à sessão já aberta. |
