@@ -1,6 +1,6 @@
 # Telei — compartilhamento por WebRTC
 
-Extraia a pasta inteira em cada PC e abra Telei.exe. Use a versão atual nos dois lados. A tela usa exclusivamente WebRTC P2P, com Supabase Realtime para sinalização e STUN da Cloudflare para descobrir rotas diretas. A chamada de voz continua usando Iroh e leva o anúncio da transmissão aos participantes.
+Extraia a pasta inteira em cada PC e abra Telei.exe. Use a versão atual nos dois lados. A tela usa exclusivamente WebRTC P2P, com Supabase Realtime para sinalização e STUN da Cloudflare e do Google para descobrir rotas diretas. A chamada de voz continua usando Iroh e leva o anúncio da transmissão aos participantes.
 
 ## Como transmitir
 

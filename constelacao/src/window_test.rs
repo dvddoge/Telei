@@ -134,7 +134,7 @@ fn run_broadcast(quick: bool) {
         host.dispatch(&ctx, &mut h, Action::Publish);
         assert!(Arc::ptr_eq(&preview, &host.session.as_ref().unwrap().live));
     }
-    assert!(host.view_only && !host.sees_itself());
+    assert!(host.view_only && host.active());
     let live = host.session.as_ref().unwrap().live.clone();
     assert!(!live.publish());
     wait_for!(!live.invite.lock().unwrap().is_empty());

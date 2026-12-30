@@ -68,7 +68,7 @@ impl Studio {
                     Dialog::Error=>{para(ui,&self.error);if primary(ui,"Voltar",""){self.dialog=None;}}
                     Dialog::Help=>{
                         ui.label(RichText::new("01    Prepare a tela").font(face(16.)));
-                        para(ui,"Escolha um monitor inteiro e confira a prévia. O Telei tenta ocultar a própria janela da captura. Feche dados sensíveis e silencie notificações antes de transmitir.");
+                        para(ui,"Escolha um monitor inteiro e confira a prévia. A janela do Telei também aparece na captura. Feche dados sensíveis e silencie notificações antes de transmitir.");
                         ui.label(RichText::new("02    Convide seus amigos").font(face(16.)));
                         para(ui,"Inicie a transmissão e envie o convite em particular. No outro PC, abra Assistir e cole o convite. Quem tem o convite pode assistir. Antes de permitir controle, compare o código mostrado nos dois computadores por voz.");
                         ui.label(RichText::new("03    Fique no controle").font(face(16.)));

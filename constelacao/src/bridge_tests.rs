@@ -368,9 +368,7 @@ fn monitor_preview_closes_without_network() {
         std::thread::sleep(Duration::from_millis(15));
     }
     assert!(live.invite.lock().unwrap().is_empty() && m.live.is_none());
-    // Only now the window has to stay out of the picture.
-    assert!(b.sees_itself());
+    assert!(b.active() && !b.view_only);
     b.dispatch(&ctx, &mut m, Action::Close);
     assert!(live.done() && !b.active() && !b.ready());
-    assert!(!b.sees_itself());
 }

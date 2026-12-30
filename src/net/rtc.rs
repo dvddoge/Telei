@@ -133,7 +133,10 @@ impl Wire {
             .new_peer_connection(RTCConfiguration {
                 ice_servers: if stun {
                     vec![RTCIceServer {
-                        urls: vec!["stun:stun.cloudflare.com:3478".into()],
+                        urls: vec![
+                            "stun:stun.cloudflare.com:3478".into(),
+                            "stun:stun.l.google.com:19302".into(),
+                        ],
                         ..Default::default()
                     }]
                 } else {
@@ -165,7 +168,10 @@ impl Wire {
         self.pc.set_local_description(d).await?;
         let _ = timeout(Duration::from_secs(6), done.recv()).await;
         let d = self.pc.local_description().await.context(DIRECT)?;
-        ensure!(d.sdp.contains("a=candidate:"), DIRECT);
+        ensure!(
+            d.sdp.contains("a=candidate:"),
+            "Nenhuma interface de rede disponível para WebRTC."
+        );
         Ok(d)
     }
     async fn ready(&self) -> Result<()> {
@@ -243,9 +249,26 @@ async fn host(l: Arc<Live>, display: Option<Display>) -> Result<()> {
     }
 }
 async fn guest(l: Arc<Live>, i: Invite, name: String) -> Result<()> {
+    // Retry only negotiation. Never reconnect an established control session.
+    let mut wire = match negotiate(&l, i).await {
+        Ok(wire) => wire,
+        Err(_) if !l.done() => {
+            *l.link.lock().unwrap() = "WebRTC · tentando outra rota direta…".into();
+            sleep(Duration::from_millis(500)).await;
+            negotiate(&l, i).await?
+        }
+        Err(e) => return Err(e),
+    };
+    let result = media::watch(&l, &mut wire, name).await;
+    let _ = wire.pc.close().await;
+    result
+}
+
+// Each offer needs a fresh identity because the host rejects replayed offers.
+async fn negotiate(l: &Live, i: Invite) -> Result<Wire> {
     let key = Identity::new();
     *l.fingerprint.lock().unwrap() = short(key.id());
-    let mut wire = Wire::new(!cfg!(feature = "local-test")).await?;
+    let wire = Wire::new(!cfg!(feature = "local-test")).await?;
     let result = async {
         let offer = wire.local(true).await?;
         let mut signal = connect(i).await?;
@@ -255,10 +278,12 @@ async fn guest(l: Arc<Live>, i: Invite, name: String) -> Result<()> {
             .context("Sem resposta WebRTC. Verifique se a transmissão continua ativa.")??;
         drop(signal);
         wire.pc.set_remote_description(answer).await?;
-        wire.ready().await?;
-        media::watch(&l, &mut wire, name).await
+        wire.ready().await
     }
     .await;
-    let _ = wire.pc.close().await;
-    result
+    if let Err(e) = result {
+        let _ = wire.pc.close().await;
+        return Err(e);
+    }
+    Ok(wire)
 }

@@ -193,7 +193,7 @@ fn remote_mouse_reaches_secondary_monitor_edges() {
 fn move_to(d: Display, x: u16, y: u16, hover_only: bool) -> bool {
     let point = display_point(d, x, y);
     unsafe {
-        // Telei may cover most of the monitor while excluded from capture.
+        // Telei may cover most of the shared monitor.
         // Only an unpressed pointer may cross it, never clicks or drags.
         if !hover_only && own_window(WindowFromPoint(point)) {
             return false;

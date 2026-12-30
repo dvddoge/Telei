@@ -69,18 +69,16 @@ struct App {
     form_height: f32,
     review: Option<qa::Review>,
     restore: Option<Id>,
-    window: Option<isize>,
-    hidden: bool,
 }
 /// Windows 11 rounds a window without a frame only when asked.
-fn dress(cc: &eframe::CreationContext<'_>) -> Option<isize> {
+fn dress(cc: &eframe::CreationContext<'_>) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::{Foundation::HWND, Graphics::Dwm::*};
     let Ok(handle) = cc.window_handle() else {
-        return None;
+        return;
     };
     let RawWindowHandle::Win32(h) = handle.as_raw() else {
-        return None;
+        return;
     };
     let hwnd = HWND(h.hwnd.get() as _);
     let round = DWMWCP_ROUND;
@@ -92,20 +90,6 @@ fn dress(cc: &eframe::CreationContext<'_>) -> Option<isize> {
             (&raw const round).cast(),
             size_of_val(&round) as u32,
         );
-    }
-    Some(h.hwnd.get())
-}
-/// Screenshots work as in any app. The window only leaves the picture while
-/// Telei itself captures the monitor, so viewers never see it inside itself.
-fn hide_from_capture(window: isize, hide: bool) {
-    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
-    let affinity = if hide {
-        WDA_EXCLUDEFROMCAPTURE
-    } else {
-        WDA_NONE
-    };
-    unsafe {
-        let _ = SetWindowDisplayAffinity(HWND(window as _), affinity);
     }
 }
 impl App {
@@ -131,7 +115,7 @@ impl App {
             }
             updates
         };
-        let window = dress(cc);
+        dress(cc);
         let sky = sky::Sky::new(cc.wgpu_render_state.as_ref().unwrap());
         let local = local::Local::open(&mut m);
         if m.reduced {
@@ -171,8 +155,6 @@ impl App {
             review: review.then(|| qa::Review::new(ctx)),
             cmd: None,
             restore: None,
-            window,
-            hidden: false,
         }
     }
     fn dispatch(&mut self, ctx: &Context, a: Action) {
@@ -312,13 +294,6 @@ impl App {
         self.motion.frame(now);
         self.updates.tick();
         self.bridge.poll(ctx, &mut self.m);
-        let hide = self.bridge.sees_itself();
-        if hide != self.hidden
-            && let Some(window) = self.window
-        {
-            hide_from_capture(window, hide);
-            self.hidden = hide;
-        }
         let (page, panel) = (self.m.page, self.m.panel);
         self.online.sync(&mut self.m, &mut self.bridge);
         let routes = self.online.routes();

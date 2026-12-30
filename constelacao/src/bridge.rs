@@ -228,10 +228,6 @@ impl Bridge {
     pub fn active(&self) -> bool {
         self.session.is_some()
     }
-    /// A whole monitor is being captured, and this window may be on it.
-    pub fn sees_itself(&self) -> bool {
-        self.active() && !self.view_only
-    }
     fn role(&self) -> Option<Role> {
         self.session.as_ref().map(|s| s.role)
     }

@@ -85,16 +85,6 @@ impl Studio {
             ColorImage::from_rgba_unmultiplied([1920, 1080], &art),
             TextureOptions::LINEAR,
         );
-        // Prevent a mirror inside a mirror and keep the studio and its invites out of capture.
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
-        if let Ok(handle) = cc.window_handle()
-            && let RawWindowHandle::Win32(h) = handle.as_raw()
-        {
-            unsafe {
-                let _ = SetWindowDisplayAffinity(HWND(h.hwnd.get() as _), WDA_EXCLUDEFROMCAPTURE);
-            }
-        }
         Self {
             page: Page::Studio,
             dialog: None,

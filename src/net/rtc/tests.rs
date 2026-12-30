@@ -131,8 +131,16 @@ async fn local_transport() -> Result<()> {
     };
     h.end();
     g.end();
-    a.pc.close().await?;
-    b.pc.close().await?;
+    // Close both sets of channels while the SCTP association still exists.
+    tokio::try_join!(
+        a.ctrl.close(),
+        a.video.close(),
+        a.audio.close(),
+        b.ctrl.close(),
+        b.video.close(),
+        b.audio.close()
+    )?;
+    tokio::try_join!(a.pc.close(), b.pc.close())?;
     result
 }
 
