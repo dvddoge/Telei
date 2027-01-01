@@ -1,6 +1,7 @@
 Unicode true
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
+!include "LogicLib.nsh"
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Telei"
 Name "Telei"
 OutFile "${OUTPUT}"
@@ -47,11 +48,26 @@ Function reabrirTelei
   Exec '"$INSTDIR\Telei.exe"'
 FunctionEnd
 
+; Conta em que passo parou, para nao depender de adivinhar no PC de outra pessoa.
+!macro anotar TEXTO
+  CreateDirectory "$LOCALAPPDATA\Telei"
+  FileOpen $9 "$LOCALAPPDATA\Telei\instalador.log" a
+  FileSeek $9 0 END
+  FileWrite $9 "${VERSION} ${TEXTO}$\r$\n"
+  FileClose $9
+  ClearErrors
+!macroend
+!define anotar "!insertmacro anotar"
+
 ; Se a copia parar no meio, a versao anterior volta ao lugar.
 Function .onInstFailed
-  IfFileExists "$INSTDIR\Telei.old" 0 +3
-  Delete "$INSTDIR\Telei.exe"
-  Rename "$INSTDIR\Telei.old" "$INSTDIR\Telei.exe"
+  ${If} ${FileExists} "$INSTDIR\Telei.old"
+    Delete "$INSTDIR\Telei.exe"
+    Rename "$INSTDIR\Telei.old" "$INSTDIR\Telei.exe"
+  ${EndIf}
+  ${IfNot} ${FileExists} "$INSTDIR\vcruntime140.dll"
+    Rename "$INSTDIR\vcruntime140.old" "$INSTDIR\vcruntime140.dll"
+  ${EndIf}
   Call reabrirTelei
 FunctionEnd
 
@@ -59,37 +75,60 @@ Section
   SetShellVarContext current
   SetRegView 64
   StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Telei"
-  IfFileExists "$INSTDIR\Telei.exe" 0 install
-  ReadRegStr $0 HKCU "${KEY}" "InstallLocation"
-  StrCmp $0 "$INSTDIR" 0 conflict
-  Delete "$INSTDIR\Telei.old"
-  tentar:
-  ; O Windows nega a escrita enquanto o programa estiver aberto.
-  ClearErrors
-  FileOpen $1 "$INSTDIR\Telei.exe" a
-  IfErrors ocupado
-  FileClose $1
-  ClearErrors
-  Rename "$INSTDIR\Telei.exe" "$INSTDIR\Telei.old"
-  IfErrors ocupado install
-  ocupado:
-    IntCmp $espera 0 conflict conflict
-    IntOp $espera $espera - 1
-    Sleep 500
-    Goto tentar
-  conflict:
-    MessageBox MB_OK|MB_ICONEXCLAMATION "Feche o Telei e confira a pasta de instalação antes de continuar." /SD IDOK
-    Call reabrirTelei
-    SetErrorLevel 2
-    Quit
-  install:
+  ${If} ${FileExists} "$INSTDIR\Telei.exe"
+    Delete "$INSTDIR\Telei.old"
+    ${Do}
+      ; O Windows nega a escrita enquanto o programa estiver aberto.
+      ClearErrors
+      FileOpen $1 "$INSTDIR\Telei.exe" a
+      ${IfNot} ${Errors}
+        FileClose $1
+        Rename "$INSTDIR\Telei.exe" "$INSTDIR\Telei.old"
+        ${IfNot} ${Errors}
+          ${ExitDo}
+        ${EndIf}
+      ${EndIf}
+      ${If} $espera < 1
+        ${anotar} "Telei.exe ocupado"
+        MessageBox MB_OK|MB_ICONEXCLAMATION "Feche o Telei antes de continuar." /SD IDOK
+        Call reabrirTelei
+        SetErrorLevel 2
+        Quit
+      ${EndIf}
+      IntOp $espera $espera - 1
+      Sleep 500
+    ${Loop}
+  ${EndIf}
   SetOutPath "$INSTDIR"
-  ClearErrors
+  ; O Windows solta a DLL um pouco depois do Telei.exe. Ela pode mudar de nome
+  ; mesmo em uso e, se nem isso der, a que ja esta la continua servindo.
+  Delete "$INSTDIR\vcruntime140.old"
+  Rename "$INSTDIR\vcruntime140.dll" "$INSTDIR\vcruntime140.old"
+  SetOverwrite try
   File "${SOURCE}\vcruntime140.dll"
-  File "${SOURCE}\Telei.exe"
-  IfErrors 0 +2
-  Abort
+  SetOverwrite on
+  ${IfNot} ${FileExists} "$INSTDIR\vcruntime140.dll"
+    ${anotar} "vcruntime140.dll nao foi gravada"
+    Abort
+  ${EndIf}
+  ; Um antivirus pode segurar o arquivo por um instante.
+  StrCpy $2 0
+  ${Do}
+    ClearErrors
+    File "${SOURCE}\Telei.exe"
+    ${IfNot} ${Errors}
+      ${ExitDo}
+    ${EndIf}
+    IntOp $2 $2 + 1
+    ${If} $2 > 10
+      ${anotar} "Telei.exe nao foi gravado"
+      Abort
+    ${EndIf}
+    Sleep 500
+  ${Loop}
   Delete "$INSTDIR\Telei.old"
+  Delete "$INSTDIR\vcruntime140.old"
+  ${anotar} "instalado"
   WriteUninstaller "$INSTDIR\Desinstalar.exe"
   CreateShortcut "$SMPROGRAMS\Telei.lnk" "$INSTDIR\Telei.exe" "" "$INSTDIR\Telei.exe" 0
   CreateShortcut "$DESKTOP\Telei.lnk" "$INSTDIR\Telei.exe" "" "$INSTDIR\Telei.exe" 0
@@ -120,6 +159,7 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\Telei.lnk"
   Delete "$DESKTOP\Telei.lnk"
   Delete "$INSTDIR\vcruntime140.dll"
+  Delete "$INSTDIR\vcruntime140.old"
   Delete "$INSTDIR\Desinstalar.exe"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "${KEY}"
