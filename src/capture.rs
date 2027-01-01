@@ -23,7 +23,8 @@ use windows::{
     core::{BOOL, Interface},
 };
 mod scaler;
-use scaler::Scaler;
+pub(crate) use scaler::{D3dManager, GpuTexture};
+use scaler::{Nv12Converter, Scaler};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Display {
     pub handle: isize,
@@ -254,6 +255,12 @@ fn dimensions(w: u32, h: u32, limit: u32) -> (u32, u32) {
     )
 }
 
+pub(crate) enum Captured {
+    None,
+    Gpu(Arc<GpuTexture>),
+    Cpu,
+}
+
 pub struct Capture {
     session: GraphicsCaptureSession,
     pool: Direct3D11CaptureFramePool,
@@ -264,9 +271,15 @@ pub struct Capture {
     target: Target,
     runtime: IDirect3DDevice,
     device: ID3D11Device,
+    manager: Option<D3dManager>,
     size: (u32, u32),
     scaler: Option<Scaler>,
+    nv12: Option<Nv12Converter>,
+    preview_scaler: Option<Scaler>,
+    preview_buf: Vec<u8>,
+    light_scaler: Option<Scaler>,
     cpu_scaling: bool,
+    nv12_failed: bool,
 }
 impl Drop for Capture {
     fn drop(&mut self) {
@@ -314,6 +327,7 @@ impl Capture {
                 );
             }
             let staging = Self::staging_texture(&dev, native)?;
+            let manager = D3dManager::new(&dev).ok();
             let (pool, session) = Self::start(&runtime, &item)?;
             Ok(Self {
                 item,
@@ -321,13 +335,19 @@ impl Capture {
                 target,
                 runtime,
                 device: dev,
+                manager,
                 size: native,
                 session,
                 pool,
                 ctx,
                 staging,
                 scaler: None,
+                nv12: None,
+                preview_scaler: None,
+                preview_buf: Vec::new(),
+                light_scaler: None,
                 cpu_scaling: false,
+                nv12_failed: false,
             })
         }
     }
@@ -391,12 +411,58 @@ impl Capture {
         Ok(())
     }
 
+    pub(crate) fn device_manager(&self) -> Option<D3dManager> {
+        self.manager.clone()
+    }
+
     pub fn read(&mut self, width: u32, height: u32, buf: &mut Vec<u8>) -> Result<bool> {
+        let mut preview = None;
+        Ok(matches!(
+            self.capture_frame(width, height, false, false, &mut preview, None, buf)?,
+            Captured::Cpu
+        ))
+    }
+
+    /// Zero-copy GPU capture when available: converts BGRA→NV12 directly in VRAM
+    /// without stalling on a full-resolution PCIe readback. Only downscales a
+    /// small preview or light stream when explicitly requested.
+    pub(crate) fn read_gpu(
+        &mut self,
+        width: u32,
+        height: u32,
+        allow_gpu: bool,
+        want_preview: bool,
+        preview: &mut Option<Arc<eframe::egui::ColorImage>>,
+        light: Option<((u32, u32), &mut Vec<u8>)>,
+        fallback_bgra: &mut Vec<u8>,
+    ) -> Result<Captured> {
+        self.capture_frame(
+            width,
+            height,
+            allow_gpu,
+            want_preview,
+            preview,
+            light,
+            fallback_bgra,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture_frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        allow_gpu: bool,
+        want_preview: bool,
+        preview: &mut Option<Arc<eframe::egui::ColorImage>>,
+        mut light: Option<((u32, u32), &mut Vec<u8>)>,
+        buf: &mut Vec<u8>,
+    ) -> Result<Captured> {
         if let Target::Window(w) = &self.target {
             w.check()?;
         }
         let Ok(mut frame) = self.pool.TryGetNextFrame() else {
-            return Ok(false);
+            return Ok(Captured::None);
         };
         if let Ok(newer) = self.pool.TryGetNextFrame() {
             frame = newer;
@@ -422,9 +488,12 @@ impl Capture {
                 size,
             )?;
             self.staging = Self::staging_texture(&self.device, (w, h))?;
+            self.nv12 = None;
+            self.preview_scaler = None;
+            self.light_scaler = None;
             self.size = (w, h);
             buf.clear();
-            return Ok(false);
+            return Ok(Captured::None);
         }
         let surface: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
         unsafe {
@@ -437,12 +506,28 @@ impl Capture {
                 // an old texture. Drop it, the next frame or refresh has it all.
                 frame.Close()?;
                 buf.clear();
-                return Ok(false);
+                return Ok(Captured::None);
+            }
+            if allow_gpu
+                && !self.nv12_failed
+                && let Some(nv12) = self.convert_nv12(&tex, (width, height))
+            {
+                if want_preview {
+                    *preview = self.make_preview(&tex, (width, height));
+                }
+                if let Some((to, out)) = light.as_mut() {
+                    out.resize((to.0 * to.1 * 4) as usize, 0);
+                    if !self.scale_with(&tex, *to, out, true) {
+                        out.clear();
+                    }
+                }
+                frame.Close()?;
+                return Ok(Captured::Gpu(nv12));
             }
             buf.resize((width * height * 4) as usize, 0);
             if (width, height) != (w, h) && self.scale(&tex, (width, height), buf) {
                 frame.Close()?;
-                return Ok(true);
+                return Ok(Captured::Cpu);
             }
             self.ctx.CopyResource(&self.staging, &tex);
             frame.Close()?;
@@ -464,7 +549,82 @@ impl Capture {
             }
             self.ctx.Unmap(&self.staging, 0);
         }
-        Ok(true)
+        Ok(Captured::Cpu)
+    }
+
+    fn convert_nv12(&mut self, frame: &ID3D11Texture2D, to: (u32, u32)) -> Option<Arc<GpuTexture>> {
+        let mut conv = match self.nv12.take() {
+            Some(c) if c.fits(self.size, to) => c,
+            _ => match Nv12Converter::new(&self.device, &self.ctx, self.size, to) {
+                Ok(c) => c,
+                Err(_) => {
+                    self.nv12_failed = true;
+                    return None;
+                }
+            },
+        };
+        match conv.convert(frame) {
+            Ok(tex) => {
+                self.nv12 = Some(conv);
+                Some(tex)
+            }
+            Err(_) => {
+                self.nv12_failed = true;
+                None
+            }
+        }
+    }
+
+    fn make_preview(
+        &mut self,
+        frame: &ID3D11Texture2D,
+        (w, h): (u32, u32),
+    ) -> Option<Arc<eframe::egui::ColorImage>> {
+        let step = w.div_ceil(680);
+        let (pw, ph) = ((w / step).max(2) & !1, (h / step).max(2) & !1);
+        self.preview_buf.resize((pw * ph * 4) as usize, 0);
+        let mut buf = std::mem::take(&mut self.preview_buf);
+        let ok = self.scale_with(frame, (pw, ph), &mut buf, false);
+        let img = ok.then(|| {
+            let pixels = buf
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| eframe::egui::Color32::from_rgb(p[2], p[1], p[0]))
+                .collect();
+            Arc::new(eframe::egui::ColorImage::new(
+                [pw as usize, ph as usize],
+                pixels,
+            ))
+        });
+        self.preview_buf = buf;
+        img
+    }
+
+    fn scale_with(&mut self, frame: &ID3D11Texture2D, to: (u32, u32), out: &mut [u8], light: bool) -> bool {
+        if self.cpu_scaling {
+            return false;
+        }
+        let slot = if light {
+            &mut self.light_scaler
+        } else {
+            &mut self.preview_scaler
+        };
+        let result = match slot.take() {
+            Some(scaler) if scaler.fits(self.size, to) => Ok(scaler),
+            _ => Scaler::new(&self.device, &self.ctx, self.size, to),
+        }
+        .and_then(|scaler| {
+            scaler.run(frame, out)?;
+            Ok(scaler)
+        });
+        match result {
+            Ok(scaler) => {
+                *slot = Some(scaler);
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     /// Shrink on the GPU so only the output pixels cross to RAM. A driver
@@ -512,9 +672,15 @@ fn graphics_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
         .map(|_| dev.zip(ctx))
     };
     // Some adapters have no video engine. Capture still works there.
-    create(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+    let (dev, ctx) = create(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
         .or_else(|_| create(D3D11_CREATE_DEVICE_BGRA_SUPPORT))?
-        .context("Direct3D indisponível")
+        .context("Direct3D indisponível")?;
+    unsafe {
+        if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
+            let _ = mt.SetMultithreadProtected(true);
+        }
+    }
+    Ok((dev, ctx))
 }
 
 /// Centered rectangle that keeps the source proportions, as (x, y, w, h).

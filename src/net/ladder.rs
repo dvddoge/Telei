@@ -6,7 +6,7 @@ const FIRST_RETRY: Duration = Duration::from_secs(20);
 const LAST_RETRY: Duration = Duration::from_secs(300);
 const PROBE: Duration = Duration::from_secs(12);
 
-pub(super) struct Sample {
+pub(crate) struct Sample {
     /// Video rate the path sustained, only while it was congested.
     pub congested: Option<u32>,
     /// Current rate of the full stream.
@@ -20,7 +20,7 @@ pub(super) struct Sample {
 }
 
 #[derive(Debug, PartialEq)]
-pub(super) enum Step {
+pub(crate) enum Step {
     Stay,
     /// Ask the encoder of the current stream for a lower rate.
     Lower(u32),
@@ -28,7 +28,7 @@ pub(super) enum Step {
     Full,
 }
 
-pub(super) struct Ladder {
+pub(crate) struct Ladder {
     pub light: bool,
     since: Instant,
     retry: Duration,

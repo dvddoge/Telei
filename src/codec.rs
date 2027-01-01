@@ -89,14 +89,32 @@ impl Drop for Media {
     }
 }
 
+/// Tightly packed BT.709 limited-range NV12 frame (62.5% smaller than RGBA).
+/// Consumed directly by the viewer's wgpu fragment shader without CPU YUV→RGB.
+pub struct Nv12Frame {
+    pub w: u32,
+    pub h: u32,
+    pub y: Vec<u8>,
+    pub uv: Vec<u8>,
+}
+impl Nv12Frame {
+    pub fn size(&self) -> [usize; 2] {
+        [self.w as usize, self.h as usize]
+    }
+}
+
 pub struct Codec {
     mft: IMFTransform,
     kind: Kind,
     hardware: Option<Hardware>,
+    d3d_input: Option<crate::capture::D3dManager>,
     dxva: Option<IMFDXGIDeviceManager>,
     readback: Option<Readback>,
     pace: Pace,
     require_key: bool,
+    force_key: bool,
+    static_rate: bool,
+    rate_check: Option<(Instant, usize, u32)>,
     parameter_sets: Vec<u8>,
     fmt: Format,
     encode: bool,
@@ -106,6 +124,7 @@ pub struct Codec {
     nv12: Vec<u8>,
     output: Option<(u32, IMFSample)>,
     images: Vec<Arc<ColorImage>>,
+    nv12_frames: Vec<Arc<Nv12Frame>>,
 }
 fn media_type(f: Format, subtype: GUID) -> Result<IMFMediaType> {
     unsafe {
@@ -116,8 +135,18 @@ fn media_type(f: Format, subtype: GUID) -> Result<IMFMediaType> {
         t.SetUINT64(&MF_MT_FRAME_RATE, ((f.fps as u64) << 32) | 1)?;
         t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1 << 32) | 1)?;
         t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+        t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+        t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+        t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
         Ok(t)
     }
+}
+fn rate_limits(bps: u32) -> (u32, u32) {
+    // 0.5 s VBV buffer and 1.25x peak headroom keep motion sharp without inflating latency.
+    let buffer = (bps / 16).max(64_000);
+    let max = bps.saturating_add(bps / 4).min(60_000_000);
+    (buffer, max)
 }
 fn sample(size: u32, bytes: Option<&[u8]>) -> Result<IMFSample> {
     ensure!(
@@ -135,6 +164,23 @@ fn sample(size: u32, bytes: Option<&[u8]>) -> Result<IMFSample> {
             b.Unlock()?;
             b.SetCurrentLength(size)?;
         }
+        s.AddBuffer(&b)?;
+        Ok(s)
+    }
+}
+fn surface_sample(
+    texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+) -> Result<IMFSample> {
+    unsafe {
+        let s = MFCreateSample()?;
+        let b = MFCreateDXGISurfaceBuffer(
+            &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D::IID,
+            texture,
+            0,
+            false,
+        )?;
+        let len = b.cast::<IMF2DBuffer>()?.GetContiguousLength()?;
+        b.SetCurrentLength(len)?;
         s.AddBuffer(&b)?;
         Ok(s)
     }
@@ -181,10 +227,14 @@ impl Codec {
                 mft,
                 kind,
                 hardware,
+                d3d_input: None,
                 dxva: None,
                 readback: None,
                 pace: Pace::default(),
                 require_key: false,
+                force_key: false,
+                static_rate: false,
+                rate_check: None,
                 parameter_sets: Vec::new(),
                 fmt: f,
                 encode,
@@ -194,6 +244,7 @@ impl Codec {
                 nv12: Vec::new(),
                 output: None,
                 images: Vec::new(),
+                nv12_frames: Vec::new(),
             };
             let t = &this.mft;
             if let Ok(attrs) = t.GetAttributes() {
@@ -212,24 +263,36 @@ impl Codec {
                     .into(),
                 );
                 if this.hardware.is_some() {
+                    let (buffer, max) = rate_limits(bps);
                     this.set(
                         CODECAPI_AVEncCommonRateControlMode,
                         (eAVEncCommonRateControlMode_LowDelayVBR.0 as u32).into(),
                     );
-                    this.set(CODECAPI_AVEncCommonBufferSize, (f.mbps * 16_000).into());
-                    this.set(CODECAPI_AVEncCommonMaxBitRate, (f.mbps * 1_000_000).into());
-                    this.set(CODECAPI_AVEncCommonMeanBitRate, (f.mbps * 1_000_000).into());
+                    this.set(CODECAPI_AVEncCommonBufferSize, buffer.into());
+                    this.set(CODECAPI_AVEncCommonMaxBitRate, max.into());
+                    this.set(CODECAPI_AVEncCommonMeanBitRate, bps.into());
                 }
                 this.set(CODECAPI_AVEncCommonLowLatency, true.into());
-                this.set(CODECAPI_AVEncMPVGOPSize, (f.fps * 4).into());
+                // Long GOP; viewers and loss recovery request IDRs on demand.
+                this.set(CODECAPI_AVEncMPVGOPSize, (f.fps * 30).into());
                 this.set(CODECAPI_AVEncMPVDefaultBPictureCount, 0u32.into());
                 compressed.SetUINT32(&MF_MT_AVG_BITRATE, bps)?;
                 match kind {
-                    Kind::H264 => compressed.SetUINT32(&MF_MT_MPEG2_PROFILE, 77)?,
-                    Kind::Av1 => compressed
-                        .SetUINT32(&MF_MT_VIDEO_PROFILE, eAVEncAV1VProfile_Main_420_8.0 as u32)?,
+                    Kind::H264 => {
+                        compressed.SetUINT32(&MF_MT_MPEG2_PROFILE, 100)?;
+                        if t.SetOutputType(0, &compressed, 0).is_err() {
+                            compressed.SetUINT32(&MF_MT_MPEG2_PROFILE, 77)?;
+                            t.SetOutputType(0, &compressed, 0)?;
+                        }
+                    }
+                    Kind::Av1 => {
+                        compressed.SetUINT32(
+                            &MF_MT_VIDEO_PROFILE,
+                            eAVEncAV1VProfile_Main_420_8.0 as u32,
+                        )?;
+                        t.SetOutputType(0, &compressed, 0)?;
+                    }
                 }
-                t.SetOutputType(0, &compressed, 0)?;
                 t.SetInputType(0, &media_type(f, MFVideoFormat_NV12)?, 0)?;
             } else {
                 this.set(CODECAPI_AVDecNumWorkerThreads, 2u32.into());
@@ -245,11 +308,13 @@ impl Codec {
     }
 
     fn set(&self, key: GUID, value: VARIANT) {
-        if let Ok(api) = self.mft.cast::<ICodecAPI>() {
-            unsafe {
-                let _ = api.SetValue(&key, &value);
-            }
-        }
+        let _ = self.try_set(key, value);
+    }
+
+    fn try_set(&self, key: GUID, value: VARIANT) -> Result<()> {
+        let api = self.mft.cast::<ICodecAPI>()?;
+        unsafe { api.SetValue(&key, &value)? };
+        Ok(())
     }
 
     fn decoder_type(&mut self) -> Result<()> {
@@ -399,22 +464,40 @@ impl Codec {
     pub(crate) fn set_rate(&mut self, mbps: u32) -> Result<()> {
         let format = Format { mbps, ..self.fmt };
         format.validate()?;
-        // Some MFTs acknowledge MeanBitRate while continuing to send the old
-        // rate. Start a new GOP with a fresh output type instead.
-        *self = if self.using_gpu() {
+        if self.using_gpu() && !self.static_rate {
+            let bps = mbps.saturating_mul(1_000_000);
+            let (buffer, max) = rate_limits(bps);
+            if self.try_set(CODECAPI_AVEncCommonMeanBitRate, bps.into()).is_ok() {
+                self.set(CODECAPI_AVEncCommonMaxBitRate, max.into());
+                self.set(CODECAPI_AVEncCommonBufferSize, buffer.into());
+                let lowered = mbps < self.fmt.mbps;
+                self.fmt = format;
+                self.force_key = true;
+                self.rate_check = lowered.then_some((Instant::now(), 0, mbps));
+                return Ok(());
+            }
+            self.static_rate = true;
+        }
+        // Fallback for software MFTs or drivers that ignore live MeanBitRate updates.
+        self.recreate_encoder(format)
+    }
+
+    fn recreate_encoder(&mut self, format: Format) -> Result<()> {
+        let static_rate = self.static_rate;
+        let d3d = self.d3d_input.clone();
+        *self = if let Some(manager) = d3d {
+            Self::encoder_d3d11(format, self.kind, &manager)
+                .or_else(|_| Self::encoder_of(format, self.kind))?
+        } else if self.using_gpu() {
             Self::encoder_of(format, self.kind)?
         } else {
             Self::new(format, true)?
         };
+        self.static_rate = static_rate;
         Ok(())
     }
 
-    pub fn compress(&mut self, bgra: &[u8], force: bool) -> Result<Vec<Vec<u8>>> {
-        let first = self.timestamp == 0;
-        let mut output = self.encode_frame(bgra, force);
-        if self.hardware.is_none() {
-            return output;
-        }
+    fn finish_encoded(&mut self, first: bool, output: &mut Result<Vec<Vec<u8>>>) -> bool {
         if output.as_mut().map_or(true, |batch| {
             let mut key = false;
             for data in batch.iter_mut().filter(|data| self.kind.is_key(data)) {
@@ -429,6 +512,62 @@ impl Codec {
             }
             batch.is_empty() || (first && !key)
         }) {
+            return false;
+        }
+        if let (Ok(batch), Some((since, bytes, target))) = (output, self.rate_check.as_mut()) {
+            *bytes += batch.iter().map(Vec::len).sum::<usize>();
+            let elapsed = since.elapsed();
+            if elapsed >= Duration::from_millis(1500) {
+                let actual = *bytes as f64 * 8e-6 / elapsed.as_secs_f64();
+                let ignored = actual > f64::from(*target) * 1.65;
+                self.rate_check = None;
+                if ignored {
+                    self.static_rate = true;
+                    let _ = self.recreate_encoder(self.fmt);
+                }
+            }
+        }
+        true
+    }
+
+    /// Zero-copy hardware encode directly from a D3D11 NV12 texture in VRAM.
+    pub(crate) fn compress_surface(
+        &mut self,
+        texture: &crate::capture::GpuTexture,
+        force: bool,
+    ) -> Result<Vec<Vec<u8>>> {
+        ensure!(self.d3d_input.is_some(), "Codificador sem entrada D3D11");
+        let force = force || std::mem::take(&mut self.force_key);
+        let first = self.timestamp == 0;
+        if force {
+            self.set(CODECAPI_AVEncVideoForceKeyFrame, 1u32.into());
+        }
+        let input = surface_sample(texture.texture())?;
+        let mut encoded = Vec::new();
+        let mut output = self
+            .submit(input, true, |this, bytes| {
+                encoded.push(match this.kind {
+                    Kind::H264 => without_padding(bytes).to_vec(),
+                    Kind::Av1 => av1::without_padding(bytes),
+                });
+                Ok(())
+            })
+            .map(|_| encoded);
+        ensure!(
+            self.finish_encoded(first, &mut output),
+            "Codificador D3D11 sem saída válida"
+        );
+        output
+    }
+
+    pub fn compress(&mut self, bgra: &[u8], force: bool) -> Result<Vec<Vec<u8>>> {
+        let force = force || std::mem::take(&mut self.force_key);
+        let first = self.timestamp == 0;
+        let mut output = self.encode_frame(bgra, force);
+        if self.hardware.is_none() {
+            return output;
+        }
+        if !self.finish_encoded(first, &mut output) {
             #[cfg(test)]
             eprintln!(
                 "GPU indisponível, alternando para CPU: {:?}",
@@ -515,6 +654,95 @@ impl Codec {
         }
         Ok(image)
     }
+    /// Decodes directly into pooled Y + UV planes, skipping CPU YUV→RGBA conversion.
+    pub(crate) fn decode_nv12(&mut self, data: &[u8], present: bool) -> Result<Option<Arc<Nv12Frame>>> {
+        if self.require_key && !self.kind.is_key(data) {
+            return Ok(None);
+        }
+        self.require_key = false;
+        if self.pace.behind && self.kind.is_key(data) {
+            self.leave_gpu();
+        }
+        let started = Instant::now();
+        let mut out = None;
+        let result = self.submit(
+            sample(data.len().try_into()?, Some(data))?,
+            present,
+            |decoder, bytes| {
+                out = Some(decoder.extract_nv12(bytes)?);
+                Ok(())
+            },
+        );
+        if result.is_err() && self.dxva.is_some() {
+            #[cfg(test)]
+            eprintln!("DXVA fallback: {result:?}");
+            *self = Self::software_decoder(self.fmt, self.kind)?;
+            self.require_key = true;
+            return self.decode_nv12(data, present);
+        }
+        result?;
+        if self.dxva.is_some() && out.is_some() {
+            let period = Duration::from_secs(1) / self.fmt.fps;
+            self.pace.record(started.elapsed(), period);
+        }
+        Ok(out)
+    }
+
+    fn extract_nv12(&mut self, frame: &[u8]) -> Result<Arc<Nv12Frame>> {
+        let Format { w, h, .. } = self.fmt;
+        let stride = self.stride as usize;
+        let w_us = w as usize;
+        let h_us = h as usize;
+        let uv_h = h_us / 2;
+        let offset = stride * self.rows as usize;
+        ensure!(
+            stride >= w_us && offset + stride * uv_h <= frame.len(),
+            "Quadro NV12 incompleto"
+        );
+        let (y_src, uv_src) = frame.split_at(offset);
+        let slot = self
+            .nv12_frames
+            .iter_mut()
+            .position(|img| Arc::get_mut(img).is_some());
+        let mut buf = match slot {
+            Some(i) => self.nv12_frames.swap_remove(i),
+            None => Arc::new(Nv12Frame {
+                w,
+                h,
+                y: vec![0; w_us * h_us],
+                uv: vec![0; w_us * uv_h],
+            }),
+        };
+        let dst = Arc::get_mut(&mut buf).unwrap();
+        dst.w = w;
+        dst.h = h;
+        dst.y.resize(w_us * h_us, 0);
+        dst.uv.resize(w_us * uv_h, 0);
+        if stride == w_us {
+            dst.y.copy_from_slice(&y_src[..w_us * h_us]);
+            dst.uv.copy_from_slice(&uv_src[..w_us * uv_h]);
+        } else {
+            for (src_row, dst_row) in y_src
+                .chunks_exact(stride)
+                .take(h_us)
+                .zip(dst.y.chunks_exact_mut(w_us))
+            {
+                dst_row.copy_from_slice(&src_row[..w_us]);
+            }
+            for (src_row, dst_row) in uv_src
+                .chunks_exact(stride)
+                .take(uv_h)
+                .zip(dst.uv.chunks_exact_mut(w_us))
+            {
+                dst_row.copy_from_slice(&src_row[..w_us]);
+            }
+        }
+        if self.nv12_frames.len() < 3 {
+            self.nv12_frames.push(buf.clone());
+        }
+        Ok(buf)
+    }
+
     fn convert(&mut self, frame: &[u8]) -> Result<Arc<ColorImage>> {
         let Format { w, h, .. } = self.fmt;
         let offset = (self.stride * self.rows) as usize;

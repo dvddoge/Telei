@@ -13,8 +13,7 @@ const ALPN: &[u8] = b"telei/studio/1";
 /// only sent to viewers that announced `caps::LAYERS`.
 const GROUP: u32 = u32::MAX;
 
-#[path = "ladder.rs"]
-mod ladder;
+use super::ladder;
 #[path = "pacing.rs"]
 mod pacing;
 #[path = "viewer.rs"]

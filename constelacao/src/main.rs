@@ -22,6 +22,7 @@ mod studio;
 #[cfg(test)]
 mod tests;
 mod update;
+mod video;
 use eframe::egui::*;
 use egui_phosphor::regular as ic;
 use model::*;
@@ -44,6 +45,7 @@ struct App {
     updates: update::Updates,
     cmd: Option<Action>,
     sky: sky::Sky,
+    video: video::Video,
     art: Art,
     /// Recorded voices, only in the demonstration.
     voices: Option<(audio::Sound, Arc<audio::Dialogue>)>,
@@ -116,7 +118,9 @@ impl App {
             updates
         };
         dress(cc);
-        let sky = sky::Sky::new(cc.wgpu_render_state.as_ref().unwrap());
+        let rs = cc.wgpu_render_state.as_ref().unwrap();
+        let sky = sky::Sky::new(rs);
+        let video = video::Video::new(rs);
         let local = local::Local::open(&mut m);
         if m.reduced {
             ctx.style_mut(|s| s.animation_time = 0.);
@@ -134,6 +138,7 @@ impl App {
             local,
             online,
             sky,
+            video,
             art: Art::load(ctx),
             voices,
             begin: Instant::now(),
@@ -293,19 +298,24 @@ impl App {
         self.size = size;
         self.motion.frame(now);
         self.updates.tick();
-        self.bridge.poll(ctx, &mut self.m);
+        self.video.frame();
+        self.bridge.poll_with(ctx, &mut self.m, Some(&mut self.video));
         let (page, panel) = (self.m.page, self.m.panel);
         self.online.sync(&mut self.m, &mut self.bridge);
         let routes = self.online.routes();
         self.m.tune(routes.iter().map(|r| r.0).collect());
         self.bridge.tune(ctx, &self.m, &routes);
+        self.video
+            .retain(|id| self.bridge.screen(id).is_some_and(bridge::Screen::has_video));
         if (self.m.page, self.m.panel) != (page, panel) {
             self.settle(ctx, page, panel);
         }
         if let Some(local) = &mut self.local {
             local.update(&mut self.m, !self.bridge.failure.is_empty());
         }
-        if !self.m.reduced {
+        let (focused, minimized) =
+            ctx.input(|i| (i.focused, i.viewport().minimized.unwrap_or(false)));
+        if !self.m.reduced && focused && !minimized {
             self.clock += (now - self.previous).min(0.08) as f32;
         }
         self.previous = now;
@@ -328,14 +338,24 @@ impl App {
             };
             self.online.speak(&dialogue.levels(sample), self.m.reduced);
         }
+        let drew_sky = self.sky.drew();
         self.sky.frame(self.clock);
-        // Incoming video has its own repaint signal. Scenery and robots need
-        // the display cadence only while someone can see them.
-        let scenery = !self.m.reduced;
-        if (scenery || self.motion.moving(now)) && ctx.input(|i| i.focused) {
-            ctx.request_repaint()
+        // Incoming video has its own repaint signal via Live::present(). Only run
+        // continuous display-rate repaints when procedural scenery, motion or a
+        // loading spinner is actually visible on a focused window.
+        let waiting = self.m.page == Page::Call
+            && self.m.wanted().iter().any(|id| {
+                self.bridge
+                    .screen(*id)
+                    .is_some_and(|s| !s.has_video() && s.failure.is_empty())
+            });
+        let animate = !self.m.reduced && (drew_sky || waiting);
+        if minimized || !focused {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        } else if animate || self.motion.moving(now) {
+            ctx.request_repaint();
         } else {
-            ctx.request_repaint_after(Duration::from_millis(if self.m.reduced { 120 } else { 50 }));
+            ctx.request_repaint_after(Duration::from_millis(120));
         }
     }
     fn toast(&mut self, ctx: &Context) {

@@ -1,10 +1,11 @@
 //! System H.264 MFTs are asynchronous. Keep one input in flight and
 //! require low-delay Annex B output so a lagging driver can fall back safely.
 use super::*;
+use std::sync::mpsc;
 
 pub(super) struct Hardware {
     activation: IMFActivate,
-    events: IMFMediaEventGenerator,
+    events: mpsc::Receiver<windows::core::Result<u32>>,
     inputs: u32,
 }
 impl Drop for Hardware {
@@ -15,37 +16,63 @@ impl Drop for Hardware {
     }
 }
 impl Hardware {
+    fn new(activation: IMFActivate, events: IMFMediaEventGenerator) -> Self {
+        let (tx, rx) = mpsc::channel();
+        // Both threads live in COM's process-wide MTA, so transferring one owned
+        // COM reference to the blocking event pump is valid and avoids timer polling.
+        let raw = events.into_raw() as usize;
+        std::thread::spawn(move || unsafe {
+            let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let generator = IMFMediaEventGenerator::from_raw(raw as *mut _);
+            loop {
+                let next = generator
+                    .GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))
+                    .and_then(|event| {
+                        event.GetStatus()?.ok()?;
+                        event.GetType()
+                    });
+                let stop = next.is_err();
+                if tx.send(next).is_err() || stop {
+                    break;
+                }
+            }
+            drop(generator);
+            if com {
+                CoUninitialize();
+            }
+        });
+        Self {
+            activation,
+            events: rx,
+            inputs: 0,
+        }
+    }
+
     pub(super) fn wait(&mut self, input: bool) -> Result<()> {
         if input && self.inputs > 0 {
             self.inputs -= 1;
             return Ok(());
         }
-        let start = Instant::now();
+        let deadline = Instant::now() + Duration::from_millis(150);
         loop {
-            ensure!(
-                start.elapsed() < Duration::from_millis(150),
-                "Tempo excedido na GPU"
-            );
-            unsafe {
-                let event = match self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
-                    Ok(ev) => ev,
-                    Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
-                        std::thread::sleep(Duration::from_micros(400));
-                        continue;
-                    }
-                    Err(e) => return Err(e.into()),
-                };
-                event.GetStatus()?.ok()?;
-                let kind = event.GetType()?;
-                if kind == METransformNeedInput.0 as u32 {
-                    if input {
-                        return Ok(());
-                    }
-                    self.inputs += 1;
-                } else if kind == METransformHaveOutput.0 as u32 {
-                    ensure!(!input, "Saída H.264 fora de ordem");
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                bail!("Tempo excedido na GPU");
+            };
+            let kind = match self.events.recv_timeout(left) {
+                Ok(event) => event?,
+                Err(mpsc::RecvTimeoutError::Timeout) => bail!("Tempo excedido na GPU"),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    bail!("Fila de eventos da GPU encerrada")
+                }
+            };
+            if kind == METransformNeedInput.0 as u32 {
+                if input {
                     return Ok(());
                 }
+                self.inputs += 1;
+            } else if kind == METransformHaveOutput.0 as u32 {
+                ensure!(!input, "Saída H.264 fora de ordem");
+                return Ok(());
             }
         }
     }
@@ -54,16 +81,29 @@ impl Hardware {
 impl Codec {
     pub fn encoder(f: Format) -> Result<Self> {
         f.validate()?;
-        Self::hardware_encoder(f, Kind::H264).or_else(|_| Self::new(f, true))
+        Self::hardware_encoder(f, Kind::H264, None).or_else(|_| Self::new(f, true))
     }
     pub(crate) fn encoder_of(f: Format, kind: Kind) -> Result<Self> {
         match kind {
             Kind::H264 => Self::encoder(f),
             Kind::Av1 => {
                 f.validate()?;
-                Self::hardware_encoder(f, kind)
+                Self::hardware_encoder(f, kind, None)
             }
         }
+    }
+    /// Opens a D3D11-aware hardware encoder bound to the capture device so NV12
+    /// textures stay in VRAM without crossing PCIe.
+    pub(crate) fn encoder_d3d11(
+        f: Format,
+        kind: Kind,
+        manager: &crate::capture::D3dManager,
+    ) -> Result<Self> {
+        f.validate()?;
+        Self::hardware_encoder(f, kind, Some(manager))
+    }
+    pub(crate) fn accepts_surface(&self) -> bool {
+        self.d3d_input.is_some()
     }
     pub(crate) fn decoding_on_gpu(&self) -> bool {
         self.dxva.is_some()
@@ -74,7 +114,11 @@ impl Codec {
     pub fn using_gpu(&self) -> bool {
         self.hardware.is_some()
     }
-    fn hardware_encoder(f: Format, codec: Kind) -> Result<Self> {
+    fn hardware_encoder(
+        f: Format,
+        codec: Kind,
+        d3d: Option<&crate::capture::D3dManager>,
+    ) -> Result<Self> {
         unsafe {
             let mut list = std::ptr::null_mut();
             let mut count = 0;
@@ -99,20 +143,24 @@ impl Codec {
                     continue;
                 };
                 let prepare = || -> Result<IMFMediaEventGenerator> {
-                    mft.GetAttributes()?
-                        .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+                    let attrs = mft.GetAttributes()?;
+                    attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+                    if let Some(manager) = d3d {
+                        ensure!(attrs.GetUINT32(&MF_SA_D3D11_AWARE)? != 0);
+                        mft.ProcessMessage(
+                            MFT_MESSAGE_SET_D3D_MANAGER,
+                            manager.raw().as_raw() as usize,
+                        )?;
+                    }
                     Ok(mft.cast()?)
                 };
                 let Ok(events) = prepare() else {
                     let _ = activation.ShutdownObject();
                     continue;
                 };
-                let hw = Hardware {
-                    activation,
-                    events,
-                    inputs: 0,
-                };
-                if let Ok(codec) = Self::configure(f, codec, true, mft, Some(hw)) {
+                let hw = Hardware::new(activation, events);
+                if let Ok(mut codec) = Self::configure(f, codec, true, mft, Some(hw)) {
+                    codec.d3d_input = d3d.cloned();
                     return Ok(codec);
                 }
             }

@@ -61,6 +61,7 @@ pub struct Screen {
     route: String,
     live: Option<Arc<Live>>,
     pub frame: Option<TextureHandle>,
+    pub video_size: Option<Vec2>,
     pub haze: Option<TextureHandle>,
     hazed: Instant,
     taken: Instant,
@@ -86,6 +87,7 @@ impl Screen {
             route,
             live,
             frame: None,
+            video_size: None,
             haze: None,
             hazed: now - Duration::from_secs(9),
             taken: now - Duration::from_secs(9),
@@ -97,10 +99,14 @@ impl Screen {
             failure: String::new(),
         }
     }
+    pub fn has_video(&self) -> bool {
+        self.frame.is_some() || self.video_size.is_some()
+    }
     fn hang_up(&mut self) {
         if let Some(live) = self.live.take() {
             live.end();
         }
+        self.video_size = None;
         self.grant = Grant::default();
         self.link.clear();
         self.code.clear();
@@ -450,6 +456,8 @@ impl Bridge {
                     && s.live.publish()
                 {
                     s.role = Role::Host;
+                    // Host preview is only shown inside the Source dialog before going live.
+                    s.live.set_preview_active(false);
                     m.act(Action::Publish);
                 } else if !self.failure.is_empty() {
                     m.notify(self.failure.clone());
@@ -496,7 +504,7 @@ impl Bridge {
                 if m.guest == Guest::Idle
                     && let Some(s) = m.focus.and_then(|id| self.screen(id))
                     && let Some(live) = &s.live
-                    && s.frame.is_some()
+                    && s.has_video()
                     && !s.view_only
                 {
                     live.send(Command::Request);
@@ -506,7 +514,7 @@ impl Bridge {
             Action::Use if m.guest != Guest::Using => {
                 if m.focus
                     .and_then(|id| self.screen(id))
-                    .is_some_and(|s| s.grant.any() && s.frame.is_some())
+                    .is_some_and(|s| s.grant.any() && s.has_video())
                 {
                     m.act(a);
                 }
@@ -597,7 +605,11 @@ impl Bridge {
         let Some(session) = &self.session else { return };
         let role = session.role;
         let live = session.live.clone();
-        ctx.request_repaint_after(Duration::from_millis(80));
+        let (focused, minimized) =
+            ctx.input(|i| (i.focused, i.viewport().minimized.unwrap_or(false)));
+        live.set_preview_active(role == Role::Preview && !minimized);
+        let idle = minimized || (role == Role::Host && !focused);
+        ctx.request_repaint_after(Duration::from_millis(if idle { 250 } else { 80 }));
         if live.done() {
             let failure = live
                 .failure
@@ -617,7 +629,9 @@ impl Bridge {
             m.notify(msg)
         }
         if let Some(frame) = live.frame.lock().unwrap().take() {
-            show(ctx, &mut self.frame, frame);
+            if role == Role::Preview && !minimized {
+                show(ctx, &mut self.frame, frame);
+            }
             self.shown = true;
         }
         self.stats = live.stats.lock().unwrap().clone();
@@ -638,15 +652,27 @@ impl Bridge {
         }
     }
 
+    #[allow(dead_code)]
     pub fn poll(&mut self, ctx: &Context, m: &mut Model) {
+        self.poll_with(ctx, m, None);
+    }
+
+    pub fn poll_with(
+        &mut self,
+        ctx: &Context,
+        m: &mut Model,
+        mut video: Option<&mut crate::video::Video>,
+    ) {
         if !m.real {
             return;
         }
         self.poll_session(ctx, m);
         let grid = m.stage == Stage::Grid;
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         for s in &mut self.screens {
             let Some(live) = s.live.clone() else { continue };
-            ctx.request_repaint_after(Duration::from_millis(80));
+            live.set_nv12_output(video.is_some());
+            ctx.request_repaint_after(Duration::from_millis(if minimized { 250 } else { 80 }));
             let focused = m.focus == Some(s.id);
             if live.done() {
                 let failure = live.failure.lock().unwrap().take();
@@ -660,17 +686,32 @@ impl Bridge {
             if let Some(msg) = live.notice.lock().unwrap().take() {
                 m.notify(msg)
             }
-            // Smaller tiles need fewer uploads than the screen in focus.
-            let pace = Duration::from_millis(if focused && !grid { 0 } else { 30 });
-            if s.taken.elapsed() >= pace
-                && let Some(frame) = live.frame.lock().unwrap().take()
-            {
-                s.taken = Instant::now();
-                if s.hazed.elapsed() > Duration::from_millis(600) {
-                    s.hazed = s.taken;
-                    show(ctx, &mut s.haze, Arc::new(haze(&frame)));
+            if minimized {
+                let _ = live.frame.lock().unwrap().take();
+                let _ = live.nv12_frame.lock().unwrap().take();
+            } else {
+                // Smaller tiles need fewer uploads than the screen in focus.
+                let pace = Duration::from_millis(if focused && !grid { 0 } else { 30 });
+                if s.taken.elapsed() >= pace {
+                    if let Some(renderer) = video.as_deref_mut()
+                        && let Some(nv12) = live.take_nv12()
+                    {
+                        s.taken = Instant::now();
+                        s.video_size = Some(vec2(nv12.w as f32, nv12.h as f32));
+                        if s.hazed.elapsed() > Duration::from_millis(600) {
+                            s.hazed = s.taken;
+                            show(ctx, &mut s.haze, Arc::new(haze_nv12(&nv12)));
+                        }
+                        renderer.upload(s.id, &nv12);
+                    } else if let Some(frame) = live.frame.lock().unwrap().take() {
+                        s.taken = Instant::now();
+                        if s.hazed.elapsed() > Duration::from_millis(600) {
+                            s.hazed = s.taken;
+                            show(ctx, &mut s.haze, Arc::new(haze(&frame)));
+                        }
+                        show(ctx, &mut s.frame, frame);
+                    }
                 }
-                show(ctx, &mut s.frame, frame);
             }
             s.link = live.link.lock().unwrap().clone();
             s.code = live.fingerprint.lock().unwrap().clone();
@@ -687,6 +728,7 @@ impl Bridge {
             }
             if status == Permission::Pending {
                 s.frame = None;
+                s.video_size = None;
                 m.guest = Guest::Idle;
             } else if grant.any() && matches!(m.guest, Guest::Idle | Guest::Asked(_)) {
                 if changed {
@@ -712,7 +754,7 @@ impl Bridge {
         if let Some(s) = self.screens.iter().find(|s| s.id == id)
             && let Some(live) = &s.live
             && s.grant.any()
-            && s.frame.is_some()
+            && s.has_video()
             && ui.input(|i| i.focused)
         {
             telei::input::forward(ui, frame, live, s.grant, &mut self.modifiers);
@@ -801,6 +843,33 @@ fn show(ctx: &Context, slot: &mut Option<TextureHandle>, image: Arc<ColorImage>)
     }
 }
 
+/// A tiny blurred copy computed directly from NV12 planes without full RGBA conversion.
+fn haze_nv12(frame: &telei::codec::Nv12Frame) -> ColorImage {
+    const W: usize = 48;
+    const H: usize = 27;
+    let (w, h) = (frame.w as usize, frame.h as usize);
+    let mut px = vec![[0f32; 3]; W * H];
+    if w >= 2 && h >= 2 {
+        for (i, out) in px.iter_mut().enumerate() {
+            for k in 0..9 {
+                let x = (((i % W) * 3 + k % 3) * w / (W * 3)).min(w - 1);
+                let y = (((i / W) * 3 + k / 3) * h / (H * 3)).min(h - 1);
+                let luma = (frame.y[y * w + x] as f32 - 16.0).max(0.0) * 1.16438356;
+                let uv_i = (y / 2) * w + (x & !1);
+                let cb = frame.uv[uv_i] as f32 - 128.0;
+                let cr = frame.uv[uv_i + 1] as f32 - 128.0;
+                let r = (luma + 1.79274107 * cr).clamp(0.0, 255.0);
+                let g = (luma - 0.21324861 * cb - 0.53290933 * cr).clamp(0.0, 255.0);
+                let b = (luma + 2.11240179 * cb).clamp(0.0, 255.0);
+                for (v, n) in out.iter_mut().zip([r, g, b]) {
+                    *v += n / 9.;
+                }
+            }
+        }
+    }
+    blur_haze(px, W, H)
+}
+
 /// A tiny blurred copy. Stretched behind the picture it becomes its light.
 fn haze(image: &ColorImage) -> ColorImage {
     const W: usize = 48;
@@ -817,22 +886,26 @@ fn haze(image: &ColorImage) -> ColorImage {
             }
         }
     }
+    blur_haze(px, W, H)
+}
+
+fn blur_haze(mut px: Vec<[f32; 3]>, w: usize, h: usize) -> ColorImage {
     for (dx, dy) in [(1i32, 0i32), (0, 1), (1, 0), (0, 1)] {
         let src = px.clone();
         for (i, out) in px.iter_mut().enumerate() {
-            let (x, y) = ((i % W) as i32, (i / W) as i32);
+            let (x, y) = ((i % w) as i32, (i / w) as i32);
             *out = [0.; 3];
             for k in -4..=4 {
-                let a = (x + dx * k).clamp(0, W as i32 - 1) as usize;
-                let b = (y + dy * k).clamp(0, H as i32 - 1) as usize;
-                for (v, n) in out.iter_mut().zip(src[b * W + a]) {
+                let a = (x + dx * k).clamp(0, w as i32 - 1) as usize;
+                let b = (y + dy * k).clamp(0, h as i32 - 1) as usize;
+                for (v, n) in out.iter_mut().zip(src[b * w + a]) {
                     *v += n / 9.;
                 }
             }
         }
     }
     ColorImage::new(
-        [W, H],
+        [w, h],
         px.iter()
             .map(|c| Color32::from_rgb(c[0] as u8, c[1] as u8, c[2] as u8))
             .collect(),

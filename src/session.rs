@@ -256,6 +256,7 @@ pub struct Live {
     pub room: Mutex<Room>,
     pub tracks: Mutex<Vec<Track>>,
     pub frame: Mutex<Option<Arc<egui::ColorImage>>>,
+    pub nv12_frame: Mutex<Option<Arc<crate::codec::Nv12Frame>>>,
     pub stats: Mutex<String>,
     pub sound: broadcast::Sender<Bytes>,
     pub main: Layer,
@@ -264,6 +265,10 @@ pub struct Live {
     pub(crate) light_rate: AtomicU32,
     /// Opt-in. The host only uses it when every viewer can decode it.
     pub av1: AtomicBool,
+    /// Host UI can turn off local preview rendering while broadcasting in the background.
+    preview_active: AtomicBool,
+    /// Viewer UI with a GPU NV12 shader can skip CPU YUV→RGBA conversion.
+    nv12_output: AtomicBool,
     profile: Profile,
     pub diagnostics: Diagnostics,
     presented: Mutex<Option<Instant>>,
@@ -292,11 +297,14 @@ impl Live {
             room: Default::default(),
             tracks: Mutex::new(tracks),
             frame: Default::default(),
+            nv12_frame: Default::default(),
             stats: Default::default(),
             main: Layer::default(),
             light: Layer::default(),
             light_rate: 0.into(),
             av1: false.into(),
+            preview_active: true.into(),
+            nv12_output: false.into(),
             profile,
             diagnostics: Default::default(),
             presented: Default::default(),
@@ -312,6 +320,15 @@ impl Live {
     }
     pub fn profile(&self) -> Profile {
         self.profile
+    }
+    pub fn set_preview_active(&self, active: bool) {
+        self.preview_active.store(active, Relaxed);
+    }
+    pub fn set_nv12_output(&self, on: bool) {
+        self.nv12_output.store(on, Relaxed);
+    }
+    pub fn nv12_output(&self) -> bool {
+        self.nv12_output.load(Relaxed)
     }
     pub fn done(&self) -> bool {
         self.stop.load(Acquire)
@@ -350,6 +367,23 @@ impl Live {
         count.shown.fetch_add(1, Relaxed);
         *self.presented.lock().unwrap() = Some(Instant::now());
         self.ctx.request_repaint();
+    }
+    pub(crate) fn present_nv12(&self, frame: Arc<crate::codec::Nv12Frame>) {
+        let old = self.nv12_frame.lock().unwrap().replace(frame);
+        let count = &self.diagnostics;
+        if old.is_some() {
+            count.replaced.fetch_add(1, Relaxed);
+        }
+        count.shown.fetch_add(1, Relaxed);
+        *self.presented.lock().unwrap() = Some(Instant::now());
+        self.ctx.request_repaint();
+    }
+    pub fn take_nv12(&self) -> Option<Arc<crate::codec::Nv12Frame>> {
+        let frame = self.nv12_frame.lock().unwrap().take()?;
+        if let Some(at) = self.presented.lock().unwrap().take() {
+            self.diagnostics.present.record(at.elapsed());
+        }
+        Some(frame)
     }
     /// The newest picture, if the interface has not drawn it yet.
     pub fn take_frame(&self) -> Option<Arc<egui::ColorImage>> {
@@ -527,6 +561,8 @@ fn bitrate_bounds_and_recovery_over_a_long_session() {
 }
 
 fn produce(l: &Arc<Live>, screen: Target, f: Format) -> Result<()> {
+    use crate::capture::{Captured, GpuTexture};
+    use std::sync::Condvar;
     use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
     struct Apartment;
     impl Drop for Apartment {
@@ -534,6 +570,21 @@ fn produce(l: &Arc<Live>, screen: Target, f: Format) -> Result<()> {
             unsafe { RoUninitialize() };
         }
     }
+    enum FrameData {
+        Gpu(Arc<GpuTexture>),
+        Cpu(Vec<u8>),
+    }
+    #[derive(Default)]
+    struct Mailbox {
+        latest: Option<FrameData>,
+        light_bgra: Option<Vec<u8>>,
+        recycle: Vec<u8>,
+        watching: bool,
+        gpu_failed: bool,
+        stop: bool,
+        error: Option<anyhow::Error>,
+    }
+
     unsafe {
         RoInitialize(RO_INIT_MULTITHREADED)?;
     }
@@ -541,111 +592,255 @@ fn produce(l: &Arc<Live>, screen: Target, f: Format) -> Result<()> {
     let _media = Media::start()?;
     f.validate()?;
     let mut cap = Capture::new(screen.clone()).context("Captura do Windows")?;
-    let mut out = Broadcaster::new(l, f);
-    let mut promoted = false;
-    let mut frame = Vec::new();
-    let (w, h) = (f.w, f.h);
-    let mut last = Instant::now();
-    let mut refreshed = false;
-    let mut next_view = last;
-    let preview_period = Duration::from_secs(1) / 30;
-    let mut stats = last;
-    let period = Duration::from_secs_f64(1. / f.fps as f64);
-    let mut due = Instant::now();
-    while !l.done() {
-        let preview = !l.published.load(Acquire);
-        if !preview && !promoted {
-            promoted = true;
-            frame.clear();
-            last = Instant::now();
-            refreshed = false;
-        }
-        let watching = promoted && out.sync(l)?;
-        let had_frame = !frame.is_empty();
-        let start = Instant::now();
-        let new = cap.read(w, h, &mut frame)?;
-        if new {
-            l.diagnostics.capture.record(start.elapsed());
-        }
-        if had_frame && frame.is_empty() {
-            last = Instant::now();
-            refreshed = false;
-        }
-        if new {
-            last = Instant::now();
-            refreshed = false;
-        } else if !refreshed
-            && last.elapsed() >= Duration::from_millis(if frame.is_empty() { 600 } else { 6000 })
-        {
-            cap.refresh().context("Atualização da captura")?;
-            refreshed = true;
-        }
-        ensure!(
-            last.elapsed() < Duration::from_secs(10),
-            "Sem novos quadros da fonte"
-        );
-        if !frame.is_empty() && (new || (watching && out.due(l))) {
-            let now = Instant::now();
-            if now >= next_view {
-                // Keep the preview on a separate 30 Hz clock. Rounding each
-                // interval up to a capture boundary loses frames at 60 Hz.
-                next_view += preview_period;
-                if next_view <= now {
-                    next_view = now + preview_period;
+    let d3d = cap.device_manager();
+    let light_plan = crate::broadcaster::light_plan(f, l.profile());
+    let mailbox = (
+        Mutex::new(Mailbox {
+            gpu_failed: d3d.is_none(),
+            ..Default::default()
+        }),
+        Condvar::new(),
+    );
+
+    thread::scope(|scope| -> Result<()> {
+        let encoder_thread = scope.spawn(|| {
+            let run = || -> Result<()> {
+                let _media = Media::start()?;
+                let mut out = Broadcaster::with_d3d(l, f, d3d);
+                let mut promoted = false;
+                let mut last_frame: Option<FrameData> = None;
+                let mut stats = Instant::now();
+                while !l.done() {
+                    if !promoted && l.published.load(Acquire) {
+                        promoted = true;
+                        last_frame = None;
+                    }
+                    let watching = promoted && out.sync(l)?;
+                    let (incoming, light_bgra, stop) = {
+                        let mut m = mailbox.0.lock().unwrap();
+                        m.watching = watching;
+                        let wait_for = Duration::from_millis(if watching { 12 } else { 35 });
+                        let (mut m, _) = mailbox
+                            .1
+                            .wait_timeout_while(m, wait_for, |m| {
+                                !m.stop && m.latest.is_none() && !l.done()
+                            })
+                            .unwrap();
+                        let incoming = m.latest.take();
+                        let light_bgra = m.light_bgra.take();
+                        (incoming, light_bgra, m.stop)
+                    };
+                    if stop || l.done() {
+                        break;
+                    }
+                    let new = incoming.is_some();
+                    if let Some(next) = incoming {
+                        let prev = last_frame.replace(next);
+                        if let Some(FrameData::Cpu(old)) = prev {
+                            mailbox.0.lock().unwrap().recycle = old;
+                        }
+                    }
+                    if watching
+                        && let Some(current) = &last_frame
+                        && (new || out.due(l) || light_bgra.is_some())
+                    {
+                        match current {
+                            FrameData::Gpu(tex) => {
+                                if !out.push_surface(l, tex, light_bgra, new)? {
+                                    mailbox.0.lock().unwrap().gpu_failed = true;
+                                    last_frame = None;
+                                }
+                            }
+                            FrameData::Cpu(bgra) => {
+                                out.push(l, bgra, new)?;
+                            }
+                        }
+                    }
+                    if stats.elapsed() >= Duration::from_secs(1) {
+                        let seconds = stats.elapsed().as_secs_f32();
+                        if watching && l.main.video.receiver_count() > 0 {
+                            *l.stats.lock().unwrap() = format!(
+                                "{:.0} fps   ·   {:.1} Mb/s   ·   alvo {} Mb/s   ·   {} {}",
+                                out.main.frames as f32 / seconds,
+                                out.main.bytes as f32 * 8e-6 / seconds,
+                                out.main.rate.target,
+                                out.main.kind().name(),
+                                if out.main.using_gpu() { "GPU" } else { "CPU" }
+                            );
+                        } else if !watching {
+                            l.stats.lock().unwrap().clear();
+                        }
+                        out.main.frames = 0;
+                        out.main.bytes = 0;
+                        stats = Instant::now();
+                    }
                 }
-                let step = w.div_ceil(680) as usize;
-                let (pw, ph) = (w as usize / step, h as usize / step);
-                let mut pixels = Vec::with_capacity(pw * ph);
-                for row in frame.chunks_exact(w as usize * 4).step_by(step).take(ph) {
-                    pixels.extend(
-                        row.as_chunks::<4>()
-                            .0
-                            .iter()
-                            .step_by(step)
-                            .take(pw)
-                            .map(|p| egui::Color32::from_rgb(p[2], p[1], p[0])),
-                    );
+                Ok(())
+            };
+            if let Err(err) = run() {
+                let mut m = mailbox.0.lock().unwrap();
+                m.error = Some(err);
+                m.stop = true;
+                mailbox.1.notify_all();
+            }
+        });
+
+        let capture_result = (|| -> Result<()> {
+            let mut promoted = false;
+            let mut has_frame = false;
+            let mut frame = Vec::new();
+            let mut light_buf = Vec::new();
+            let (w, h) = (f.w, f.h);
+            let mut last = Instant::now();
+            let mut refreshed = false;
+            let mut next_view = last;
+            let preview_period = Duration::from_secs(1) / 30;
+            let mut light_sent = last - Duration::from_secs(1);
+            let mut screen_check = last;
+            let period = Duration::from_secs_f64(1. / f.fps as f64);
+            let mut due = Instant::now();
+
+            while !l.done() {
+                let preview = !l.published.load(Acquire);
+                if !preview && !promoted {
+                    promoted = true;
+                    has_frame = false;
+                    frame.clear();
+                    last = Instant::now();
+                    refreshed = false;
                 }
-                l.present(Arc::new(egui::ColorImage::new([pw, ph], pixels)));
-            }
-            if watching {
-                out.push(l, &frame, new)?;
-            }
-        }
-        if stats.elapsed() >= Duration::from_secs(1) {
-            screen.check()?;
-            let seconds = stats.elapsed().as_secs_f32();
-            if watching && l.main.video.receiver_count() > 0 {
-                *l.stats.lock().unwrap() = format!(
-                    "{:.0} fps   ·   {:.1} Mb/s   ·   alvo {} Mb/s   ·   {} {}",
-                    out.main.frames as f32 / seconds,
-                    out.main.bytes as f32 * 8e-6 / seconds,
-                    out.main.rate.target,
-                    out.main.kind().name(),
-                    if out.main.using_gpu() { "GPU" } else { "CPU" }
+                let (watching, allow_gpu) = {
+                    let mut m = mailbox.0.lock().unwrap();
+                    if let Some(err) = m.error.take() {
+                        return Err(err);
+                    }
+                    if frame.is_empty() && !m.recycle.is_empty() {
+                        frame = std::mem::take(&mut m.recycle);
+                    }
+                    (m.watching, !m.gpu_failed)
+                };
+                let now = Instant::now();
+                let want_preview = l.preview_active.load(Relaxed) && now >= next_view;
+                let light_target = if watching
+                    && allow_gpu
+                    && l.light.video.receiver_count() > 0
+                    && l.light_rate.load(Acquire) > 0
+                    && let Some((lf, gap)) = light_plan
+                    && (light_sent.elapsed() >= gap
+                        || (l.light.refresh.load(Relaxed)
+                            && light_sent.elapsed() >= Duration::from_millis(250)))
+                {
+                    Some((lf.w, lf.h))
+                } else {
+                    None
+                };
+                let mut preview_img = None;
+                let start = Instant::now();
+                let captured = cap.read_gpu(
+                    w,
+                    h,
+                    allow_gpu,
+                    want_preview,
+                    &mut preview_img,
+                    light_target.map(|dim| (dim, &mut light_buf)),
+                    &mut frame,
+                )?;
+                let new = !matches!(captured, Captured::None);
+                if new {
+                    l.diagnostics.capture.record(start.elapsed());
+                    has_frame = true;
+                    last = Instant::now();
+                    refreshed = false;
+                } else if has_frame && frame.is_empty() && !allow_gpu {
+                    last = Instant::now();
+                    refreshed = false;
+                } else if !refreshed
+                    && last.elapsed()
+                        >= Duration::from_millis(if !has_frame { 600 } else { 6000 })
+                {
+                    cap.refresh().context("Atualização da captura")?;
+                    refreshed = true;
+                }
+                ensure!(
+                    last.elapsed() < Duration::from_secs(10),
+                    "Sem novos quadros da fonte"
                 );
-            } else if !watching {
-                l.stats.lock().unwrap().clear();
+                match captured {
+                    Captured::Gpu(tex) => {
+                        if let Some(img) = preview_img {
+                            next_view += preview_period;
+                            if next_view <= now {
+                                next_view = now + preview_period;
+                            }
+                            l.present(img);
+                        }
+                        let mut m = mailbox.0.lock().unwrap();
+                        m.latest = Some(FrameData::Gpu(tex));
+                        if light_target.is_some() && !light_buf.is_empty() {
+                            light_sent = Instant::now();
+                            m.light_bgra = Some(std::mem::take(&mut light_buf));
+                        }
+                        mailbox.1.notify_one();
+                    }
+                    Captured::Cpu => {
+                        if want_preview {
+                            next_view += preview_period;
+                            if next_view <= now {
+                                next_view = now + preview_period;
+                            }
+                            let step = w.div_ceil(680) as usize;
+                            let (pw, ph) = (w as usize / step, h as usize / step);
+                            let mut pixels = Vec::with_capacity(pw * ph);
+                            for row in frame.chunks_exact(w as usize * 4).step_by(step).take(ph) {
+                                pixels.extend(
+                                    row.as_chunks::<4>()
+                                        .0
+                                        .iter()
+                                        .step_by(step)
+                                        .take(pw)
+                                        .map(|p| egui::Color32::from_rgb(p[2], p[1], p[0])),
+                                );
+                            }
+                            l.present(Arc::new(egui::ColorImage::new([pw, ph], pixels)));
+                        }
+                        let mut m = mailbox.0.lock().unwrap();
+                        let next_buf = std::mem::take(&mut m.recycle);
+                        let sent = std::mem::replace(&mut frame, next_buf);
+                        if let Some(FrameData::Cpu(old)) = m.latest.replace(FrameData::Cpu(sent)) {
+                            m.recycle = old;
+                        }
+                        mailbox.1.notify_one();
+                    }
+                    Captured::None => {}
+                }
+                if screen_check.elapsed() >= Duration::from_secs(1) {
+                    screen.check()?;
+                    screen_check = Instant::now();
+                }
+                if watching && !new && last.elapsed() < Duration::from_millis(65) && due <= Instant::now() {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                due += if watching {
+                    period
+                } else {
+                    Duration::from_millis(33)
+                };
+                due = due.max(Instant::now() - period);
+                thread::sleep(due.saturating_duration_since(Instant::now()));
             }
-            out.main.frames = 0;
-            out.main.bytes = 0;
-            stats = Instant::now();
+            Ok(())
+        })();
+
+        {
+            let mut m = mailbox.0.lock().unwrap();
+            m.stop = true;
+            mailbox.1.notify_all();
         }
-        // Poll just past a missing refresh instead of losing another full
-        // 16.7 ms interval when WGC and the encoder drift out of phase.
-        if watching && !new && last.elapsed() < Duration::from_millis(65) && due <= Instant::now() {
-            thread::sleep(Duration::from_millis(1));
-            continue;
+        let _ = encoder_thread.join();
+        if let Some(err) = mailbox.0.lock().unwrap().error.take() {
+            return Err(err);
         }
-        due += if watching {
-            period
-        } else {
-            Duration::from_millis(33)
-        };
-        // Compensate for timing jitter of up to a single capture period.
-        // Do not repay older scheduling debt with a burst of stale frames.
-        due = due.max(Instant::now() - period);
-        thread::sleep(due.saturating_duration_since(Instant::now()));
-    }
-    Ok(())
+        capture_result
+    })
 }

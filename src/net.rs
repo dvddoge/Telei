@@ -27,6 +27,7 @@ mod caps {
 }
 
 mod inbox;
+pub(crate) mod ladder;
 pub(crate) mod rtc;
 use inbox::{Inbox, Incoming};
 
@@ -78,6 +79,11 @@ fn clear_guest(l: &Live) {
     l.outbox.clear();
 }
 
+enum DecodedFrame {
+    Rgba(Arc<eframe::egui::ColorImage>),
+    Nv12(Arc<crate::codec::Nv12Frame>),
+}
+
 async fn show_frames(
     l: &Arc<Live>,
     inbox: Arc<Inbox>,
@@ -93,7 +99,7 @@ async fn show_frames(
     let _close = Close(inbox.clone());
     // Per-connection channel. A decoder finishing after a disconnect cannot
     // replace a new session's frame or stop the next connection.
-    let (output, mut decoded) = mpsc::channel::<Result<Arc<eframe::egui::ColorImage>>>(1);
+    let (output, mut decoded) = mpsc::channel::<Result<DecodedFrame>>(1);
     let (queue, live) = (inbox.clone(), l.clone());
     spawn_media(move || {
         if let Err(e) = decode(&live, &queue, &output) {
@@ -106,12 +112,22 @@ async fn show_frames(
         let mut received = bytes();
         while !l.done() {
             // Even static sources send a frame every second.
-            let rgba = timeout(Duration::from_secs(10), decoded.recv())
+            let frame = timeout(Duration::from_secs(10), decoded.recv())
                 .await
                 .context("Sem vídeo do anfitrião")?
                 .context("Decodificador encerrado")??;
-            let [w, h] = rgba.size;
-            l.present(rgba);
+            let [w, h] = match frame {
+                DecodedFrame::Rgba(rgba) => {
+                    let sz = rgba.size;
+                    l.present(rgba);
+                    sz
+                }
+                DecodedFrame::Nv12(nv12) => {
+                    let sz = nv12.size();
+                    l.present_nv12(nv12);
+                    sz
+                }
+            };
             count += 1;
             if epoch.elapsed() >= Duration::from_secs(1) {
                 let now = bytes();
@@ -161,11 +177,7 @@ async fn show_frames(
     tokio::select! {r=display=>r, r=catch_up=>r}
 }
 
-fn decode(
-    l: &Live,
-    inbox: &Inbox,
-    output: &mpsc::Sender<Result<Arc<eframe::egui::ColorImage>>>,
-) -> Result<()> {
+fn decode(l: &Live, inbox: &Inbox, output: &mpsc::Sender<Result<DecodedFrame>>) -> Result<()> {
     let _media = Media::start()?;
     let mut decoder: Option<(Format, Kind, Codec)> = None;
     let mut skipped = 0;
@@ -188,16 +200,21 @@ fn decode(
         let present = left < 5 || skipped >= 2;
         skipped = if present { 0 } else { skipped + 1 };
         let start = Instant::now();
-        let image = dec.decode(&frame.data, present)?;
+        let decoded = if l.nv12_output() {
+            dec.decode_nv12(&frame.data, present)?
+                .map(DecodedFrame::Nv12)
+        } else {
+            dec.decode(&frame.data, present)?.map(DecodedFrame::Rgba)
+        };
         l.diagnostics.queued.store(left as u32, Relaxed);
-        if let Some(rgba) = image {
+        if let Some(frame_out) = decoded {
             l.diagnostics.decode.record(start.elapsed());
             let mut link = l.diagnostics.link.lock().unwrap();
             link.size = (frame.format.w, frame.format.h);
             link.codec = frame.kind.name();
             link.hardware = dec.decoding_on_gpu();
             drop(link);
-            if output.blocking_send(Ok(rgba)).is_err() {
+            if output.blocking_send(Ok(frame_out)).is_err() {
                 break;
             }
         }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::diagnostics::Link;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 
 #[derive(Serialize, Deserialize)]
 enum Control {
@@ -69,6 +70,9 @@ pub(super) async fn serve(
         });
     }
     send(&w.ctrl, Control::Access(initial)).await?;
+    let rtt_ms = AtomicU32::new(0);
+    let behind = AtomicU32::new(0);
+    let active_light = AtomicBool::new(false);
     let monitor = async {
         let start = Instant::now();
         let mut pulse = tokio::time::interval(Duration::from_millis(400));
@@ -100,6 +104,7 @@ pub(super) async fn serve(
                             let ms=millis(start).saturating_sub(t);
                             if ms<2500{
                                 last=Instant::now();
+                                rtt_ms.store(ms as u32,Relaxed);
                                 if let Some(p)=l.room.lock().unwrap().peers.iter_mut().find(|p|p.id==id){
                                     p.link=label(ms as u32);
                                     p.report.rtt_ms=ms as u32;
@@ -107,7 +112,12 @@ pub(super) async fn serve(
                             }
                         }
                         Control::Command(Command::Refresh)=>{
-                            if refresh.elapsed()>=Duration::from_secs(1){l.main.refresh.store(true,Release);refresh=Instant::now();}
+                            if refresh.elapsed()>=Duration::from_secs(1){
+                                behind.fetch_add(1,Relaxed);
+                                let layer = if active_light.load(Relaxed) { &l.light } else { &l.main };
+                                layer.refresh.store(true,Release);
+                                refresh=Instant::now();
+                            }
                         }
                         Control::Command(cmd)=>if let Some(d)=display{l.room.lock().unwrap().command(id,d,cmd)},
                         _=>bail!("Comando inválido")
@@ -118,63 +128,239 @@ pub(super) async fn serve(
     };
     tokio::select! {
         r=monitor=>r,
-        r=video(l,&w.video,id)=>r,
+        r=video(l,&w.video,id,&rtt_ms,&behind,&active_light)=>r,
         r=audio_packets(l,&w.audio)=>r,
         _=w.frames.recv()=>bail!("Vídeo inesperado"),
         _=w.sound.recv()=>bail!("Áudio inesperado"),
     }
 }
 
+struct RtcBudget {
+    since: Instant,
+    rtt_floor: u32,
+    written: u64,
+    blocked: Duration,
+    slow_samples: u8,
+}
+impl RtcBudget {
+    fn new(rtt_ms: u32) -> Self {
+        Self {
+            since: Instant::now(),
+            rtt_floor: rtt_ms,
+            written: 0,
+            blocked: Duration::ZERO,
+            slow_samples: 0,
+        }
+    }
+    fn wrote(&mut self, len: usize, wait: Duration) {
+        self.written += len as u64;
+        self.blocked += wait;
+    }
+    /// Samples every 500 ms (or 150 ms under drop strain) and returns the
+    /// estimated sustainable rate in Mb/s when the WebRTC path is congested.
+    fn sample(&mut self, rtt_ms: u32, queued: usize, strain: bool) -> Option<Option<u32>> {
+        let elapsed = self.since.elapsed();
+        if elapsed < Duration::from_millis(if strain { 150 } else { 500 }) {
+            if strain {
+                self.slow_samples = 2;
+            }
+            return None;
+        }
+        if rtt_ms > 0 {
+            self.rtt_floor = if self.rtt_floor == 0 {
+                rtt_ms
+            } else {
+                self.rtt_floor.min(rtt_ms)
+            };
+        }
+        let sent = self.written.saturating_sub(queued as u64);
+        let rtt_bloated = rtt_ms > 0
+            && self.rtt_floor > 0
+            && rtt_ms > self.rtt_floor.saturating_mul(2).saturating_add(65)
+            && self.written > 96 * 1024;
+        let slow = self.blocked > elapsed.mul_f32(0.45)
+            || (queued > 128 * 1024 && queued as u64 > self.written / 4)
+            || rtt_bloated;
+        self.slow_samples = if slow {
+            self.slow_samples.saturating_add(1)
+        } else {
+            0
+        };
+        let result = if strain || self.slow_samples >= 2 || queued > 384 * 1024 {
+            self.slow_samples = 0;
+            let mbps = (sent as f64 * 8e-6 * 0.85 / elapsed.as_secs_f64()) as u32;
+            Some(mbps.max(1))
+        } else {
+            None
+        };
+        self.since = Instant::now();
+        self.written = 0;
+        self.blocked = Duration::ZERO;
+        Some(result)
+    }
+}
+
 // Bounded SCTP messages, independent of negotiated maximum message size.
 const CHUNK: usize = 12 * 1024;
-async fn video(l: &Live, dc: &Dc, id: u64) -> Result<()> {
+const WATCH: Duration = Duration::from_millis(250);
+async fn video(
+    l: &Live,
+    dc: &Dc,
+    id: u64,
+    rtt_ms: &AtomicU32,
+    behind: &AtomicU32,
+    active_light: &AtomicBool,
+) -> Result<()> {
+    use crate::net::ladder::{Ladder, Sample, Step};
+    let offered = || l.light_rate.load(Acquire) > 0;
+    let company = |light: bool| {
+        l.main
+            .video
+            .receiver_count()
+            .saturating_sub(usize::from(!light))
+    };
+    let mut ladder = Ladder::new(false, Instant::now());
     let mut rx = l.main.video.subscribe();
+    let mut next: Option<broadcast::Receiver<Packet>> = None;
     let mut waiting = true;
+    let mut budget = RtcBudget::new(rtt_ms.load(Relaxed));
+    let mut behind_since = Instant::now();
     l.main.refresh.store(true, Release);
+    active_light.store(false, Relaxed);
     loop {
-        let p = match rx.recv().await {
-            Ok(p) => p,
+        if ladder.light && !offered() {
+            ladder.go(false, Instant::now());
+            if active_light.load(Relaxed) {
+                if company(true) == 0 {
+                    let rate = l.light.rate.load(Relaxed) + 2;
+                    l.main.rate_hint.fetch_min(rate, Relaxed);
+                }
+                l.main.refresh.store(true, Release);
+                next = Some(l.main.video.subscribe());
+            }
+        }
+        let received = tokio::select! {
+            biased;
+            frame = async { next.as_mut().unwrap().recv().await }, if next.is_some() => {
+                match frame {
+                    Ok(p) if p.idr => {
+                        rx = next.take().unwrap();
+                        active_light.store(ladder.light, Relaxed);
+                        waiting = false;
+                        Ok(p)
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(e) => Err(e),
+                }
+            }
+            frame = rx.recv() => frame,
+            _ = sleep(WATCH) => continue,
+        };
+        let layer = if active_light.load(Relaxed) {
+            &l.light
+        } else {
+            &l.main
+        };
+        let mut strain = false;
+        match received {
+            Ok(p) => {
+                if waiting && !p.idr {
+                    if dc.buffered_amount().await < 96 * 1024 {
+                        layer.refresh.store(true, Release);
+                    }
+                    continue;
+                }
+                let queued = dc.buffered_amount().await;
+                if queued > 384 * 1024 || (!p.idr && p.at.elapsed() > Duration::from_millis(250)) {
+                    waiting = true;
+                    strain = true;
+                    if queued < 384 * 1024 {
+                        layer.refresh.store(true, Release);
+                    }
+                    if let Some(peer) = l.room.lock().unwrap().peers.iter_mut().find(|p| p.id == id)
+                    {
+                        peer.report.total_drops += 1;
+                    }
+                } else {
+                    waiting = false;
+                    ensure!((1..=VIDEO_LIMIT).contains(&p.data.len()));
+                    let start = Instant::now();
+                    let header = postcard::to_allocvec(&(p.format, p.kind, p.data.len() as u32))?;
+                    dc.send(&header.into()).await?;
+                    let mut blocked = Duration::ZERO;
+                    for offset in (0..p.data.len()).step_by(CHUNK) {
+                        let wait_start = Instant::now();
+                        while dc.buffered_amount().await > 384 * 1024 {
+                            sleep(Duration::from_millis(2)).await;
+                        }
+                        blocked += wait_start.elapsed();
+                        dc.send(&p.data.slice(offset..(offset + CHUNK).min(p.data.len())))
+                            .await?;
+                    }
+                    budget.wrote(p.data.len(), blocked.max(start.elapsed().saturating_sub(Duration::from_millis(2))));
+                    if let Some(peer) = l.room.lock().unwrap().peers.iter_mut().find(|p| p.id == id)
+                    {
+                        peer.report.size = (p.format.w, p.format.h);
+                        peer.report.codec = p.kind.name();
+                        peer.report.audio_kbps = 96;
+                        peer.report.light = active_light.load(Relaxed);
+                        peer.report.queue_ms = p.at.elapsed().as_millis() as u32;
+                    }
+                }
+            }
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 waiting = true;
-                l.main.refresh.store(true, Release);
-                continue;
+                strain = true;
+                layer.refresh.store(true, Release);
             }
             Err(_) => bail!("Vídeo encerrado"),
-        };
-        if waiting && !p.idr {
-            if dc.buffered_amount().await < 96 * 1024 {
-                l.main.refresh.store(true, Release);
-            }
-            continue;
         }
         let queued = dc.buffered_amount().await;
-        if queued > 384 * 1024 || (!p.idr && p.at.elapsed() > Duration::from_millis(250)) {
-            waiting = true;
-            l.main.congested.store(true, Relaxed);
-            if queued < 384 * 1024 {
-                l.main.refresh.store(true, Release);
-            }
-            if let Some(p) = l.room.lock().unwrap().peers.iter_mut().find(|p| p.id == id) {
-                p.report.total_drops += 1;
-            }
+        let Some(mut congested) = budget.sample(rtt_ms.load(Relaxed), queued, strain) else {
+            continue;
+        };
+        let floor = l.light_rate.load(Acquire);
+        if behind_since.elapsed() > Duration::from_secs(10) {
+            behind_since = Instant::now();
+            behind.store(0, Relaxed);
+        } else if !ladder.light && behind.load(Relaxed) >= 3 && offered() {
+            behind.store(0, Relaxed);
+            congested = Some(congested.map_or(floor, |rate| rate.min(floor)));
+        }
+        if next.is_some() {
             continue;
         }
-        waiting = false;
-        ensure!((1..=VIDEO_LIMIT).contains(&p.data.len()));
-        let header = postcard::to_allocvec(&(p.format, p.kind, p.data.len() as u32))?;
-        dc.send(&header.into()).await?;
-        for offset in (0..p.data.len()).step_by(CHUNK) {
-            while dc.buffered_amount().await > 384 * 1024 {
-                sleep(Duration::from_millis(2)).await;
+        let step = ladder.update(
+            Sample {
+                congested,
+                full: l.main.rate.load(Relaxed),
+                company: company(ladder.light),
+                floor,
+                available: offered(),
+                shared_relay: false,
+            },
+            Instant::now(),
+        );
+        match step {
+            Step::Stay => (),
+            Step::Lower(rate) => {
+                layer.rate_hint.fetch_min(rate.max(1), Relaxed);
+                layer.congested.store(true, Relaxed);
             }
-            dc.send(&p.data.slice(offset..(offset + CHUNK).min(p.data.len())))
-                .await?;
-        }
-        if let Some(peer) = l.room.lock().unwrap().peers.iter_mut().find(|p| p.id == id) {
-            peer.report.size = (p.format.w, p.format.h);
-            peer.report.codec = p.kind.name();
-            peer.report.audio_kbps = 96;
-            peer.report.queue_ms = p.at.elapsed().as_millis() as u32;
+            Step::Light => {
+                if let Some(rate) = congested {
+                    l.light.rate_hint.fetch_min(rate, Relaxed);
+                }
+                l.light.refresh.store(true, Release);
+                next = Some(l.light.video.subscribe());
+            }
+            Step::Full => {
+                if company(true) == 0 {
+                    l.main.rate_hint.fetch_min(floor + 2, Relaxed);
+                }
+                l.main.refresh.store(true, Release);
+                next = Some(l.main.video.subscribe());
+            }
         }
     }
 }

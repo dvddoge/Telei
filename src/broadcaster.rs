@@ -13,11 +13,15 @@ use std::{
 };
 
 const KEY_GAP: Duration = Duration::from_millis(250);
+/// Viewers and loss recovery request IDRs on demand; periodic keys stay rare.
+const MAX_KEY_GAP: Duration = Duration::from_secs(30);
 
 pub(crate) struct Stream {
     format: Format,
     pub rate: Bitrate,
     encoder: Option<Codec>,
+    d3d: Option<capture::D3dManager>,
+    d3d_failed: bool,
     av1_failed: bool,
     last_key: Instant,
     last_sent: Instant,
@@ -29,19 +33,34 @@ pub(crate) struct Stream {
 }
 impl Stream {
     pub fn new(format: Format) -> Self {
+        Self::with_d3d(format, None)
+    }
+
+    pub fn with_d3d(format: Format, d3d: Option<capture::D3dManager>) -> Self {
         let now = Instant::now();
         Self {
             format,
             rate: Bitrate::new(format.mbps),
             encoder: None,
+            d3d,
+            d3d_failed: false,
             av1_failed: false,
-            last_key: now - Duration::from_secs(4),
+            last_key: now - MAX_KEY_GAP,
             last_sent: now,
             frames: 0,
             bytes: 0,
             #[cfg(test)]
             stall: Duration::ZERO,
         }
+    }
+
+    pub fn accepts_surface(&self) -> bool {
+        self.d3d.is_some()
+            && !self.d3d_failed
+            && self
+                .encoder
+                .as_ref()
+                .is_none_or(Codec::accepts_surface)
     }
 
     pub fn using_gpu(&self) -> bool {
@@ -80,6 +99,20 @@ impl Stream {
             mbps: self.rate.target,
             ..self.format
         };
+        if let Some(manager) = self.d3d.as_ref().filter(|_| !self.d3d_failed) {
+            if let Ok(enc) = Codec::encoder_d3d11(format, kind, manager) {
+                self.encoder = Some(enc);
+                return Ok(());
+            }
+            if kind == Kind::Av1 {
+                self.av1_failed = true;
+                if let Ok(enc) = Codec::encoder_d3d11(format, Kind::H264, manager) {
+                    self.encoder = Some(enc);
+                    return Ok(());
+                }
+            }
+            self.d3d_failed = true;
+        }
         self.encoder = Some(match Codec::encoder_of(format, kind) {
             Ok(enc) => enc,
             Err(_) if kind == Kind::Av1 => {
@@ -98,26 +131,7 @@ impl Stream {
                 || self.last_sent.elapsed() >= Duration::from_secs(1))
     }
 
-    pub fn push(&mut self, layer: &Layer, bgra: &[u8], time: &Timing) -> Result<()> {
-        let Some(enc) = self.encoder.as_mut() else {
-            return Ok(());
-        };
-        // Simultaneous viewers and slow links must not trigger a storm of
-        // large keyframes on the shared encoder.
-        let force = (self.last_key.elapsed() >= KEY_GAP && layer.refresh.swap(false, AcqRel))
-            || self.last_key.elapsed() >= Duration::from_secs(4);
-        #[cfg(test)]
-        std::thread::sleep(std::mem::take(&mut self.stall));
-        let start = Instant::now();
-        let batch = match enc.compress(bgra, force) {
-            Err(_) if enc.kind() == Kind::Av1 => {
-                self.av1_failed = true;
-                self.open(Kind::H264)?;
-                self.encoder.as_mut().unwrap().compress(bgra, true)?
-            }
-            other => other?,
-        };
-        time.record(start.elapsed());
+    fn emit(&mut self, layer: &Layer, batch: Vec<Vec<u8>>) {
         let kind = self.kind();
         for data in batch {
             let key = kind.is_key(&data);
@@ -136,6 +150,78 @@ impl Stream {
                 kind,
             });
         }
+    }
+
+    /// Zero-copy encode from a D3D11 NV12 texture. Returns `Ok(false)` if the
+    /// driver rejects D3D11 input, allowing the caller to switch to CPU readback.
+    pub fn push_surface(
+        &mut self,
+        layer: &Layer,
+        surface: &capture::GpuTexture,
+        time: &Timing,
+    ) -> Result<bool> {
+        let Some(enc) = self.encoder.as_mut() else {
+            return Ok(self.accepts_surface());
+        };
+        if !enc.accepts_surface() {
+            return Ok(false);
+        }
+        let force = (self.last_key.elapsed() >= KEY_GAP && layer.refresh.swap(false, AcqRel))
+            || self.last_key.elapsed() >= MAX_KEY_GAP;
+        #[cfg(test)]
+        std::thread::sleep(std::mem::take(&mut self.stall));
+        let start = Instant::now();
+        let batch = match enc.compress_surface(surface, force) {
+            Ok(batch) => batch,
+            Err(_) if enc.kind() == Kind::Av1 => {
+                self.av1_failed = true;
+                self.open(Kind::H264)?;
+                let next = self.encoder.as_mut().unwrap();
+                if !next.accepts_surface() {
+                    return Ok(false);
+                }
+                match next.compress_surface(surface, true) {
+                    Ok(batch) => batch,
+                    Err(_) => {
+                        self.d3d_failed = true;
+                        self.open(Kind::H264)?;
+                        return Ok(false);
+                    }
+                }
+            }
+            Err(_) => {
+                let kind = enc.kind();
+                self.d3d_failed = true;
+                self.open(kind)?;
+                return Ok(false);
+            }
+        };
+        time.record(start.elapsed());
+        self.emit(layer, batch);
+        Ok(true)
+    }
+
+    pub fn push(&mut self, layer: &Layer, bgra: &[u8], time: &Timing) -> Result<()> {
+        let Some(enc) = self.encoder.as_mut() else {
+            return Ok(());
+        };
+        // Simultaneous viewers and slow links must not trigger a storm of
+        // large keyframes on the shared encoder.
+        let force = (self.last_key.elapsed() >= KEY_GAP && layer.refresh.swap(false, AcqRel))
+            || self.last_key.elapsed() >= MAX_KEY_GAP;
+        #[cfg(test)]
+        std::thread::sleep(std::mem::take(&mut self.stall));
+        let start = Instant::now();
+        let batch = match enc.compress(bgra, force) {
+            Err(_) if enc.kind() == Kind::Av1 => {
+                self.av1_failed = true;
+                self.open(Kind::H264)?;
+                self.encoder.as_mut().unwrap().compress(bgra, true)?
+            }
+            other => other?,
+        };
+        time.record(start.elapsed());
+        self.emit(layer, batch);
         Ok(())
     }
 }
@@ -171,6 +257,7 @@ pub(crate) fn light_plan(f: Format, profile: Profile) -> Option<(Format, Duratio
 
 struct Picture {
     pixels: Vec<u8>,
+    scaled: bool,
     fresh: bool,
     stop: bool,
 }
@@ -190,12 +277,16 @@ impl Drop for Broadcaster {
 }
 impl Broadcaster {
     pub fn new(l: &Live, format: Format) -> Self {
+        Self::with_d3d(l, format, None)
+    }
+
+    pub fn with_d3d(l: &Live, format: Format, d3d: Option<capture::D3dManager>) -> Self {
         let light = light_plan(format, l.profile());
         l.light_rate
             .store(light.map_or(0, |(f, _)| f.mbps), Release);
         Self {
             format,
-            main: Stream::new(format),
+            main: Stream::with_d3d(format, d3d),
             light,
             slot: None,
             submitted: Instant::now(),
@@ -218,6 +309,7 @@ impl Broadcaster {
                 let slot: Slot = Arc::new((
                     Mutex::new(Picture {
                         pixels: Vec::new(),
+                        scaled: false,
                         fresh: false,
                         stop: false,
                     }),
@@ -248,6 +340,31 @@ impl Broadcaster {
         self.main.due(&l.main) || self.light_due(l)
     }
 
+    pub fn push_surface(
+        &mut self,
+        l: &Live,
+        surface: &capture::GpuTexture,
+        light_bgra: Option<Vec<u8>>,
+        new: bool,
+    ) -> Result<bool> {
+        if let (Some(slot), Some(mut pixels)) = (&self.slot, light_bgra)
+            && !pixels.is_empty()
+        {
+            self.submitted = Instant::now();
+            let mut p = slot.0.lock().unwrap();
+            std::mem::swap(&mut p.pixels, &mut pixels);
+            p.scaled = true;
+            p.fresh = true;
+            slot.1.notify_one();
+        }
+        if new || self.main.due(&l.main) {
+            return self
+                .main
+                .push_surface(&l.main, surface, &l.diagnostics.encode);
+        }
+        Ok(self.main.accepts_surface())
+    }
+
     pub fn push(&mut self, l: &Live, bgra: &[u8], new: bool) -> Result<()> {
         if let (Some(slot), Some((_, gap))) = (&self.slot, self.light)
             && ((new && self.submitted.elapsed() >= gap) || self.light_due(l))
@@ -256,6 +373,7 @@ impl Broadcaster {
             let mut p = slot.0.lock().unwrap();
             p.pixels.clear();
             p.pixels.extend_from_slice(bgra);
+            p.scaled = false;
             p.fresh = true;
             slot.1.notify_one();
         }
@@ -273,7 +391,7 @@ fn run_light(l: &Live, slot: &Slot, (w, h): (u32, u32), format: Format) -> Resul
     let mut stats_since = Instant::now();
     let (mut pixels, mut small) = (Vec::new(), Vec::new());
     loop {
-        let fresh = {
+        let (fresh, scaled) = {
             let (mut p, _) = slot
                 .1
                 .wait_timeout_while(slot.0.lock().unwrap(), Duration::from_millis(100), |p| {
@@ -284,10 +402,11 @@ fn run_light(l: &Live, slot: &Slot, (w, h): (u32, u32), format: Format) -> Resul
                 return Ok(());
             }
             let fresh = std::mem::take(&mut p.fresh);
+            let scaled = p.scaled;
             if fresh {
                 std::mem::swap(&mut p.pixels, &mut pixels);
             }
-            fresh
+            (fresh, scaled)
         };
         if l.light.video.receiver_count() == 0 {
             continue;
@@ -333,12 +452,23 @@ fn run_light(l: &Live, slot: &Slot, (w, h): (u32, u32), format: Format) -> Resul
             continue;
         }
         let format = stream.format;
-        let picture = if (w, h) == (format.w, format.h) {
+        let expected = (format.w * format.h * 4) as usize;
+        let picture = if scaled && pixels.len() == expected {
+            &pixels
+        } else if !scaled && (w, h) == (format.w, format.h) {
             &pixels
         } else {
-            small.resize((format.w * format.h * 4) as usize, 0);
-            let pitch = w as usize * 4;
-            capture::resize(&pixels, w, h, pitch, &mut small, format.w, format.h);
+            small.resize(expected, 0);
+            let (sw, sh) = if scaled {
+                (
+                    format.w,
+                    (pixels.len() / (format.w as usize * 4).max(1)) as u32,
+                )
+            } else {
+                (w, h)
+            };
+            let pitch = sw as usize * 4;
+            capture::resize(&pixels, sw, sh.max(1), pitch, &mut small, format.w, format.h);
             &small
         };
         stream.push(&l.light, picture, &l.diagnostics.encode_light)?;

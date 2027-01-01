@@ -199,7 +199,7 @@ fn measure(f: Format, count: usize, seconds: u64) -> anyhow::Result<()> {
                         .main
                         .refresh
                         .swap(false, std::sync::atomic::Ordering::AcqRel)
-                    || last_key.elapsed() >= Duration::from_secs(4);
+                    || last_key.elapsed() >= Duration::from_secs(30);
                 let start_encode = Instant::now();
                 let batch = enc.compress(&pixels, force)?;
                 encoding.record(start_encode.elapsed());

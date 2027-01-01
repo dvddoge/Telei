@@ -1,5 +1,32 @@
 # Desempenho e recuperação
 
+## Pipeline Zero-Copy D3D11, encoder orientado a eventos e receptor NV12 — 01/01/2027
+
+Esta atualização elimina o *round-trip* GPU → RAM → GPU na captura (`WGC → ID3D11VideoProcessor NV12 → MFT D3D11`), desacopla captura e codificação em threads separadas, troca o *polling* de 400 µs do encoder por espera bloqueante orientada a eventos (`GetEvent(0)`), eleva H.264 para **High Profile** com colorimetria **BT.709**, GOP longo de 30 s (IDRs sob demanda), VBV de 0,5 s (pico 1,25×) e ajuste dinâmico de bitrate via `ICodecAPI`. Na Constelação, o receptor passou a subir planos `Y (R8Unorm)` + `UV (Rg8Unorm)` direto ao shader `wgpu` BT.709 (62,5% menos dados que RGBA, sem `yuv_nv12_to_rgba` na CPU), a prévia do anfitrião é pausada durante a transmissão e o shader `Sky` pausa quando a janela perde foco, minimiza ou exibe vídeo em tela cheia. O transporte WebRTC em produção (`src/net/rtc/media.rs`) passou a usar `RtcBudget` + `Ladder` com troca por IDR para a camada leve.
+
+Medições em release no Windows x64 com `NVIDIA H.264 Encoder MFT` (sem áudio, sem NAT/relay externo):
+
+| Cenário | FPS observado | Latência / Tempo | Qualidade / Banda | CPU |
+| --- | ---: | ---: | ---: | ---: |
+| `viewer_capacity_and_latency` (1080p60 × 3, cena detalhada, 10 s) | 60,00 FPS mín. após 2 s (59,6 FPS sessão) | p50 10,9 ms · p95 13,4 ms *(encode p50 4,9 ms, p95 5,8 ms)* | 37,50 dB · 7,80 Mb/s por pessoa | 9,9% |
+| `moving_window` (WGC real 1080p60 × 1, Zero-Copy D3D11) | 60,0 FPS distintos *(prévia 30,0 FPS)* | captura p50 0,85 ms / p95 1,20 ms · encode p50 2,87 ms / p95 3,26 ms | 0,2 Mb/s (cena sintética) | — |
+| `gpu_nv12_zero_copy_encodes_and_decodes` (1080p → 720p, 30 quadros) | 30/30 quadros | 4,26 ms/quadro *(VP NV12 + NVENC + DXVA)* | Cor validada em BT.709 | — |
+| `av1_and_h264_side_by_side` (720p30, alvo 2 Mb/s, camadas `false`) | 90/90 quadros | H.264 2,4 ms encode / 2,2 ms decode | H.264 35,82 dB (1,68 Mb/s) vs AV1 35,81 dB (1,96 Mb/s) | — |
+
+Para reproduzir os ensaios Zero-Copy e 1080p60 em uma nova sessão do PowerShell na raiz:
+
+```powershell
+cargo test --release --locked --offline --lib capture::scaler::tests::gpu_nv12_zero_copy_encodes_and_decodes -- --exact --nocapture
+$env:TELEI_VIEWERS='3'; $env:TELEI_CARGA_SEGUNDOS='10'; $env:TELEI_FOCO_60='1'; $env:TELEI_CENA='1'
+cargo test --release --locked --offline --lib tests::load::viewer_capacity_and_latency -- --exact --nocapture
+Remove-Item Env:TELEI_VIEWERS, Env:TELEI_CARGA_SEGUNDOS, Env:TELEI_FOCO_60, Env:TELEI_CENA
+$env:TELEI_VIEWERS='1'
+cargo test --release --locked --offline --features local-test --lib tests::motion::moving_window -- --ignored --exact --nocapture
+Remove-Item Env:TELEI_VIEWERS
+```
+
+Falta ainda validar em dois computadores físicos (incluindo GPU AMD RX 580) e medir o consumo de GPU/VRAM em sessão longa com jogos em segundo plano.
+
 ## Transmissão em grupo — 29/12/2026
 
 Em um PC com Radeon RX 580 2048SP, três espectadores simultâneos receberam a cena sintética detalhada em 1080p60 por conexões diretas locais. Em 10 segundos, o espectador mais lento recebeu 59,1 FPS. A latência p95 foi de 27,8 ms. O vídeo consumiu 16,51 Mb/s por pessoa, ou cerca de 49,5 Mb/s somados, sem contar áudio e protocolos. Em redes diferentes, esse volume sai pelo upload do transmissor. O ensaio não inclui NAT, relay, dispositivos de áudio ou controle físico.
@@ -52,9 +79,9 @@ O espectador reinicia a conexão após um timeout de QUIC, um reset de transport
 
 ## Taxa de vídeo e áudio
 
-A versão 0.2.2 usa o codificador H.264 por hardware do Windows quando o driver aceita NV12, baixa latência e um quadro inicial completo. A recepção tenta D3D11 e DXVA. Os dois lados têm alternativa por software. O Telei retira apenas o preenchimento final H.264 do tipo 12 e reaproveita os buffers de vídeo.
+A versão atual prioriza o codificador H.264 (High Profile com fallback para Main) por hardware do Windows com entrada D3D11 NV12 direta (Zero-Copy) quando o driver aceita `IMFDXGIDeviceManager`, baixa latência e um quadro inicial completo. A recepção tenta D3D11/DXVA e envia planos NV12 direto ao shader `wgpu` BT.709 na Constelação. Os dois lados têm alternativa por software. O Telei retira apenas o preenchimento final H.264 do tipo 12 e reaproveita os buffers de vídeo.
 
-Cada espectador tem uma conexão QUIC própria. O codificador é compartilhado. A transmissão mantém a resolução e a cadência escolhidas e adapta a compressão à rota mais lenta. Em Relay começa com até 4 Mb/s por espectador. O Telei mede a fila, o tempo de envio e o RTT a cada meio segundo. Sob congestionamento reduz a taxa até o piso de 1 Mb/s. Após 20 intervalos estáveis tenta subir por etapas até o valor escolhido. Um quadro-chave inicia cada mudança. Pedidos simultâneos são agrupados para evitar rajadas. A pausa entre quadros-chave em movimento é de até quatro segundos. Uma fonte estática pode enviar apenas um quadro por segundo.
+Cada espectador tem uma conexão própria. O codificador principal é compartilhado e a camada leve (`Ladder`) isola rotas congestionadas sem degradar o restante da sala. O Telei mede a fila, o tempo de envio e o RTT a cada meio segundo. Sob congestionamento reduz a taxa até o piso de 1 Mb/s (ajustando primeiro via `ICodecAPI` sem recriar a sessão da GPU). Após 20 intervalos estáveis tenta subir por etapas até o valor escolhido. Um quadro-chave inicia cada mudança ou recuperação sob demanda; sem pedidos, o intervalo máximo entre quadros-chave é de 30 segundos. Uma fonte estática continua enviando um quadro por segundo.
 
 Em 1080p60 com o teto de 18 Mb/s e seis espectadores, o anfitrião pode precisar de 108 Mb/s de upload só para o vídeo, além de áudio e tráfego do protocolo. **Conexão** mostra a taxa de imagens decodificadas e o tráfego recebido, incluindo áudio. Compare com os FPS, o alvo e o codificador indicados no anfitrião. A banda disponível e o conteúdo limitam a nitidez em movimento.
 

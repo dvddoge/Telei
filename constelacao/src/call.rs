@@ -27,7 +27,15 @@ impl App {
                 );
             }
             None => {
-                let Some(tex) = self.bridge.screen(id).and_then(|s| s.frame.as_ref()) else {
+                let Some(s) = self.bridge.screen(id) else {
+                    return false;
+                };
+                if let Some(size) = s.video_size
+                    && self.video.paint(p, id, b, cover(size, b), rad)
+                {
+                    return true;
+                }
+                let Some(tex) = s.frame.as_ref() else {
                     return false;
                 };
                 picture(
@@ -45,8 +53,8 @@ impl App {
     fn shape(&self, id: u64) -> Vec2 {
         self.bridge
             .screen(id)
-            .and_then(|s| s.frame.as_ref())
-            .map_or(vec2(16., 9.), TextureHandle::size_vec2)
+            .and_then(|s| s.video_size.or_else(|| s.frame.as_ref().map(TextureHandle::size_vec2)))
+            .unwrap_or(vec2(16., 9.))
     }
 
     /// A screen waiting in the sidebar.

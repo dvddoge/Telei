@@ -141,6 +141,9 @@ impl Sky {
             self.slots.push((buffer, group));
         }
     }
+    pub fn drew(&self) -> bool {
+        self.next > 0
+    }
     pub fn frame(&mut self, time: f32) {
         self.time = time;
         self.next = 0;
