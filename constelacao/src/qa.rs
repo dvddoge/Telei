@@ -2,12 +2,20 @@
 //! swap chain, including GPU callbacks. Clicks enter this window's own queue,
 //! never the system, and find each control by its accessible name.
 use super::*;
+use gate::Face;
 
 const FRAMES: &[(&str, u32, u32)] = &[
     ("chamada", 1440, 900),
     ("chamada-pessoas", 1440, 900),
     ("chamada-grade", 1440, 900),
-    ("chamada-fixa", 1440, 900),
+    ("chamada-livre", 1440, 900),
+    ("chamada-propria", 1440, 900),
+    ("chamada-propria-oculta", 1320, 820),
+    ("chamada-propria-livre", 1440, 900),
+    ("chamada-propria-pessoas", 1440, 900),
+    ("chamada-sinal", 1440, 900),
+    ("chamada-porta", 1440, 900),
+    ("chamada-porta-sinal", 1440, 900),
     ("chamada-controle", 1440, 900),
     ("chamada-repouso", 1440, 900),
     ("chamada-transmitindo", 1440, 900),
@@ -25,6 +33,7 @@ const FRAMES: &[(&str, u32, u32)] = &[
     ("chamada-minima", 560, 520),
     ("chamada-minima-pessoas", 560, 520),
     ("chamada-minima-grade", 560, 520),
+    ("chamada-minima-propria", 560, 520),
     ("chamada-minima-lateral", 560, 520),
     ("inicio", 1440, 900),
     ("inicio-em-sala", 1320, 820),
@@ -61,13 +70,27 @@ const FRAMES: &[(&str, u32, u32)] = &[
     ("ajustes-minimo", 560, 520),
     ("movimento-reduzido", 1320, 820),
     ("login", 1440, 900),
+    ("login-preenchido", 1920, 1000),
+    ("login-enviando", 1320, 820),
+    ("login-guardada", 1320, 820),
     ("login-erro", 1040, 720),
     ("login-atualizacao", 1320, 820),
     ("login-minimo", 560, 520),
     ("cadastro", 1440, 900),
+    ("cadastro-conta", 1440, 900),
     ("cadastro-minimo", 560, 520),
+    ("cadastro-conta-minimo", 560, 520),
+    ("cadastro-media", 720, 820),
     ("confirmacao", 1320, 820),
     ("privado", 1320, 820),
+    ("entrando", 1440, 900),
+    ("entrando-demora", 1320, 820),
+    ("entrando-falha", 1320, 820),
+    ("entrando-minimo", 560, 520),
+    ("abertura-1", 1440, 900),
+    ("abertura-2", 1440, 900),
+    ("abertura-3", 1440, 900),
+    ("abertura-login", 1440, 900),
 ];
 
 pub struct Review {
@@ -120,6 +143,12 @@ impl Review {
         raw.events.retain(|e| matches!(e, Event::Screenshot { .. }));
         raw.focused = true;
         if !self.flow {
+            // The pointer rests on a frame to show how it opens.
+            match self.list.get(self.step).map_or("", |f| f.0) {
+                "chamada-porta" => raw.events.push(Event::PointerMoved(pos2(869., 260.))),
+                "chamada-porta-sinal" => raw.events.push(Event::PointerMoved(pos2(500., 590.))),
+                _ => raw.events.push(Event::PointerGone),
+            }
             return;
         }
         let Some((gesture, _)) = FLOW.get(self.step) else {
@@ -231,6 +260,17 @@ impl Review {
         self.count += 1;
         // Long enough for every movement to land.
         let settled = self.since.elapsed() > Duration::from_millis(950);
+        let opening = match name {
+            "abertura-1" => Some((gate::Face::Wait, 0.62)),
+            "abertura-2" => Some((gate::Face::Wait, 0.86)),
+            "abertura-3" => Some((gate::Face::Wait, 1.02)),
+            "abertura-login" => Some((gate::Face::Login, 0.80)),
+            _ => None,
+        };
+        if let Some((face, at)) = opening {
+            let (mark, ..) = gate::places(ctx.content_rect(), face);
+            app.gate.freeze(mark, app.previous, at);
+        }
         if name == "chamada-repouso" {
             app.moved = app.previous - 9.;
         }
@@ -268,12 +308,13 @@ impl Review {
 
 fn prepare(app: &mut App, ctx: &Context, name: &str) {
     use Action::*;
-    app.side = name != "chamada-minima";
+    app.side = name != "chamada-propria-livre"
+        && !matches!(name, "chamada-minima" | "chamada-livre" | "chamada-repouso");
     app.drawer = name == "chamada-minima-lateral";
-    app.pinned = name == "chamada-fixa";
     app.menu = false;
     app.moved = app.previous;
     app.heard.clear();
+    app.loud.clear();
     app.motion = Default::default();
     app.m = Model::demo();
     app.m.step(app.previous);
@@ -283,22 +324,33 @@ fn prepare(app: &mut App, ctx: &Context, name: &str) {
     app.updates = update::Updates::rehearsal();
     ctx.style_mut(|s| s.animation_time = 0.15);
     let first = name.split('-').next().unwrap_or(name);
-    if matches!(first, "login" | "cadastro" | "confirmacao" | "privado") {
-        app.online.signup = first == "cadastro";
-        app.online.verifying = first == "confirmacao";
-        app.online.private = first == "privado";
+    let now = app.previous;
+    if matches!(
+        first,
+        "login" | "cadastro" | "confirmacao" | "privado" | "entrando"
+    ) {
+        app.online.pose(name);
+        let face = app.online.face();
+        let ago = match name {
+            "entrando-demora" => 9.,
+            "entrando" | "entrando-minimo" => 1.5,
+            _ => 0.,
+        };
+        app.gate.pose(face, false, now - ago);
+        let sun = app.online.daylight(face, ago);
+        app.gate.breathe(sun, 0., Vec2::ZERO, 9., false);
         if name == "login-atualizacao" {
             app.updates.pose(false);
         }
-        if name == "login-erro" {
-            app.online.error = "Digite um e-mail válido.".into();
-        }
         return;
     }
+    app.gate.pose(gate::Face::Login, true, now);
     let (m, bridge, online) = (&mut app.m, &mut app.bridge, &mut app.online);
     online.rehearse(m, bridge);
     if let Some(demo) = &mut online.demo {
         match name {
+            // Real screens have no picture before someone opens them.
+            "chamada-sinal" | "chamada-porta-sinal" => demo.stuck = Some(4),
             "chamada-abrindo" | "chamada-falha" => demo.stuck = Some(4),
             "chamada-grade-falha" => {
                 demo.stuck = Some(4);
@@ -367,9 +419,19 @@ fn prepare(app: &mut App, ctx: &Context, name: &str) {
             m.act(Use);
         }
         "chamada-transmitindo" => {
-            m.act(Publish);
             m.act(Watch(2));
+            m.act(Publish);
         }
+        "chamada-propria" | "chamada-propria-livre" | "chamada-minima-propria" => m.act(Publish),
+        "chamada-propria-oculta" => {
+            m.act(Publish);
+            m.act(Veil);
+        }
+        "chamada-propria-pessoas" => {
+            m.act(Publish);
+            m.act(Look(Stage::People));
+        }
+        "chamada-sinal" | "chamada-porta" | "chamada-porta-sinal" => {}
         "chamada-pedido" => {
             m.act(Publish);
             bridge.ask = Some(bridge::Ask {
@@ -510,8 +572,6 @@ const FLOW: &[Step] = &[
     (Click("Ver só a tela de Theo"), |a| {
         a.m.focus == Some(5) && a.m.sound == Some(5)
     }),
-    (Click("Fixar ao lado da tela"), |a| a.pinned),
-    (Click("Deixar flutuando"), |a| !a.pinned),
     (Press(Key::Num3, PLAIN), |a| a.m.stage == Stage::People),
     (Click("Transmitir"), |a| a.m.panel == Some(Panel::Source)),
     (Click("Janelas"), |a| a.windows),
@@ -519,7 +579,23 @@ const FLOW: &[Step] = &[
     (Click("30"), |a| a.m.studio.fps == 30),
     (Click("Sistema"), |a| a.m.studio.tracks[0].on),
     (Click("Transmitir agora"), |a| {
-        a.m.live.is_some() && a.m.panel.is_none()
+        a.m.live.is_some()
+            && a.m.panel.is_none()
+            && (a.m.stage, a.m.focus) == (Stage::Solo, Some(1))
+            && a.m.mirror() == Mirror::Large
+            && a.m.wanted().is_empty()
+    }),
+    (Click("Ocultar prévia"), |a| {
+        a.m.veiled && a.m.live.is_some() && a.m.mirror() == Mirror::Off
+    }),
+    (Click("Mostrar prévia"), |a| !a.m.veiled),
+    (Press(Key::Num3, PLAIN), |a| a.m.stage == Stage::People),
+    (Click("Ver sua tela"), |a| a.m.focus == Some(1)),
+    (Click("Lado a lado"), |a| {
+        a.m.stage == Stage::Grid && a.m.mosaic().len() == 4 && a.m.wanted().len() == 3
+    }),
+    (Click("Ver só a sua tela"), |a| {
+        (a.m.stage, a.m.focus) == (Stage::Solo, Some(1))
     }),
     (Click("Transmitindo"), |a| {
         a.m.panel == Some(Panel::Controls) && a.m.controller().is_none()
@@ -607,6 +683,50 @@ const FLOW: &[Step] = &[
         a.updates.state() == update::State::Idle && a.m.panel.is_none()
     }),
     (Press(Key::Escape, PLAIN), |a| a.m.panel.is_none()),
+    (Click("Editar perfil"), |a| {
+        a.m.panel == Some(Panel::Settings(Tab::Profile))
+    }),
+    (Click("Conta"), |a| {
+        a.m.panel == Some(Panel::Settings(Tab::Account))
+    }),
+    (Click("Sair da conta"), |a| {
+        !a.online.signed_in() && a.gate.face == Face::Login && a.m.panel.is_none()
+    }),
+    (Click("Entrar"), |a| a.online.error.contains("e-mail")),
+    (Click("Criar conta"), |a| {
+        a.gate.face == Face::Who && a.online.error.is_empty()
+    }),
+    (Click("Continuar"), |a| {
+        a.gate.face == Face::Who && !a.online.error.is_empty()
+    }),
+    (Click("Personagem 4"), |a| a.online.guest() == 3),
+    (Click("Nome"), |_| true),
+    (Write("Marina"), |_| true),
+    (Press(Key::Enter, PLAIN), |a| a.gate.face == Face::Account),
+    (Click("Voltar"), |a| a.gate.face == Face::Who),
+    (Click("Continuar"), |a| a.gate.face == Face::Account),
+    (Click("E-mail"), |_| true),
+    (Write("marina@exemplo.com"), |_| true),
+    (Click("Senha"), |_| true),
+    (Write("segredo1"), |_| true),
+    (Click("Criar conta"), |a| a.online.busy()),
+    (Click("Cancelar"), |a| {
+        !a.online.busy() && a.gate.face == Face::Account
+    }),
+    (Click("Senha"), |_| true),
+    (Write("segredo1"), |_| true),
+    (Press(Key::Enter, PLAIN), |a| a.online.busy()),
+    (Wait, |a| a.gate.face == Face::Confirm && !a.online.busy()),
+    (Click("Corrigir"), |a| a.gate.face == Face::Account),
+    (Click("Entrar"), |a| a.gate.face == Face::Login),
+    (Click("Já tenho um código"), |a| {
+        a.gate.face == Face::Confirm
+    }),
+    (Click("Código"), |_| true),
+    (Write("123456"), |_| true),
+    (Press(Key::Enter, PLAIN), |a| a.online.busy()),
+    (Wait, |a| a.online.signed_in() && a.m.page == Page::Home),
+    (Click("Amigos"), |a| a.m.page == Page::Friends),
 ];
 fn has_room(a: &App, name: &str) -> bool {
     a.online.view().is_some_and(|v| {

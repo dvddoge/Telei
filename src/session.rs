@@ -265,8 +265,11 @@ pub struct Live {
     pub(crate) light_rate: AtomicU32,
     /// Opt-in. The host only uses it when every viewer can decode it.
     pub av1: AtomicBool,
-    /// Host UI can turn off local preview rendering while broadcasting in the background.
-    preview_active: AtomicBool,
+    /// Width of the picture the host sees of itself. Zero draws none, so a
+    /// broadcast nobody is looking at here costs nothing extra.
+    preview_width: AtomicU32,
+    /// Milliseconds between two of those pictures.
+    preview_gap: AtomicU32,
     /// Viewer UI with a GPU NV12 shader can skip CPU YUV→RGBA conversion.
     nv12_output: AtomicBool,
     profile: Profile,
@@ -281,6 +284,10 @@ pub struct Live {
     pub fingerprint: Mutex<String>,
     ctx: egui::Context,
 }
+
+/// Enough for the small picture inside the studio.
+pub const PREVIEW: u32 = 680;
+
 impl Live {
     pub fn new(ctx: &egui::Context, tracks: Vec<Track>) -> Arc<Self> {
         Self::with(ctx, tracks, Profile::default())
@@ -303,7 +310,8 @@ impl Live {
             light: Layer::default(),
             light_rate: 0.into(),
             av1: false.into(),
-            preview_active: true.into(),
+            preview_width: PREVIEW.into(),
+            preview_gap: 33.into(),
             nv12_output: false.into(),
             profile,
             diagnostics: Default::default(),
@@ -321,8 +329,9 @@ impl Live {
     pub fn profile(&self) -> Profile {
         self.profile
     }
-    pub fn set_preview_active(&self, active: bool) {
-        self.preview_active.store(active, Relaxed);
+    pub fn set_preview(&self, width: u32, gap: Duration) {
+        self.preview_gap.store(gap.as_millis() as u32, Relaxed);
+        self.preview_width.store(width, Relaxed);
     }
     pub fn set_nv12_output(&self, on: bool) {
         self.nv12_output.store(on, Relaxed);
@@ -694,7 +703,9 @@ fn produce(l: &Arc<Live>, screen: Target, f: Format) -> Result<()> {
             let mut last = Instant::now();
             let mut refreshed = false;
             let mut next_view = last;
-            let preview_period = Duration::from_secs(1) / 30;
+            let mut preview_width = l.preview_width.load(Relaxed);
+            // Someone opened the picture and is waiting for the first one.
+            let mut awaited: Option<Instant> = None;
             let mut light_sent = last - Duration::from_secs(1);
             let mut screen_check = last;
             let period = Duration::from_secs_f64(1. / f.fps as f64);
@@ -720,7 +731,17 @@ fn produce(l: &Arc<Live>, screen: Target, f: Format) -> Result<()> {
                     (m.watching, !m.gpu_failed)
                 };
                 let now = Instant::now();
-                let want_preview = l.preview_active.load(Relaxed) && now >= next_view;
+                let preview_period =
+                    Duration::from_millis(l.preview_gap.load(Relaxed).max(16) as u64);
+                let wide = l.preview_width.load(Relaxed);
+                if wide != preview_width {
+                    preview_width = wide;
+                    awaited = (wide > 0).then_some(now);
+                    next_view = now;
+                }
+                // A slower pace left behind must not delay a faster one.
+                next_view = next_view.min(now + preview_period);
+                let want_preview = (wide > 0 && now >= next_view).then_some(wide);
                 let light_target = if watching
                     && allow_gpu
                     && l.light.video.receiver_count() > 0
@@ -754,6 +775,12 @@ fn produce(l: &Arc<Live>, screen: Target, f: Format) -> Result<()> {
                 } else if has_frame && frame.is_empty() && !allow_gpu {
                     last = Instant::now();
                     refreshed = false;
+                } else if has_frame
+                    && awaited.is_some_and(|t| t.elapsed() >= Duration::from_millis(150))
+                {
+                    // A still source sends nothing by itself.
+                    awaited = None;
+                    cap.refresh().context("Atualização da captura")?;
                 } else if !refreshed
                     && last.elapsed()
                         >= Duration::from_millis(if !has_frame { 600 } else { 6000 })
@@ -768,6 +795,7 @@ fn produce(l: &Arc<Live>, screen: Target, f: Format) -> Result<()> {
                 match captured {
                     Captured::Gpu(tex) => {
                         if let Some(img) = preview_img {
+                            awaited = None;
                             next_view += preview_period;
                             if next_view <= now {
                                 next_view = now + preview_period;
@@ -783,12 +811,13 @@ fn produce(l: &Arc<Live>, screen: Target, f: Format) -> Result<()> {
                         mailbox.1.notify_one();
                     }
                     Captured::Cpu => {
-                        if want_preview {
+                        if let Some(wide) = want_preview {
+                            awaited = None;
                             next_view += preview_period;
                             if next_view <= now {
                                 next_view = now + preview_period;
                             }
-                            let step = w.div_ceil(680) as usize;
+                            let step = w.div_ceil(wide) as usize;
                             let (pw, ph) = (w as usize / step, h as usize / step);
                             let mut pixels = Vec::with_capacity(pw * ph);
                             for row in frame.chunks_exact(w as usize * 4).step_by(step).take(ph) {

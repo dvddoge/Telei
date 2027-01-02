@@ -19,6 +19,14 @@ pub(super) struct Online {
     remember: bool,
     restoring: bool,
     saved_available: bool,
+    /// The saved session did not open and waits for another try.
+    stalled: bool,
+    /// This account was already inside. A wait now is a reconnection.
+    entered: bool,
+    /// The first field of a new page is ready for typing.
+    aim: bool,
+    /// The name and the character were already chosen.
+    pub(crate) named: bool,
     pub(crate) signup: bool,
     pub(crate) verifying: bool,
     code: String,
@@ -53,6 +61,9 @@ pub(super) struct Online {
     avatar: usize,
     search: String,
     pub(crate) error: String,
+    /// The demonstration outside an account, and the answer it will give.
+    pub(crate) staged: bool,
+    script: Option<(Instant, fixtures::Reply)>,
     /// Present only in the demonstration.
     pub(crate) demo: Option<fixtures::Demo>,
 }
@@ -83,11 +94,21 @@ fn call(view: &View) -> Option<Conversation> {
 
 impl Online {
     pub(super) fn restore(&mut self) {
-        if hub::Client::has_saved_session() {
+        self.stalled = false;
+        if self.has_session() {
             self.saved_available = true;
             self.remember = true;
             self.authenticate(hub::LoginAction::Restore);
+        } else {
+            self.aim = true;
         }
+    }
+
+    fn has_session(&self) -> bool {
+        if self.staged {
+            return self.remember;
+        }
+        hub::Client::has_saved_session()
     }
 
     fn logout(&mut self, bridge: &mut bridge::Bridge) {
@@ -169,6 +190,10 @@ impl Online {
     /// How loud someone is now, from zero to one.
     pub fn level(&self, id: u64) -> f32 {
         self.slot(id).map_or(0., |i| self.levels[i][1])
+    }
+    /// The strength of that voice, without the boost that detects speech.
+    pub fn loudness(&self, id: u64) -> f32 {
+        self.slot(id).map_or(0., |i| self.levels[i][0])
     }
     /// Who is on air and where each screen can be received.
     pub fn routes(&self) -> Vec<(u64, String)> {
@@ -351,6 +376,10 @@ impl Online {
             self.play(m, bridge);
             return;
         }
+        if self.staged {
+            self.answer(m, bridge);
+            return;
+        }
         self.cloud.poll(matches!(m.panel, Some(Panel::Settings(_))));
         if let Some(result) = self.server.as_mut().and_then(hub::Server::poll) {
             match result {
@@ -399,10 +428,13 @@ impl Online {
             let draft = signup.then(|| (self.name.clone(), self.avatar));
             bridge.end_channel(m);
             let remember = self.remember;
+            let restoring = self.restoring && self.view.is_none();
             self.reset(bridge);
             self.saved_available = hub::Client::has_saved_session();
             self.remember = remember;
+            self.stalled = restoring && self.saved_available;
             self.signup = signup;
+            self.named = signup;
             if let Some((name, avatar)) = draft {
                 self.name = name;
                 self.avatar = avatar;
@@ -415,6 +447,7 @@ impl Online {
             };
         }
         if status == Some(Status::Retrying) {
+            self.entered |= self.view.is_some();
             self.view = None;
             self.room = None;
             self.joining = None;
@@ -441,6 +474,10 @@ impl Online {
     }
 
     fn connect(&mut self, register: bool) {
+        if self.staged {
+            self.error = "A demonstração não abre servidores privados.".into();
+            return;
+        }
         let profile = register.then(|| (self.name.trim().to_string(), self.avatar));
         match hub::Client::connect(
             self.ticket.trim().to_string(),
@@ -461,7 +498,7 @@ impl Online {
 
     /// Hosting for friends without the shared service.
     fn server(&mut self, ui: &mut Ui) {
-        if (self.hosted() || !self.private) && self.server.is_none() {
+        if self.staged || (self.hosted() || !self.private) && self.server.is_none() {
             return;
         }
         ui.add_space(6.);
@@ -502,12 +539,20 @@ impl Online {
 
     fn authenticate(&mut self, action: hub::LoginAction) {
         self.restoring = matches!(action, hub::LoginAction::Restore);
+        if self.staged {
+            self.rehearse_answer(action);
+            return;
+        }
         match hub::Client::hosted(self.email.trim().to_owned(), action, self.remember) {
             Ok(client) => {
                 self.client = Some(client);
                 self.error.clear();
             }
-            Err(e) => self.error = e.to_string(),
+            Err(e) => {
+                self.stalled = self.restoring;
+                self.restoring = false;
+                self.error = e.to_string();
+            }
         }
     }
 
@@ -522,53 +567,51 @@ impl Online {
 
     fn private_login(&mut self, ui: &mut Ui, art: &Art) {
         let w = ui.available_width();
-        let (_, row) = ui.allocate_space(vec2(w, 44.));
-        if let Some(i) = seg(
-            ui,
-            row,
-            "private-mode",
-            &[("", "Já tenho perfil"), ("", "Primeiro acesso")],
-            self.signup as usize,
-        ) {
-            self.signup = i == 1;
-            self.error.clear();
-        }
-        ui.add_space(14.);
-        access::entry(
-            ui,
-            "Código do servidor",
-            "social1-…",
-            &mut self.ticket,
-            2060,
-            true,
-        );
-        access::entry(
-            ui,
-            "Perfil neste Windows",
-            "Um nome para entrar de novo",
-            &mut self.account,
-            24,
-            false,
-        );
-        if self.signup {
-            access::entry(ui, "Nome público", "Seu nome", &mut self.name, 24, false);
-            avatars(ui, art, &mut self.avatar);
-            ui.add_space(8.);
-        }
-        let (_, a) = ui.allocate_space(vec2(w, 48.));
-        if btn(
-            ui,
-            a,
-            "connect-private",
-            "",
+        let busy = self.busy();
+        ui.add_enabled_ui(!busy, |ui| {
+            let (_, row) = ui.allocate_space(vec2(w, 44.));
+            if let Some(i) = seg(
+                ui,
+                row,
+                "private-mode",
+                &[("", "Já tenho perfil"), ("", "Primeiro acesso")],
+                self.signup as usize,
+            ) {
+                self.signup = i == 1;
+                self.error.clear();
+            }
+            ui.add_space(18.);
+            access::entry(
+                ui,
+                "Código do servidor",
+                "social1-…",
+                &mut self.ticket,
+                2060,
+                true,
+            );
+            access::entry(
+                ui,
+                "Perfil neste Windows",
+                "Um nome para entrar de novo",
+                &mut self.account,
+                24,
+                false,
+            );
             if self.signup {
-                "Cadastrar e entrar"
-            } else {
-                "Entrar no servidor"
-            },
-            Primary,
-        ) {
+                access::entry(ui, "Nome público", "Seu nome", &mut self.name, 24, false);
+                access::characters(ui, art, &mut self.avatar);
+            }
+        });
+        let label = if self.signup {
+            "Cadastrar e entrar"
+        } else {
+            "Entrar no servidor"
+        };
+        if access::go(ui, label, busy.then_some("Entrando")) {
             self.connect(self.signup);
+        }
+        if busy && access::link(ui, "", "Cancelar", "cancel") {
+            self.cancel();
         }
         ui.add_space(12.);
         ui.label(soft(

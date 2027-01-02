@@ -57,6 +57,31 @@ impl App {
             self.m.studio.source > 1
         }
     }
+    /// The name of what I am sending.
+    pub fn source(&self) -> String {
+        let i = self.m.studio.source;
+        if !self.m.real {
+            return SOURCES[i.min(3)].0.into();
+        }
+        match self.bridge.targets.get(i) {
+            Some(telei::capture::Target::Window(w)) => w.title.clone(),
+            Some(_) => "Monitor inteiro".into(),
+            None => String::new(),
+        }
+    }
+    pub fn sending(&self) -> String {
+        let s = &self.m.studio;
+        let h = if self.m.real {
+            self.bridge.format(s).map_or(s.res, |f| f.h)
+        } else {
+            s.res
+        };
+        let quality = format!("{h}p a {} fps", s.fps);
+        match self.source() {
+            name if name.is_empty() => quality,
+            name => format!("{name}, {quality}"),
+        }
+    }
     fn output(&self) -> String {
         let s = &self.m.studio;
         if !self.m.real {

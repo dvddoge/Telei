@@ -82,7 +82,11 @@ fn real_account_pages_render_at_minimum_and_desktop_sizes() {
                         0..=2 => {
                             net.signup = page == 1;
                             net.verifying = page == 2;
-                            net.form(ui, &art);
+                            for named in [false, true] {
+                                net.named = named;
+                                let face = net.face();
+                                ui.push_id(named, |ui| net.form(ui, &art, face, &|_| 1.));
+                            }
                         }
                         3 => net.profile(ui, &art, &v),
                         4 => net.cloud_settings(ui, &mut Model::demo()),

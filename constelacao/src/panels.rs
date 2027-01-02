@@ -266,7 +266,7 @@ impl App {
                 b.left(),
                 b.top() + 2.,
                 b.width(),
-                "Ninguém assistindo ainda. Quem está na sala já vê o botão Assistir.",
+                "Ninguém assistindo ainda. Quem está na sala já pode abrir sua tela.",
                 15.,
                 DIM,
             );

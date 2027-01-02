@@ -235,6 +235,12 @@ impl App {
             ui.label(soft(
                 "Demonstração. Nada do que você muda aqui sai deste computador.",
             ));
+            ui.add_space(12.);
+            if plain(ui, "Sair da conta") {
+                self.bridge.end_channel(&mut self.m);
+                self.online.stand_outside(false);
+                self.act(Action::Go(Page::Home));
+            }
             return;
         }
         heading(ui, "Sua sessão");

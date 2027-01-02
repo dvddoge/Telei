@@ -1,18 +1,37 @@
 //! The room. Whoever is on air fills the window and people stay below.
 use super::*;
-use shell::{NARROW, Plan};
+use shell::Plan;
 
 /// Height kept free under a picture that must not be covered.
 const BASE: f32 = 166.;
 
 impl App {
     pub fn subject(&self, id: u64) -> String {
+        if self.m.mine(id) {
+            return self.source();
+        }
         self.online
             .feed(id)
             .map_or_else(String::new, |f| f.0.to_owned())
     }
     /// Draws the latest picture of a screen. False when none arrived yet.
     pub fn screen(&mut self, p: &Painter, id: u64, b: Rect, rad: f32) -> bool {
+        if self.m.mine(id) {
+            if self.m.veiled {
+                return false;
+            }
+            if !self.m.real {
+                let world = SOURCES[self.m.studio.source.min(3)].3;
+                self.sky.panorama(p, b, world, rad, false);
+                return true;
+            }
+            let Some(tex) = &self.bridge.frame else {
+                return false;
+            };
+            let uv = cover(tex.size_vec2(), b);
+            picture(p, tex.id(), b, uv, rad, Color32::WHITE);
+            return true;
+        }
         match self.online.feed(id) {
             Some((_, Some(world))) => self.sky.panorama(p, b, world, rad, false),
             Some((_, None)) => {
@@ -50,10 +69,26 @@ impl App {
         }
         true
     }
+    /// The blurred light of a screen, which outlives its last picture.
+    pub fn mist(&self, id: u64) -> Option<TextureId> {
+        if self.m.mine(id) {
+            let haze = self.bridge.haze.as_ref().filter(|_| !self.m.veiled);
+            return haze.map(TextureHandle::id);
+        }
+        let screen = self.bridge.screen(id)?;
+        screen.haze.as_ref().map(TextureHandle::id)
+    }
     fn shape(&self, id: u64) -> Vec2 {
+        if self.m.mine(id) {
+            let frame = self.bridge.frame.as_ref();
+            return frame.map_or(vec2(16., 9.), TextureHandle::size_vec2);
+        }
         self.bridge
             .screen(id)
-            .and_then(|s| s.video_size.or_else(|| s.frame.as_ref().map(TextureHandle::size_vec2)))
+            .and_then(|s| {
+                s.video_size
+                    .or_else(|| s.frame.as_ref().map(TextureHandle::size_vec2))
+            })
             .unwrap_or(vec2(16., 9.))
     }
 
@@ -66,8 +101,10 @@ impl App {
             &format!("Assistir à tela de {}", who.name),
             15,
         );
-        // Opening it takes off from here.
-        self.motion.snap(Id::new(("screen", id)), b, self.previous);
+        // Opening it takes off from here, unless its frame was pressed.
+        if !matches!(self.cmd, Some(Action::Watch(other)) if other == id) {
+            self.motion.snap(Id::new(("screen", id)), b, self.previous);
+        }
         let b = press(&res, b);
         let t = hover(&res);
         let p = ui.painter().clone();
@@ -91,7 +128,7 @@ impl App {
             p.rect_filled(b, 15, black(0.3 * t));
             let c = b.center();
             p.circle_filled(c, 19. * (0.8 + 0.2 * t), white(t));
-            solid(&p, c.x + 1.5, c.y, ic::PLAY, 17., alpha(DARK, t));
+            triangle(&p, c, 14.5, alpha(DARK, t));
         }
         card(&p, b, 15, CLEAR, white(0.1 + 0.12 * t));
         let y = b.bottom() - if small { 16. } else { 19. };
@@ -161,7 +198,9 @@ impl App {
         let p = ui.painter().clone();
         let full = l.full;
         let using = self.m.guest == Guest::Using;
-        let docked = using || self.pinned && !self.full && full.width() >= NARROW;
+        // Beside an open sidebar the picture uses only what is left. Without
+        // it, the picture is the window.
+        let docked = using || l.beside();
         if self.shown != Some(id) {
             self.under = self.shown.map(|old| (old, now));
             self.shown = Some(id);
@@ -175,18 +214,17 @@ impl App {
                 );
                 contain(size, area)
             } else {
-                let s = (full.width() / size.x).min(full.height() / size.y);
-                let w = size.x * s;
-                // Whatever does not fit goes behind the sidebar.
-                let x = (l.goal.center().x - w / 2.).min(full.right() - w);
-                Rect::from_min_size(pos2(x, full.top()), size * s)
+                let b = contain(size, full);
+                b.translate(vec2(0., full.top() - b.top()))
             }
         };
-        if !docked && let Some(tex) = self.bridge.screen(id).and_then(|s| s.haze.as_ref()) {
-            picture(&p, tex.id(), full, r(0., 0., 1., 1.), 0., white(0.42));
+        if let Some(tex) = self.mist(id) {
+            let t = if docked { 0.2 } else { 0.42 };
+            picture(&p, tex, full, r(0., 0., 1., 1.), 0., white(t));
         }
         if let Some((old, at)) = self.under {
-            if now - at < motion::GLIDE && self.m.on_air.contains(&old) {
+            let there = self.m.on_air.contains(&old) || self.m.mine(old);
+            if now - at < motion::GLIDE && there {
                 let b = place(self.shape(old));
                 self.screen(&p, old, b, if docked { 18. } else { 0. });
             } else {
@@ -204,6 +242,11 @@ impl App {
             if res.double_clicked() {
                 self.fullscreen(ui.ctx());
             }
+        }
+        let color = self.m.person(id).map_or(DIM, |who| COLORS[who.avatar % 6]);
+        if docked {
+            shadow(&p, b, rad as u8, 0.7);
+            p.rect_filled(b, rad as u8, mix(rgb(0x140e13), color, 0.07));
         }
         let shown = self.screen(&p, id, b, rad);
         if docked {
@@ -238,61 +281,101 @@ impl App {
             });
         }
         if !shown {
-            self.waiting(ui, id, l.goal.intersect(full), 1.);
+            let space = if docked { goal } else { full };
+            self.waiting(ui, id, space, if space.height() < 330. { 0.7 } else { 1. });
         }
         if l.quiet > 0.95 && ui.input(|i| i.focused) {
             return;
         }
-        self.watching(ui, l, id, docked);
+        self.watching(ui, l, id);
     }
 
-    /// Who is on air on one side, sound and control on the other.
-    fn watching(&mut self, ui: &mut Ui, l: &Plan, id: u64, docked: bool) {
+    /// Whose screen it is on one side, what can be done with it on the other.
+    fn watching(&mut self, ui: &mut Ui, l: &Plan, id: u64) {
         let mut ui = ui.new_child(UiBuilder::new().max_rect(l.full).id_salt("watching"));
         ui.multiply_opacity(1. - l.quiet);
         let ui = &mut ui;
-        let p = ui.painter().clone();
-        let free = l.free;
-        let base = l.full.bottom();
-        let empty = self.online.feed(id).is_none()
-            && self.bridge.screen(id).is_none_or(|s| s.frame.is_none());
+        let mine = self.m.mine(id);
+        let empty = !mine
+            && self.online.feed(id).is_none()
+            && self.bridge.screen(id).is_none_or(|s| !s.has_video());
         if empty {
             return;
         }
-        if !docked && l.full.height() > 600. {
-            let who = self.m.person(id).cloned();
-            if let Some(who) = who {
-                let x = free.left() + 24.;
-                let y = base - 173.;
-                p.circle_filled(pos2(x + 19., y), 19., white(0.12));
-                self.art.pilot(&p, x + 19., y, 34., who.avatar);
-                let room = (free.width() - 400.).max(90.);
-                fit(
-                    &p,
-                    x + 49.,
-                    y - 10.,
-                    room,
-                    &format!("{} está transmitindo", who.name),
-                    bold(15.5),
-                    FG,
-                );
-                let detail = if self.m.real {
-                    self.bridge.summary(id)
-                } else {
-                    format!("{}, 1080p a 60 fps", self.subject(id))
-                };
-                fit(
-                    &p,
-                    x + 49.,
-                    y + 11.,
-                    room,
-                    &detail,
-                    normal(14.),
-                    rgb(0xd8cccb),
-                );
-            }
+        let y = l.full.bottom() - 136.;
+        let end = if mine {
+            self.own_tools(ui, l, y)
+        } else {
+            self.guest_tools(ui, l, id, y)
+        };
+        let Some(who) = self.m.person(id).cloned() else {
+            return;
+        };
+        let p = ui.painter().clone();
+        let x = l.goal.left() + 24.;
+        let room = end - 20. - x - 40.;
+        if room < 70. {
+            return;
         }
-        let y = base - 133.;
+        self.art.pilot(&p, x + 15., y, 34., who.avatar);
+        let name = if mine { "Sua tela" } else { who.name.as_str() };
+        let used = fit(&p, x + 40., y, room, name, bold(15.5), FG);
+        let detail = if mine {
+            self.sending()
+        } else if self.m.real {
+            self.bridge.summary(id)
+        } else {
+            format!("{}, 1080p a 60 fps", self.subject(id))
+        };
+        if room - used > 90. {
+            let x = x + 40. + used + 11.;
+            fit(
+                &p,
+                x,
+                y,
+                room - used - 11.,
+                &detail,
+                normal(14.),
+                rgb(0xcabebd),
+            );
+        }
+    }
+
+    /// Returns where the free space ends.
+    fn own_tools(&mut self, ui: &mut Ui, l: &Plan, y: f32) -> f32 {
+        let p = ui.painter().clone();
+        let mut x = l.full.right() - 28.;
+        let w = btn_width(&p, ic::STOP, "Parar");
+        let b = r(x - w, y - 20., w, 40.);
+        if btn(ui, b, "own-end", ic::STOP, "Parar", Quiet) {
+            self.act(Action::Stop);
+        }
+        x -= w + 8.;
+        let n = self.m.audience();
+        let label = if l.goal.width() < 620. {
+            n.to_string()
+        } else {
+            format!("{n} assistindo")
+        };
+        let w = btn_width(&p, ic::EYE, &label);
+        let b = r(x - w, y - 20., w, 40.);
+        if btn(ui, b, "own-audience", ic::EYE, &label, Quiet) {
+            self.act(Action::Open(Panel::Controls));
+        }
+        x -= w + 8.;
+        let (sym, label) = if self.m.veiled {
+            (ic::EYE, "Mostrar prévia")
+        } else {
+            (ic::EYE_SLASH, "Ocultar prévia")
+        };
+        if tool(ui, center(x - 20., y, 40., 40.), label, sym, FG) {
+            self.act(Action::Veil);
+        }
+        x - 40.
+    }
+
+    fn guest_tools(&mut self, ui: &mut Ui, l: &Plan, id: u64, y: f32) -> f32 {
+        let p = ui.painter().clone();
         let mut x = l.full.right() - 28.;
         let view_only = self.bridge.screen(id).is_some_and(|s| s.view_only);
         let (sym, label, kind, action) = match self.m.guest {
@@ -308,7 +391,7 @@ impl App {
             x -= w + 10.;
         } else {
             let w = btn_width(&p, sym, label) + 6.;
-            let pressed = btn(ui, r(x - w, y - 21., w, 42.), "control", sym, label, kind);
+            let pressed = btn(ui, r(x - w, y - 20., w, 40.), "control", sym, label, kind);
             if pressed && let Some(a) = action {
                 self.act(a);
             }
@@ -332,8 +415,8 @@ impl App {
             self.fullscreen(ui.ctx());
         }
         x -= 52.;
-        if free.width() < 520. {
-            return;
+        if l.free.width() < 520. {
+            return x;
         }
         let mut volume = self.m.volume;
         let on = self.m.sound == Some(id) && volume > 0;
@@ -375,10 +458,44 @@ impl App {
             }
             self.act(Action::Listen(id));
         }
+        x - 142.
+    }
+
+    /// My own picture while it is hidden or has not arrived.
+    fn own_waiting(&mut self, ui: &mut Ui, b: Rect, scale: f32) {
+        let p = ui.painter().clone();
+        let c = b.center();
+        if !self.m.veiled {
+            mid(&p, c.x, c.y, "Abrindo sua prévia", bold(16.), DIM);
+            return;
+        }
+        let y = c.y - 46. * scale;
+        solid(&p, c.x, y, ic::EYE_SLASH, 34. * scale, DIM);
+        let w = b.width() - 32.;
+        let line = |y: f32, s: &str, f: FontId, ink: Color32| {
+            let used = width(&p, s, f.clone()).min(w);
+            fit(&p, c.x - used / 2., y, w, s, f, ink);
+        };
+        line(y + 36., "Prévia oculta", bold(16.), FG);
+        line(
+            y + 59.,
+            "Quem está assistindo continua vendo sua tela",
+            normal(14.),
+            DIM,
+        );
+        let label = "Mostrar prévia";
+        let w = btn_width(&p, "", label);
+        if btn(ui, center(c.x, y + 98., w, 38.), "unveil", "", label, Quiet) {
+            self.act(Action::Veil);
+        }
     }
 
     /// Before the first picture, or after the connection fails.
     fn waiting(&mut self, ui: &mut Ui, id: u64, b: Rect, scale: f32) {
+        if self.m.mine(id) {
+            self.own_waiting(ui, b, scale);
+            return;
+        }
         let Some(who) = self.m.person(id).cloned() else {
             return;
         };
@@ -435,7 +552,7 @@ impl App {
 
     fn grid(&mut self, ui: &mut Ui, l: &Plan) {
         self.shown = None;
-        let list = self.m.side_by_side();
+        let list = self.m.mosaic();
         let small = l.full.height() < 600.;
         let area = Rect::from_min_max(
             pos2(l.goal.left() + 20., l.full.top() + 68.),
@@ -444,31 +561,11 @@ impl App {
                 l.full.bottom() - if small { 108. } else { 150. },
             ),
         );
-        const GAP: f32 = 14.;
-        let n = list.len();
-        let (cols, w) = (1..=n)
-            .map(|cols| {
-                let rows = n.div_ceil(cols) as f32;
-                let w = (area.width() - GAP * (cols - 1) as f32) / cols as f32;
-                let h = (area.height() - GAP * (rows - 1.)) / rows;
-                (cols, w.min(h * 16. / 9.))
-            })
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .unwrap_or((1, 100.));
-        let h = w * 9. / 16.;
-        let rows = n.div_ceil(cols);
-        let top = area.center().y - (rows as f32 * (h + GAP) - GAP) / 2.;
+        let cells = tile::mosaic(area, list.len(), 14., (16. / 9., 16. / 9.), f32::INFINITY);
         let p = ui.painter().clone();
-        for (k, &id) in list.iter().enumerate() {
-            let row = k / cols;
-            let count = (n - row * cols).min(cols) as f32;
-            let left = area.center().x - (count * (w + GAP) - GAP) / 2.;
-            let goal = r(
-                left + (k % cols) as f32 * (w + GAP),
-                top + row as f32 * (h + GAP),
-                w,
-                h,
-            );
+        for (&id, goal) in list.iter().zip(cells) {
+            let w = goal.width();
+            let mine = self.m.mine(id);
             let Some(who) = self.m.person(id).cloned() else {
                 continue;
             };
@@ -479,10 +576,17 @@ impl App {
                 ui,
                 b,
                 ("cell", id),
-                &format!("Ver só a tela de {}", who.name),
+                &if mine {
+                    "Ver só a sua tela".to_string()
+                } else {
+                    format!("Ver só a tela de {}", who.name)
+                },
                 22,
             );
             let color = COLORS[who.avatar % 6];
+            let spoke = self.speaking(ui.ctx(), id);
+            let loud = self.loudness(id) * spoke;
+            tile::rim(&p, b, 22., color, spoke, loud, self.clock);
             p.rect_filled(b, 22, rgb(0x0b080b));
             let shape = contain(self.shape(id), b);
             let whole = (shape.width() - b.width()).abs() < 2.;
@@ -499,19 +603,17 @@ impl App {
                     black(0.78 * ((y - 0.62) / 0.38).clamp(0., 1.))
                 });
             }
-            let talk = ease(
-                ui.ctx(),
-                Id::new(("cell-voice", id)),
-                self.online.level(id) > 0.2,
-                0.18,
-            );
-            card(&p, b, 22, CLEAR, white(0.1 + 0.14 * hover(&res)));
-            p.rect_stroke(
+            card(
+                &p,
                 b,
                 22,
-                Stroke::new(3f32, alpha(color, talk)),
-                StrokeKind::Inside,
+                CLEAR,
+                white((0.1 + 0.14 * hover(&res)) * (1. - spoke)),
             );
+            if mine {
+                tile::on_air(&p, b.left_top() + vec2(14., 14.), true, true);
+                self.seen_by(&p, b.right() - 14., b.top() + 26.);
+            }
             if shown {
                 let y = b.bottom() - 32.;
                 self.art.pilot(&p, b.left() + 34., y, 38., who.avatar);
@@ -522,7 +624,7 @@ impl App {
                     b.left() + 62.,
                     if two { y - 9. } else { y },
                     b.width() - 128.,
-                    &who.name,
+                    if mine { "Sua tela" } else { &who.name },
                     bold(15.5),
                     FG,
                 );
@@ -535,15 +637,20 @@ impl App {
                     normal(13.5),
                     rgb(0xd8cccb),
                 );
+                let corner = center(b.right() - 34., y, 42., 42.);
+                if mine {
+                    if tool(ui, corner, "Ocultar prévia", ic::EYE_SLASH, FG) {
+                        self.act(Action::Veil);
+                        continue;
+                    }
+                    if res.clicked() {
+                        self.act(Action::Watch(id));
+                    }
+                    continue;
+                }
                 let on = self.m.sound == Some(id);
                 let label = if on { "Tirar o som" } else { "Ouvir esta tela" };
-                let sound = hit_round(
-                    ui,
-                    center(b.right() - 34., y, 42., 42.),
-                    ("cell-sound", id),
-                    label,
-                    13,
-                );
+                let sound = hit_round(ui, corner, ("cell-sound", id), label, 13);
                 let t = ease(ui.ctx(), sound.id.with("on"), on, 0.2);
                 let sb = press(&sound, sound.rect);
                 p.rect_filled(sb, 13, white(0.2 * t.max(0.6 * hover(&sound))));
@@ -570,7 +677,7 @@ impl App {
     }
 
     /// Where the buttons rest and whether the main one shows its name.
-    fn dock(&self, p: &Painter, l: &Plan) -> (Rect, f32) {
+    pub fn dock(&self, p: &Painter, l: &Plan) -> (Rect, f32) {
         let people = self.m.stage == Stage::People;
         let label = if self.m.live.is_some() {
             "Transmitindo"
@@ -589,246 +696,6 @@ impl App {
             l.goal.right() - 28.
         };
         (r(right - w, l.full.bottom() - 92., w, 56.), share)
-    }
-
-    fn crew(&mut self, ui: &mut Ui, l: &Plan) {
-        let now = self.previous;
-        let ctx = ui.ctx().clone();
-        let p = ui.painter().clone();
-        let stage = self.m.stage;
-        let grand = stage == Stage::People;
-        let people = self.m.people.clone();
-        let n = people.len();
-        let base = l.full.bottom();
-        let (dock, _) = self.dock(&p, l);
-        // A moment of silence between words does not move everybody.
-        let mut talk = vec![false; n];
-        for (t, who) in talk.iter_mut().zip(&people) {
-            let last = self.heard.entry(who.id).or_insert(-9.);
-            if self.online.level(who.id) > 0.2 {
-                *last = now;
-            }
-            *t = now - *last < 0.7;
-        }
-        let mut goals = Vec::with_capacity(n);
-        let mut hidden = 0;
-        if grand {
-            let area = Rect::from_min_max(
-                pos2(l.goal.left() + 20., l.full.top() + 66.),
-                pos2(l.goal.right() - 20., dock.top() - 14.),
-            );
-            let extra = if self.m.on_air.is_empty() { 56. } else { 112. };
-            // The button under each screen needs its own width.
-            let most = if self.m.on_air.is_empty() {
-                n
-            } else {
-                n.min((area.width() / 116.) as usize).max(1)
-            };
-            let (cols, size) = (1..=most)
-                .map(|cols| {
-                    let rows = n.div_ceil(cols) as f32;
-                    let w = area.width() / cols as f32 * 0.8;
-                    (cols, w.min(area.height() / rows - extra).min(150.))
-                })
-                .fold(
-                    (1, 0.),
-                    |best: (usize, f32), v| {
-                        if v.1 > best.1 + 0.5 { v } else { best }
-                    },
-                );
-            let size = size.max(38.);
-            let step = (area.width() / cols as f32).min(size * 1.5 + 34.);
-            let rows = n.div_ceil(cols);
-            let tall = size + extra;
-            let top = area.center().y - tall * rows as f32 / 2.;
-            for (k, speaking) in talk.iter().enumerate() {
-                let row = k / cols;
-                let count = (n - row * cols).min(cols) as f32;
-                let x = area.center().x + ((k % cols) as f32 - (count - 1.) / 2.) * step;
-                let grow = if *speaking { 1.22 } else { 1. };
-                let foot = top + row as f32 * tall + size;
-                goals.push(center(x, foot - size * grow / 2., size * grow, size * grow));
-            }
-        } else {
-            let start = l.goal.left() + 22.;
-            let room = dock.left() - 16. - start;
-            let need: f32 = talk.iter().map(|t| if *t { 140. } else { 80. }).sum();
-            let k = (room / need).min(1.);
-            let (k, shown) = if k < 0.62 {
-                (0.62, (room / 54.).floor().max(0.) as usize)
-            } else {
-                (k, n)
-            };
-            let shown = if shown < n {
-                shown.saturating_sub(1)
-            } else {
-                n
-            };
-            hidden = n - shown;
-            let mut x = start;
-            for (i, t) in talk.iter().enumerate() {
-                if i >= shown {
-                    break;
-                }
-                let wide = if *t && hidden == 0 { 140. } else { 80. } * k;
-                let size = if *t { 92. } else { 66. } * k.max(0.7);
-                let cx = if *t && hidden == 0 {
-                    x + 46. * k
-                } else {
-                    x + wide / 2.
-                };
-                goals.push(center(cx, base - 49. - size / 2., size, size));
-                x += wide;
-            }
-            if hidden > 0 && room > 54. {
-                let b = center(x + 24., base - 78., 44., 44.);
-                let res = hit_round(ui, b, "more-people", "Ver todos", 22);
-                p.rect_filled(b, 22, white(0.12 + 0.1 * hover(&res)));
-                mid(
-                    &p,
-                    b.center().x,
-                    b.center().y,
-                    &format!("+{hidden}"),
-                    bold(14.),
-                    FG,
-                );
-                tip(&res, "Ver todos");
-                if res.clicked() {
-                    self.act(Action::Look(Stage::People));
-                }
-            }
-        }
-        let g = self
-            .motion
-            .value(Id::new("grand"), if grand { 1. } else { 0. }, now);
-        for (k, goal) in goals.into_iter().enumerate() {
-            let who = &people[k];
-            let color = COLORS[who.avatar % 6];
-            let on_air = self.m.on_air.contains(&who.id) || k == 0 && self.m.live.is_some();
-            let b = self
-                .motion
-                .rect(Id::new(("crew", who.id)), goal, now)
-                .translate(vec2(0., 48. * l.quiet));
-            let c = b.center();
-            let size = b.width();
-            let spoke = ease(&ctx, Id::new(("talk", who.id)), talk[k], 0.25);
-            let watch = on_air && k > 0;
-            let me = k == 0;
-            let name = if me { "Você" } else { who.name.as_str() };
-            let res = watch.then(|| {
-                let label = format!("Assistir à tela de {name}");
-                (hit_round(ui, b, ("crew", who.id), &label, 24), label)
-            });
-            let lift = res.as_ref().map_or(0., |r| hover(&r.0));
-            light(
-                &p,
-                pos2(c.x, b.bottom() + 12. * g),
-                vec2(size * 0.52, size * 0.1),
-                color,
-                g * (0.34 + 0.4 * spoke),
-            );
-            let bob = g * 2.4 * (self.clock * 1.5 + k as f32 * 1.3).sin();
-            self.art.pilot(
-                &p,
-                c.x,
-                c.y + bob - 2. * lift,
-                size * (1. + 0.04 * lift),
-                who.avatar,
-            );
-            let show = 1. - l.quiet;
-            if on_air {
-                let s = 24. + 6. * g;
-                let at = c + vec2(size * 0.36, bob - size * (0.36 - 0.08 * g));
-                p.rect_filled(center(at.x, at.y, s + 6., s + 6.), 11, rgb(0x120e12));
-                p.rect_filled(
-                    center(at.x, at.y, s, s),
-                    9,
-                    if me { SUN } else { Color32::WHITE },
-                );
-                solid(&p, at.x, at.y, ic::SCREENCAST, s * 0.62, DARK);
-            }
-            if show > 0.02 {
-                let y = b.bottom() + 17. + 25. * g - 48. * l.quiet;
-                let f = bold(14. + 4. * g.round());
-                let off = !self.online.mic_on(k);
-                let room = if grand { size * 1.5 } else { 78. };
-                let w = width(&p, name, f.clone()).min(room - if off { 20. } else { 0. });
-                let x = c.x - (w + if off { 20. } else { 0. }) / 2.;
-                fit(
-                    &p,
-                    x,
-                    y,
-                    w + 1.,
-                    name,
-                    f,
-                    alpha(mix(rgb(0xe2d8d6), FG, spoke), show),
-                );
-                if off {
-                    solid(
-                        &p,
-                        x + w + 12.,
-                        y,
-                        ic::MICROPHONE_SLASH,
-                        15.,
-                        alpha(ROSE, show),
-                    );
-                }
-                if spoke > 0.02 && !off {
-                    let level = self.online.level(who.id).max(0.3) * spoke;
-                    let (wx, wy) = if grand {
-                        (x + w + 24., y)
-                    } else {
-                        (b.right() + 16., c.y + 6.)
-                    };
-                    if grand || hidden == 0 {
-                        wave(&p, wx, wy, color, self.clock, level, 0.9 + 0.1 * g);
-                    }
-                }
-                if grand && watch && g > 0.9 {
-                    let w = 104.;
-                    if btn(
-                        ui,
-                        center(c.x, y + 40., w, 38.),
-                        ("watch", who.id),
-                        ic::PLAY,
-                        "Assistir",
-                        Primary,
-                    ) {
-                        self.act(Action::Watch(who.id));
-                    }
-                }
-                if n == 1 && grand && g > 0.9 {
-                    mid(
-                        &p,
-                        c.x,
-                        y + 34.,
-                        "Só você por aqui. Quem entrar aparece ao seu lado.",
-                        normal(14.5),
-                        DIM,
-                    );
-                    if self.online.can_invite(Page::Call)
-                        && btn(
-                            ui,
-                            center(c.x, y + 78., 166., 42.),
-                            "alone",
-                            ic::USER_PLUS,
-                            "Convidar amigos",
-                            Quiet,
-                        )
-                    {
-                        self.act(Action::Open(Panel::Invite));
-                    }
-                }
-            }
-            if let Some((res, label)) = res {
-                if !grand {
-                    tip(&res, &label);
-                }
-                if res.clicked() {
-                    self.act(Action::Watch(who.id));
-                }
-            }
-        }
     }
 
     fn controls(&mut self, ui: &mut Ui, l: &Plan) {

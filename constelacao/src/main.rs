@@ -6,6 +6,7 @@ mod audio;
 mod bridge;
 mod call;
 mod comms;
+mod gate;
 mod hub;
 mod local;
 mod model;
@@ -21,6 +22,7 @@ mod sky;
 mod studio;
 #[cfg(test)]
 mod tests;
+mod tile;
 mod update;
 mod video;
 use eframe::egui::*;
@@ -55,8 +57,6 @@ struct App {
     size: Vec2,
     side: bool,
     drawer: bool,
-    /// The picture rests beside the sidebar instead of under it.
-    pinned: bool,
     menu: bool,
     anchor: Pos2,
     /// Last time someone touched the mouse or the keyboard.
@@ -66,9 +66,13 @@ struct App {
     shown: Option<u64>,
     under: Option<(u64, f64)>,
     heard: std::collections::HashMap<u64, f64>,
+    /// The strength of each voice, already softened for the eyes.
+    loud: std::collections::HashMap<u64, f32>,
     /// Which kind of source the studio lists.
     windows: bool,
     form_height: f32,
+    /// The way in, before and while the app opens.
+    gate: gate::Gate,
     review: Option<qa::Review>,
     restore: Option<Id>,
 }
@@ -103,7 +107,12 @@ impl App {
         let mut online = online::Online::default();
         let demo = review || std::env::args().any(|s| s == "--demo");
         if demo {
-            online.rehearse(&mut m, &mut bridge);
+            if review {
+                online.rehearse(&mut m, &mut bridge);
+            } else {
+                // The demonstration also shows the way in.
+                online.stand_outside(!std::env::args().any(|s| s == "--entrada"));
+            }
         } else {
             bridge.configure(&mut m);
             online.restore();
@@ -120,6 +129,8 @@ impl App {
         dress(cc);
         let rs = cc.wgpu_render_state.as_ref().unwrap();
         let sky = sky::Sky::new(rs);
+        let mut gate = gate::Gate::new(rs, online.signed_in());
+        gate.pose(online.face(), online.signed_in(), 0.);
         let video = video::Video::new(rs);
         let local = local::Local::open(&mut m);
         if m.reduced {
@@ -147,7 +158,6 @@ impl App {
             size: Vec2::ZERO,
             side: true,
             drawer: false,
-            pinned: false,
             menu: false,
             anchor: Pos2::ZERO,
             moved: 0.,
@@ -155,8 +165,10 @@ impl App {
             shown: None,
             under: None,
             heard: Default::default(),
+            loud: Default::default(),
             windows: false,
             form_height: 470.,
+            gate,
             review: review.then(|| qa::Review::new(ctx)),
             cmd: None,
             restore: None,
@@ -299,14 +311,18 @@ impl App {
         self.motion.frame(now);
         self.updates.tick();
         self.video.frame();
-        self.bridge.poll_with(ctx, &mut self.m, Some(&mut self.video));
+        self.bridge
+            .poll_with(ctx, &mut self.m, Some(&mut self.video));
         let (page, panel) = (self.m.page, self.m.panel);
         self.online.sync(&mut self.m, &mut self.bridge);
         let routes = self.online.routes();
         self.m.tune(routes.iter().map(|r| r.0).collect());
         self.bridge.tune(ctx, &self.m, &routes);
-        self.video
-            .retain(|id| self.bridge.screen(id).is_some_and(bridge::Screen::has_video));
+        self.video.retain(|id| {
+            self.bridge
+                .screen(id)
+                .is_some_and(bridge::Screen::has_video)
+        });
         if (self.m.page, self.m.panel) != (page, panel) {
             self.settle(ctx, page, panel);
         }
@@ -318,6 +334,7 @@ impl App {
         if !self.m.reduced && focused && !minimized {
             self.clock += (now - self.previous).min(0.08) as f32;
         }
+        let dt = (now - self.previous).clamp(0., 0.1) as f32;
         self.previous = now;
         if ctx.input(|i| {
             i.pointer.is_moving() || i.pointer.any_down() || i.keys_down.len() + i.events.len() > 0
@@ -338,7 +355,8 @@ impl App {
             };
             self.online.speak(&dialogue.levels(sample), self.m.reduced);
         }
-        let drew_sky = self.sky.drew();
+        let talking = self.listen(ctx, dt) && self.m.page == Page::Call;
+        let drew_sky = self.sky.drew() | self.gate.drew();
         self.sky.frame(self.clock);
         // Incoming video has its own repaint signal via Live::present(). Only run
         // continuous display-rate repaints when procedural scenery, motion or a
@@ -351,8 +369,10 @@ impl App {
             });
         let animate = !self.m.reduced && (drew_sky || waiting);
         if minimized || !focused {
-            ctx.request_repaint_after(Duration::from_millis(250));
-        } else if animate || self.motion.moving(now) {
+            // Voices stay legible beside another window.
+            let gap = if talking && !minimized { 66 } else { 250 };
+            ctx.request_repaint_after(Duration::from_millis(gap));
+        } else if animate || talking || self.motion.moving(now) {
             ctx.request_repaint();
         } else {
             ctx.request_repaint_after(Duration::from_millis(120));
@@ -443,8 +463,12 @@ impl eframe::App for App {
         CentralPanel::default()
             .frame(Frame::NONE.fill(BG))
             .show(ctx, |ui| {
-                if self.online.signed_in() {
+                let (now, clock) = (self.previous, self.clock);
+                let (face, inside) = (self.online.face(), self.online.signed_in());
+                if self.gate.follow(face, inside, now, self.m.reduced) {
                     self.shell(ui);
+                    let (p, b) = (ui.painter().clone(), ui.max_rect());
+                    self.gate.curtain(&p, b, clock, now);
                 } else {
                     self.access_page(ui);
                 }

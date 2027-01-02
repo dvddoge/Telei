@@ -6,7 +6,7 @@ use telei::{
     capture::{self, Target},
     codec::Format,
     control::{Action as Input, Grant},
-    session::{Access as Permission, Command, Live, Profile},
+    session::{Access as Permission, Command, Live, PREVIEW, Profile},
 };
 
 /// A screen that left the stage stays connected this long, so going back is
@@ -135,6 +135,9 @@ pub struct Bridge {
     pub ask: Option<Ask>,
     pub peaks: Vec<f32>,
     pub frame: Option<TextureHandle>,
+    /// The light of my own picture, for what surrounds it.
+    pub haze: Option<TextureHandle>,
+    hazed: Option<Instant>,
     shown: bool,
     pub failure: String,
     pub name: String,
@@ -217,6 +220,8 @@ impl Bridge {
     pub fn clear(&mut self) {
         self.session = None;
         self.frame = None;
+        self.haze = None;
+        self.hazed = None;
         self.shown = false;
         self.viewers = Default::default();
         self.ask = None;
@@ -456,8 +461,6 @@ impl Bridge {
                     && s.live.publish()
                 {
                     s.role = Role::Host;
-                    // Host preview is only shown inside the Source dialog before going live.
-                    s.live.set_preview_active(false);
                     m.act(Action::Publish);
                 } else if !self.failure.is_empty() {
                     m.notify(self.failure.clone());
@@ -607,7 +610,22 @@ impl Bridge {
         let live = session.live.clone();
         let (focused, minimized) =
             ctx.input(|i| (i.focused, i.viewport().minimized.unwrap_or(false)));
-        live.set_preview_active(role == Role::Preview && !minimized);
+        // My own picture is only drawn where I can see it, and slows down when
+        // I leave this window for the game.
+        let mirror = match role {
+            Role::Preview => Mirror::Small,
+            Role::Host => m.mirror(),
+        };
+        let away = role == Role::Host && !focused;
+        live.set_preview(
+            match mirror {
+                _ if minimized => 0,
+                Mirror::Off => 0,
+                Mirror::Small => PREVIEW,
+                Mirror::Large => 1280,
+            },
+            Duration::from_millis(if away { 500 } else { 33 }),
+        );
         let idle = minimized || (role == Role::Host && !focused);
         ctx.request_repaint_after(Duration::from_millis(if idle { 250 } else { 80 }));
         if live.done() {
@@ -629,7 +647,15 @@ impl Bridge {
             m.notify(msg)
         }
         if let Some(frame) = live.frame.lock().unwrap().take() {
-            if role == Role::Preview && !minimized {
+            if mirror != Mirror::Off && !minimized {
+                if mirror == Mirror::Large
+                    && self
+                        .hazed
+                        .is_none_or(|t| t.elapsed() > Duration::from_millis(600))
+                {
+                    self.hazed = Some(Instant::now());
+                    show(ctx, &mut self.haze, Arc::new(haze(&frame)));
+                }
                 show(ctx, &mut self.frame, frame);
             }
             self.shown = true;

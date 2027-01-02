@@ -61,6 +61,39 @@ fn a_new_screen_is_offered_but_never_opened_alone() {
 }
 
 #[test]
+fn my_picture_takes_the_center_without_closing_what_i_watch() {
+    let mut m = room();
+    assert_eq!(m.mirror(), Mirror::Off);
+    m.act(Publish);
+    assert_eq!((m.stage, m.focus), (Stage::Solo, Some(1)));
+    assert_eq!(m.mirror(), Mirror::Large);
+    // It never asks the network for my own screen, nor plays its sound.
+    assert!(m.wanted().is_empty() && m.sound.is_none());
+    m.act(Ask);
+    assert_eq!(m.guest, Guest::Idle);
+    // Someone else going on air does not take the center away.
+    m.tune(vec![2]);
+    assert_eq!((m.stage, m.focus), (Stage::Solo, Some(1)));
+    m.act(Look(Stage::Grid));
+    assert_eq!((m.mosaic(), m.wanted()), (vec![1, 2], vec![2]));
+    m.act(Veil);
+    assert!(m.mirror() == Mirror::Off && m.live.is_some());
+    m.act(Stop);
+    assert!(!m.veiled && m.mirror() == Mirror::Off);
+    assert_eq!((m.stage, m.focus), (Stage::Solo, Some(2)));
+    // Already watching someone, both share the center.
+    m.act(Publish);
+    assert_eq!(m.stage, Stage::Grid);
+    assert_eq!((m.wanted(), m.sound), (vec![2], Some(2)));
+    m.tune(vec![]);
+    assert_eq!((m.stage, m.focus), (Stage::Solo, Some(1)));
+    m.act(Stop);
+    assert!(m.stage == Stage::People && m.focus.is_none());
+    m.act(Watch(1));
+    assert!(m.focus.is_none());
+}
+
+#[test]
 fn when_a_screen_ends_the_room_settles_without_picking_a_stranger() {
     let mut m = room();
     m.tune(vec![2, 3]);

@@ -32,6 +32,12 @@ pub struct Plan {
     live: f32,
     tiles: usize,
 }
+impl Plan {
+    /// The sidebar holds its own space, so nothing may pass under it.
+    pub fn beside(&self) -> bool {
+        self.goal.left() > self.full.left()
+    }
+}
 
 impl App {
     pub fn side_on(&self, w: f32) -> bool {
@@ -59,7 +65,9 @@ impl App {
         let solo = call && self.m.stage == Stage::Solo && self.m.focus.is_some();
         let hidden = solo && (self.full || self.m.guest == Guest::Using);
         let on = self.side_on(w) && !hidden;
+        // Beside the sidebar nothing covers the picture, so nothing hides.
         let resting = solo
+            && !(on && w >= NARROW)
             && !self.menu
             && self.m.panel.is_none()
             && self.m.guest != Guest::Using
@@ -335,7 +343,7 @@ impl App {
         {
             self.act(Action::Open(Panel::Invite));
         }
-        let modes = self.m.on_air.len();
+        let modes = self.m.screens().len();
         let free = end - tools - x;
         let labels = free > 640.;
         let items = [
@@ -458,33 +466,12 @@ impl App {
             &p,
             x + 51.,
             side.top() + 32.,
-            iw - 128.,
+            iw - 90.,
             group.map_or("Telei", |g| g.name.as_str()),
             bold(17.),
             FG,
         );
         let y = side.top() + 32.;
-        if !narrow
-            && self.m.page == Page::Call
-            && self.m.stage != Stage::Grid
-            && tool(
-                ui,
-                center(side.right() - 66., y, 36., 36.),
-                if self.pinned {
-                    "Deixar flutuando"
-                } else {
-                    "Fixar ao lado da tela"
-                },
-                if self.pinned {
-                    ic::PUSH_PIN_SLASH
-                } else {
-                    ic::PUSH_PIN
-                },
-                if self.pinned { FG } else { DIM },
-            )
-        {
-            self.pinned ^= true;
-        }
         if tool(
             ui,
             center(side.right() - 28., y, 36., 36.),
@@ -656,11 +643,17 @@ impl App {
         }
         if self.m.live.is_some() {
             let b = r(x, end, side.width() - 20., 52.).translate(vec2(0., shift.y));
+            let me = self.m.me();
+            let centered = self.m.stage == Stage::Solo && self.m.focus == Some(me);
             let res = hit_round(
                 ui,
                 b.with_max_x(b.right() - 48.),
                 "own-screen",
-                "Ver quem está assistindo",
+                if centered {
+                    "Ver quem está assistindo"
+                } else {
+                    "Ver sua tela"
+                },
                 16,
             );
             p.rect_filled(b, 16, mix(SUN, rgb(0xffc08f), hover(&res)));
@@ -695,7 +688,12 @@ impl App {
                 rgb(0x5c3413),
             );
             if res.clicked() {
-                self.act(Action::Open(Panel::Controls));
+                self.drawer = false;
+                self.act(if centered {
+                    Action::Open(Panel::Controls)
+                } else {
+                    Action::Watch(me)
+                });
             }
             let stop = hit_round(
                 ui,

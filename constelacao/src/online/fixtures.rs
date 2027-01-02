@@ -78,7 +78,89 @@ fn people() -> View {
     v
 }
 
+/// What the pretend account service answers.
+pub(super) enum Reply {
+    Enter,
+    Verify,
+}
+
 impl Online {
+    /// Stands at the door of the demonstration. Nothing leaves this PC.
+    pub(crate) fn stand_outside(&mut self, returning: bool) {
+        *self = Self {
+            staged: true,
+            remember: returning,
+            ..Default::default()
+        };
+        if returning {
+            self.restore();
+        }
+    }
+    /// Fills the way in before a picture is taken.
+    pub(crate) fn pose(&mut self, name: &str) {
+        self.stand_outside(false);
+        let (first, rest) = name.split_once('-').unwrap_or((name, ""));
+        self.signup = first == "cadastro";
+        self.verifying = first == "confirmacao";
+        self.private = first == "privado";
+        self.named = rest.starts_with("conta");
+        if self.named || first == "confirmacao" || rest.starts_with("preenchido") {
+            self.avatar = 3;
+            self.name = "Marina".into();
+            self.email = "marina@exemplo.com".into();
+            self.password = "segre".into();
+        }
+        match name {
+            "confirmacao" => {
+                self.last_request = Some((self.email.clone(), Instant::now()));
+            }
+            "login-guardada" => self.saved_available = true,
+            "login-erro" => self.error = "E-mail ou senha não conferem.".into(),
+            "login-enviando" => {
+                self.email = "marina@exemplo.com".into();
+                self.script = Some((Instant::now() + Duration::from_secs(99), Reply::Enter));
+            }
+            "entrando-falha" => {
+                self.stalled = true;
+                self.error = "Não foi possível falar com o servidor.".into();
+            }
+            _ if first == "entrando" => {
+                self.restoring = true;
+                self.script = Some((Instant::now() + Duration::from_secs(99), Reply::Enter));
+            }
+            _ => {}
+        }
+    }
+    pub(super) fn rehearse_answer(&mut self, action: hub::LoginAction) {
+        use hub::LoginAction::*;
+        let (wait, reply) = match action {
+            Restore => (3400, Reply::Enter),
+            Password(_, None) => (1700, Reply::Enter),
+            Password(_, Some(_)) => (1700, Reply::Verify),
+            Confirm(_) => (1500, Reply::Enter),
+            Resend => (900, Reply::Verify),
+        };
+        self.error.clear();
+        self.script = Some((Instant::now() + Duration::from_millis(wait), reply));
+    }
+    pub(super) fn answer(&mut self, m: &mut Model, bridge: &mut bridge::Bridge) {
+        if self.script.as_ref().is_none_or(|s| s.0 > Instant::now()) {
+            return;
+        }
+        match self.script.take().map(|s| s.1) {
+            Some(Reply::Enter) => {
+                self.staged = false;
+                self.rehearse(m, bridge);
+            }
+            Some(Reply::Verify) => {
+                self.verifying = true;
+                self.signup = false;
+                self.last_request = Some((self.email.trim().to_lowercase(), Instant::now()));
+            }
+            None => {}
+        }
+    }
+
     pub(crate) fn rehearse(&mut self, m: &mut Model, bridge: &mut bridge::Bridge) {
         self.demo = Some(Demo {
             next: 900,

@@ -14,6 +14,13 @@ pub enum Stage {
     #[default]
     People,
 }
+/// How large my own picture appears in this window now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mirror {
+    Off,
+    Small,
+    Large,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tab {
     Profile,
@@ -175,6 +182,8 @@ pub enum Action {
     Mic,
     Mute,
     Reduce,
+    /// Hides or shows my own picture to me. Whoever watches keeps watching.
+    Veil,
 }
 pub struct Toast {
     pub text: String,
@@ -192,6 +201,8 @@ pub struct Model {
     pub people: Vec<Person>,
     pub studio: Studio,
     pub live: Option<f64>,
+    /// I prefer not to see my own picture.
+    pub veiled: bool,
     pub access: [Access; 6],
     pub rights: Rights,
     pub guest: Guest,
@@ -224,6 +235,7 @@ impl Model {
             }],
             studio: Default::default(),
             live: None,
+            veiled: false,
             access: Default::default(),
             rights: Default::default(),
             guest: Guest::Idle,
@@ -246,6 +258,31 @@ impl Model {
     pub fn name_of(&self, id: u64) -> &str {
         self.person(id).map_or("Alguém", |p| p.name.as_str())
     }
+    pub fn me(&self) -> u64 {
+        self.people.first().map_or(0, |p| p.id)
+    }
+    /// The screen this PC is sending.
+    pub fn mine(&self, id: u64) -> bool {
+        self.live.is_some() && self.me() == id
+    }
+    /// Every screen that can take the stage, mine first.
+    pub fn screens(&self) -> Vec<u64> {
+        let mine = self.live.map(|_| self.me());
+        mine.into_iter()
+            .chain(self.on_air.iter().copied())
+            .collect()
+    }
+    pub fn mirror(&self) -> Mirror {
+        if self.live.is_none() || self.veiled || self.page != Page::Call {
+            return Mirror::Off;
+        }
+        match self.stage {
+            Stage::People => Mirror::Small,
+            Stage::Grid => Mirror::Large,
+            Stage::Solo if self.focus.is_some_and(|id| self.mine(id)) => Mirror::Large,
+            Stage::Solo => Mirror::Off,
+        }
+    }
     pub fn controller(&self) -> Option<usize> {
         self.access
             .iter()
@@ -265,7 +302,11 @@ impl Model {
         }
         match self.stage {
             Stage::People => vec![],
-            Stage::Solo => self.focus.into_iter().collect(),
+            Stage::Solo => self
+                .focus
+                .into_iter()
+                .filter(|id| !self.mine(*id))
+                .collect(),
             Stage::Grid => self.side_by_side(),
         }
     }
@@ -279,6 +320,11 @@ impl Model {
             list[3] = id;
         }
         list
+    }
+    /// What the stage shows side by side. Mine costs no network.
+    pub fn mosaic(&self) -> Vec<u64> {
+        let mine = self.live.map(|_| self.me());
+        mine.into_iter().chain(self.side_by_side()).collect()
     }
     pub fn notify(&mut self, t: impl Into<String>) {
         self.toast = Some(Toast {
@@ -307,7 +353,10 @@ impl Model {
         if self.sound.is_some_and(|id| !self.on_air.contains(&id)) {
             self.sound = None;
         }
-        if let Some(gone) = self.focus.filter(|id| !self.on_air.contains(id)) {
+        if let Some(gone) = self
+            .focus
+            .filter(|id| !self.on_air.contains(id) && !self.mine(*id))
+        {
             let name = self.name_of(gone).to_owned();
             self.guest = Guest::Idle;
             // Side by side keeps the others. Alone, there is nothing left to see.
@@ -319,14 +368,7 @@ impl Model {
                 self.notify(format!("{name} parou de transmitir"));
             }
         }
-        if self.stage == Stage::Grid && self.on_air.len() < 2 {
-            self.stage = Stage::People;
-            if let Some(&id) = self.on_air.first() {
-                self.stage = Stage::Solo;
-                self.focus = Some(id);
-                self.sound = Some(id);
-            }
-        }
+        self.settle();
         if let Some(&id) = self.on_air.iter().find(|id| !old.contains(id))
             && self.voice
             && !self.wanted().contains(&id)
@@ -336,6 +378,20 @@ impl Model {
                 until: self.time + 7.,
                 watch: Some(id),
             });
+        }
+    }
+    /// One screen does not need a place beside it.
+    fn settle(&mut self) {
+        let left = self.screens();
+        if self.stage == Stage::Grid && left.len() < 2 {
+            self.stage = Stage::People;
+            if let Some(&id) = left.first() {
+                self.stage = Stage::Solo;
+                self.focus = Some(id);
+                if !self.mine(id) {
+                    self.sound = Some(id);
+                }
+            }
         }
     }
     fn show(&mut self, p: Panel) {
@@ -363,7 +419,15 @@ impl Model {
     fn stop(&mut self) {
         self.clear_access();
         self.access = [Access::Outside; 6];
+        if self.focus.is_some_and(|id| self.mine(id)) {
+            self.focus = None;
+            if self.stage == Stage::Solo {
+                self.stage = Stage::People;
+            }
+        }
         self.live = None;
+        self.veiled = false;
+        self.settle();
         for track in &mut self.studio.tracks {
             track.on = false;
         }
@@ -428,6 +492,13 @@ impl Model {
                 }
                 self.page = Page::Call;
                 self.panel = None;
+                // My picture takes the center at once, without taking away
+                // the screen I was already watching.
+                match self.stage {
+                    Stage::Solo if self.focus.is_some() => self.act(Look(Stage::Grid)),
+                    Stage::Grid => {}
+                    _ => self.act(Watch(self.me())),
+                }
             }
             Stop => {
                 self.stop();
@@ -460,12 +531,15 @@ impl Model {
                     "Ninguém está no controle"
                 })
             }
-            Watch(id) if self.voice && self.on_air.contains(&id) => {
+            Watch(id) if self.voice && (self.on_air.contains(&id) || self.mine(id)) => {
                 if self.focus != Some(id) {
                     self.guest = Guest::Idle;
                 }
                 self.focus = Some(id);
-                self.sound = Some(id);
+                // My own sound would only come back as an echo.
+                if !self.mine(id) {
+                    self.sound = Some(id);
+                }
                 self.stage = Stage::Solo;
                 self.page = Page::Call;
                 self.panel = None;
@@ -476,17 +550,21 @@ impl Model {
             Look(Stage::Solo) if self.voice => {
                 if let Some(id) = self
                     .focus
-                    .filter(|id| self.on_air.contains(id))
+                    .filter(|id| self.on_air.contains(id) || self.mine(*id))
                     .or(self.on_air.first().copied())
+                    .or(self.screens().first().copied())
                 {
                     self.act(Watch(id));
                 }
             }
-            Look(Stage::Grid) if self.voice && self.on_air.len() > 1 => {
+            Look(Stage::Grid) if self.voice && self.screens().len() > 1 => {
                 self.guest = Guest::Idle;
                 self.stage = Stage::Grid;
                 if self.sound.is_none() {
-                    self.sound = self.focus.or(self.on_air.first().copied());
+                    self.sound = self
+                        .focus
+                        .filter(|id| !self.mine(*id))
+                        .or(self.on_air.first().copied());
                 }
             }
             Look(Stage::People) => {
@@ -494,7 +572,7 @@ impl Model {
                 self.stage = Stage::People;
             }
             Listen(id) => self.sound = (self.sound != Some(id)).then_some(id),
-            Ask if self.focus.is_some() && self.stage == Stage::Solo => {
+            Ask if self.focus.is_some_and(|id| !self.mine(id)) && self.stage == Stage::Solo => {
                 self.guest = Guest::Asked(self.time + 1.55)
             }
             Use => {
@@ -506,6 +584,7 @@ impl Model {
             }
             Track(i) if i < self.studio.tracks.len() => self.studio.toggle(i),
             Reduce => self.reduced ^= true,
+            Veil if self.live.is_some() => self.veiled ^= true,
             _ => {}
         }
     }

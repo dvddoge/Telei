@@ -418,7 +418,7 @@ impl Capture {
     pub fn read(&mut self, width: u32, height: u32, buf: &mut Vec<u8>) -> Result<bool> {
         let mut preview = None;
         Ok(matches!(
-            self.capture_frame(width, height, false, false, &mut preview, None, buf)?,
+            self.capture_frame(width, height, false, None, &mut preview, None, buf)?,
             Captured::Cpu
         ))
     }
@@ -431,7 +431,7 @@ impl Capture {
         width: u32,
         height: u32,
         allow_gpu: bool,
-        want_preview: bool,
+        want_preview: Option<u32>,
         preview: &mut Option<Arc<eframe::egui::ColorImage>>,
         light: Option<((u32, u32), &mut Vec<u8>)>,
         fallback_bgra: &mut Vec<u8>,
@@ -453,7 +453,7 @@ impl Capture {
         width: u32,
         height: u32,
         allow_gpu: bool,
-        want_preview: bool,
+        want_preview: Option<u32>,
         preview: &mut Option<Arc<eframe::egui::ColorImage>>,
         mut light: Option<((u32, u32), &mut Vec<u8>)>,
         buf: &mut Vec<u8>,
@@ -512,8 +512,8 @@ impl Capture {
                 && !self.nv12_failed
                 && let Some(nv12) = self.convert_nv12(&tex, (width, height))
             {
-                if want_preview {
-                    *preview = self.make_preview(&tex, (width, height));
+                if let Some(wide) = want_preview {
+                    *preview = self.make_preview(&tex, (width, height), wide);
                 }
                 if let Some((to, out)) = light.as_mut() {
                     out.resize((to.0 * to.1 * 4) as usize, 0);
@@ -579,9 +579,10 @@ impl Capture {
         &mut self,
         frame: &ID3D11Texture2D,
         (w, h): (u32, u32),
+        limit: u32,
     ) -> Option<Arc<eframe::egui::ColorImage>> {
-        let step = w.div_ceil(680);
-        let (pw, ph) = ((w / step).max(2) & !1, (h / step).max(2) & !1);
+        let pw = w.min(limit).max(2) & !1;
+        let ph = (h * pw / w.max(1)).max(2) & !1;
         self.preview_buf.resize((pw * ph * 4) as usize, 0);
         let mut buf = std::mem::take(&mut self.preview_buf);
         let ok = self.scale_with(frame, (pw, ph), &mut buf, false);

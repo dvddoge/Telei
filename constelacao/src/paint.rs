@@ -187,6 +187,41 @@ pub fn icon(p: &Painter, x: f32, y: f32, label: &str, sz: f32, c: Color32) {
 pub fn solid(p: &Painter, x: f32, y: f32, label: &str, sz: f32, c: Color32) {
     glyph(p, pos2(x, y), label, "solid", sz, c, 1.);
 }
+/// A play sign whose weight sits exactly on `at`. Glyphs carry their own
+/// margins and never land in the middle of a circle.
+pub fn triangle(p: &Painter, at: Pos2, height: f32, c: Color32) {
+    p.add(Shape::convex_polygon(
+        play_sign(at, height),
+        c,
+        Stroke::NONE,
+    ));
+}
+fn play_sign(at: Pos2, height: f32) -> Vec<Pos2> {
+    let rad = height * 0.13;
+    let inner = height / 2. - rad;
+    // Equal sides, so the middle of the mass is also the middle of the corners.
+    let far = inner / (std::f32::consts::TAU / 6.).sin();
+    (0..3)
+        .flat_map(|k| {
+            let turn = std::f32::consts::TAU / 3. * k as f32;
+            (0..=6).map(move |j| {
+                let a = turn + (j as f32 / 6. - 0.5) * std::f32::consts::TAU / 3.;
+                at + Vec2::angled(turn) * far + Vec2::angled(a) * rad
+            })
+        })
+        .collect()
+}
+#[test]
+fn play_sign_is_centered() {
+    let at = pos2(40., 30.);
+    let points = play_sign(at, 18.);
+    let middle = points.iter().fold(Vec2::ZERO, |s, p| s + p.to_vec2()) / points.len() as f32;
+    assert!((middle - at.to_vec2()).length() < 0.01);
+    let (top, bottom) = points
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.y), b.max(p.y)));
+    assert!((bottom - top - 18.).abs() < 0.3 && ((top + bottom) / 2. - at.y).abs() < 0.01);
+}
 /// Cross-fades two solid icons in the same place.
 pub fn swap(p: &Painter, at: Pos2, off: &str, on: &str, t: f32, sz: f32, a: Color32, b: Color32) {
     glyph(p, at, off, "solid", sz, alpha(a, 1. - t), 1. - 0.75 * t);
@@ -414,18 +449,66 @@ fn windows_icon_is_neutral() {
     assert!(pixels.clone().any(|p| p[0] == 158));
 }
 
-fn decode(ctx: &Context, name: String, mut bytes: &[u8]) -> TextureHandle {
+/// The drawings were cut with a hard edge. This gives it one pixel of softness.
+fn soften(image: &ColorImage) -> ColorImage {
+    let [w, h] = image.size;
+    let at = |x: usize, y: usize| image.pixels[y.min(h - 1) * w + x.min(w - 1)].to_array();
+    let mut out = image.clone();
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = [0u32; 4];
+            let mut edge = false;
+            for dy in 0..3 {
+                for dx in 0..3 {
+                    let c = at((x + dx).saturating_sub(1), (y + dy).saturating_sub(1));
+                    let weight = [1, 2, 1][dx] * [1, 2, 1][dy];
+                    edge |= c[3] != at(x, y)[3];
+                    for k in 0..4 {
+                        sum[k] += c[k] as u32 * weight;
+                    }
+                }
+            }
+            if edge {
+                let [r, g, b, a] = sum.map(|v| (v / 16) as u8);
+                out.pixels[y * w + x] = Color32::from_rgba_premultiplied(r, g, b, a);
+            }
+        }
+    }
+    out
+}
+fn halve(image: &ColorImage) -> ColorImage {
+    let [w, h] = image.size.map(|v| v / 2);
+    let mut pixels = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = [0u32; 4];
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let c = image.pixels[(y * 2 + dy) * image.size[0] + x * 2 + dx].to_array();
+                for k in 0..4 {
+                    sum[k] += c[k] as u32;
+                }
+            }
+            let [r, g, b, a] = sum.map(|v| (v / 4) as u8);
+            pixels.push(Color32::from_rgba_premultiplied(r, g, b, a));
+        }
+    }
+    ColorImage::new([w, h], pixels)
+}
+fn pixels(mut bytes: &[u8]) -> ColorImage {
     let mut decoder = png::Decoder::new(&mut bytes);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().unwrap();
     let mut buf = vec![0; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).unwrap();
     let size = [info.width as usize, info.height as usize];
-    let image = if info.color_type == png::ColorType::Rgba {
+    if info.color_type == png::ColorType::Rgba {
         ColorImage::from_rgba_unmultiplied(size, &buf)
     } else {
         ColorImage::from_rgb(size, &buf[..size[0] * size[1] * 3])
-    };
+    }
+}
+fn decode(ctx: &Context, name: String, bytes: &[u8]) -> TextureHandle {
+    let image = pixels(bytes);
     ctx.load_texture(
         name,
         image,
@@ -434,7 +517,8 @@ fn decode(ctx: &Context, name: String, mut bytes: &[u8]) -> TextureHandle {
 }
 /// Six crew members and one still used only by the demonstration.
 pub struct Art {
-    crew: Vec<TextureHandle>,
+    /// Each one in four sizes, because the renderer does not keep smaller copies.
+    crew: Vec<[TextureHandle; 4]>,
     code: Option<TextureHandle>,
 }
 impl Art {
@@ -448,7 +532,16 @@ impl Art {
             crew: crew!(0, 1, 2, 3, 4, 5)
                 .iter()
                 .enumerate()
-                .map(|(i, bytes)| decode(ctx, format!("Tripulante {i}"), bytes))
+                .map(|(i, bytes)| {
+                    let mut image = soften(&pixels(bytes));
+                    std::array::from_fn(|k| {
+                        if k > 0 {
+                            image = halve(&image);
+                        }
+                        let name = format!("Tripulante {i}, {k}");
+                        ctx.load_texture(name, image.clone(), TextureOptions::LINEAR)
+                    })
+                })
                 .collect(),
             code: None,
         }
@@ -462,12 +555,32 @@ impl Art {
             )
         })
     }
+    /// The smallest copy that still covers the place where it goes.
+    fn face_for(&self, p: &Painter, size: f32, i: usize) -> TextureId {
+        let want = size * p.ctx().pixels_per_point() * 0.94;
+        let copies = &self.crew[i % 6];
+        copies
+            .iter()
+            .rev()
+            .find(|t| t.size()[0] as f32 >= want)
+            .unwrap_or(&copies[0])
+            .id()
+    }
     pub fn pilot(&self, p: &Painter, x: f32, y: f32, size: f32, i: usize) {
         p.image(
-            self.crew[i % 6].id(),
+            self.face_for(p, size, i),
             center(x, y, size, size),
             r(0., 0., 1., 1.),
             Color32::WHITE,
+        );
+    }
+    /// Someone lit by the window behind them.
+    pub fn guest(&self, p: &Painter, at: Pos2, size: f32, i: usize, show: f32) {
+        p.image(
+            self.face_for(p, size, i),
+            Rect::from_center_size(at, Vec2::splat(size)),
+            r(0., 0., 1., 1.),
+            alpha(rgb(0xfff3ea), show),
         );
     }
     /// Head with a small presence dot.
@@ -494,7 +607,7 @@ pub fn ease(ctx: &Context, id: Id, on: bool, seconds: f32) -> f32 {
 }
 /// The visual review finds controls by the name a screen reader would say.
 pub static TRACE: std::sync::Mutex<Option<Vec<(String, Rect)>>> = std::sync::Mutex::new(None);
-fn trace(ui: &Ui, b: Rect, label: &str) {
+pub fn trace(ui: &Ui, b: Rect, label: &str) {
     if let Some(list) = TRACE.lock().unwrap().as_mut()
         && ui.is_enabled()
         && ui.clip_rect().contains(b.center())

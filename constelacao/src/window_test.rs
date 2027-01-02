@@ -140,6 +140,27 @@ fn run_broadcast(quick: bool) {
     wait_for!(!live.invite.lock().unwrap().is_empty());
     assert_eq!(h.panel, None);
     assert_eq!(h.page, Page::Call);
+    // My own picture reaches the center even from a window that never
+    // changes, and comes back at once after being hidden.
+    for _ in 0..2 {
+        assert_eq!(h.mirror(), Mirror::Large);
+        host.frame = None;
+        let now = Instant::now();
+        wait_for!({
+            host.poll(&ctx, &mut h);
+            host.frame.is_some()
+        });
+        assert!(
+            now.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            now.elapsed()
+        );
+        host.dispatch(&ctx, &mut h, Action::Veil);
+        host.poll(&ctx, &mut h);
+        assert!(h.mirror() == Mirror::Off && host.active());
+        thread::sleep(Duration::from_millis(120));
+        host.dispatch(&ctx, &mut h, Action::Veil);
+    }
     crate::hub::tests::during_call(host.invitation().unwrap(), |route| {
         v.tune(vec![2]);
         v.act(Action::Watch(2));
