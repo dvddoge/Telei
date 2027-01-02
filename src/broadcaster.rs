@@ -257,7 +257,7 @@ pub(crate) fn light_plan(f: Format, profile: Profile) -> Option<(Format, Duratio
 
 struct Picture {
     pixels: Vec<u8>,
-    scaled: bool,
+    size: (u32, u32),
     fresh: bool,
     stop: bool,
 }
@@ -309,7 +309,7 @@ impl Broadcaster {
                 let slot: Slot = Arc::new((
                     Mutex::new(Picture {
                         pixels: Vec::new(),
-                        scaled: false,
+                        size: (self.format.w, self.format.h),
                         fresh: false,
                         stop: false,
                     }),
@@ -347,13 +347,14 @@ impl Broadcaster {
         light_bgra: Option<Vec<u8>>,
         new: bool,
     ) -> Result<bool> {
-        if let (Some(slot), Some(mut pixels)) = (&self.slot, light_bgra)
-            && !pixels.is_empty()
+        if let (Some(slot), Some((light_fmt, _)), Some(mut pixels)) =
+            (&self.slot, self.light, light_bgra)
+            && pixels.len() == (light_fmt.w * light_fmt.h * 4) as usize
         {
             self.submitted = Instant::now();
             let mut p = slot.0.lock().unwrap();
             std::mem::swap(&mut p.pixels, &mut pixels);
-            p.scaled = true;
+            p.size = (light_fmt.w, light_fmt.h);
             p.fresh = true;
             slot.1.notify_one();
         }
@@ -373,7 +374,7 @@ impl Broadcaster {
             let mut p = slot.0.lock().unwrap();
             p.pixels.clear();
             p.pixels.extend_from_slice(bgra);
-            p.scaled = false;
+            p.size = (self.format.w, self.format.h);
             p.fresh = true;
             slot.1.notify_one();
         }
@@ -384,14 +385,30 @@ impl Broadcaster {
     }
 }
 
-fn run_light(l: &Live, slot: &Slot, (w, h): (u32, u32), format: Format) -> Result<()> {
+fn fit_light<'a>(
+    pixels: &'a [u8],
+    (sw, sh): (u32, u32),
+    target: Format,
+    small: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    let expected = (target.w * target.h * 4) as usize;
+    if (sw, sh) == (target.w, target.h) && pixels.len() == expected {
+        return pixels;
+    }
+    small.resize(expected, 0);
+    capture::resize(pixels, sw, sh, sw as usize * 4, small, target.w, target.h);
+    small
+}
+
+fn run_light(l: &Live, slot: &Slot, source: (u32, u32), format: Format) -> Result<()> {
     let _media = Media::start()?;
     let mut stream = Stream::new(format);
     let mut rescue_since: Option<Instant> = None;
     let mut stats_since = Instant::now();
     let (mut pixels, mut small) = (Vec::new(), Vec::new());
+    let mut src_size = source;
     loop {
-        let (fresh, scaled) = {
+        let fresh = {
             let (mut p, _) = slot
                 .1
                 .wait_timeout_while(slot.0.lock().unwrap(), Duration::from_millis(100), |p| {
@@ -402,11 +419,11 @@ fn run_light(l: &Live, slot: &Slot, (w, h): (u32, u32), format: Format) -> Resul
                 return Ok(());
             }
             let fresh = std::mem::take(&mut p.fresh);
-            let scaled = p.scaled;
             if fresh {
                 std::mem::swap(&mut p.pixels, &mut pixels);
+                src_size = p.size;
             }
-            (fresh, scaled)
+            fresh
         };
         if l.light.video.receiver_count() == 0 {
             continue;
@@ -452,25 +469,10 @@ fn run_light(l: &Live, slot: &Slot, (w, h): (u32, u32), format: Format) -> Resul
             continue;
         }
         let format = stream.format;
-        let expected = (format.w * format.h * 4) as usize;
-        let picture = if scaled && pixels.len() == expected {
-            &pixels
-        } else if !scaled && (w, h) == (format.w, format.h) {
-            &pixels
-        } else {
-            small.resize(expected, 0);
-            let (sw, sh) = if scaled {
-                (
-                    format.w,
-                    (pixels.len() / (format.w as usize * 4).max(1)) as u32,
-                )
-            } else {
-                (w, h)
-            };
-            let pitch = sw as usize * 4;
-            capture::resize(&pixels, sw, sh.max(1), pitch, &mut small, format.w, format.h);
-            &small
-        };
+        if pixels.len() != (src_size.0 * src_size.1 * 4) as usize {
+            continue;
+        }
+        let picture = fit_light(&pixels, src_size, format, &mut small);
         stream.push(&l.light, picture, &l.diagnostics.encode_light)?;
         if stats_since.elapsed() >= Duration::from_secs(1) {
             let seconds = stats_since.elapsed().as_secs_f32();
@@ -517,4 +519,23 @@ fn light_plan_keeps_proportions_and_text_resolution() {
         plan(f(1920, 1080, 18), Profile::Reading),
         Some((1920, 1080, 30, 4))
     );
+}
+
+#[test]
+fn rescue_downscale_keeps_full_aspect_from_gpu_scaled_light_frame() {
+    let src_w = 1280u32;
+    let src_h = 720u32;
+    let src = [40u8, 120, 220, 255].repeat((src_w * src_h) as usize);
+    let rescue = Format {
+        w: 320,
+        h: 180,
+        fps: 30,
+        mbps: 1,
+    };
+    let mut small = Vec::new();
+    let out = fit_light(&src, (src_w, src_h), rescue, &mut small);
+    assert_eq!(out.len(), (320 * 180 * 4) as usize);
+    // Left and right edges must carry the picture color, never black pillar bars.
+    assert_eq!(&out[0..4], &[40, 120, 220, 255]);
+    assert_eq!(&out[(319 * 4)..(320 * 4)], &[40, 120, 220, 255]);
 }
