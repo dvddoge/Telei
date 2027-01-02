@@ -116,7 +116,9 @@ async fn local_transport() -> Result<()> {
     let (host_key, guest_key) = (Identity::new(), Identity::new());
     let i = host_key.invite()?;
     let parsed = Invite::parse(&i.text()?["telei1-rtc1-".len()..])?;
-    let encrypted = guest_key.seal(i.host(), parsed, &b.local(true).await?)?;
+    let offer_desc = b.local(true).await?;
+    let guest_v6 = sdp_has_ipv6(&offer_desc.sdp);
+    let encrypted = guest_key.seal(i.host(), parsed, &offer_desc)?;
     ensure!(Identity::new().open(&encrypted, i).is_none());
     let mut corrupted = encrypted.clone();
     corrupted["data"] = serde_json::json!("AAAA");
@@ -127,18 +129,11 @@ async fn local_transport() -> Result<()> {
     let answer_desc = a.local(false).await?;
     let local_v6 = sdp_has_ipv6(&answer_desc.sdp);
     let answer = host_key.seal(from, i, &answer_desc)?;
-    b.pc.set_remote_description(guest_key.open(&answer, i).context("answer")?.1)
-        .await?;
-    for c in remote_cands {
-        if c.ipv6 && !local_v6 {
-            continue;
-        }
-        a.pc.add_ice_candidate(RTCIceCandidateInit {
-            candidate: c.line,
-            ..Default::default()
-        })
-        .await?;
-    }
+    let (clean_answer, guest_cands) =
+        strip_candidates(&guest_key.open(&answer, i).context("answer")?.1);
+    b.pc.set_remote_description(clean_answer).await?;
+    add_candidates_ordered(&b.pc, guest_cands, guest_v6).await;
+    add_candidates_ordered(&a.pc, remote_cands, local_v6).await;
     tokio::try_join!(a.ready(), b.ready())?;
     let result = tokio::select! {
         r=media::serve(&h,&mut a,Some(SCREEN),1,short(from))=>r.context("host"),
@@ -185,6 +180,8 @@ fn strip_candidates_dedups_and_orders_srflx_last() {
     assert!(usable_interface("Radmin VPN"));
     assert!(!usable_interface("vEthernet (WSL (Hyper-V firewall))"));
     assert!(!usable_interface("VMware Network Adapter VMnet8"));
+    let blocked = blocked_local_ips();
+    assert!(!blocked.contains(&std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

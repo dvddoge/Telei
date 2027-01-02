@@ -145,6 +145,118 @@ fn usable_interface(name: &str) -> bool {
     .any(|bad| lower.contains(bad))
 }
 
+/// `webrtc-util` returns an empty interface name on Windows, so `set_interface_filter`
+/// never matches there. Query the real adapter friendly name, description and status
+/// via `GetAdaptersAddresses` and exclude their IPs through `set_ip_filter`.
+#[cfg(windows)]
+fn blocked_local_ips() -> std::collections::HashSet<std::net::IpAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use windows::Win32::{
+        Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS},
+        NetworkManagement::{
+            IpHelper::{
+                GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+                GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+            },
+            Ndis::IfOperStatusUp,
+        },
+        Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6},
+    };
+
+    let mut blocked = std::collections::HashSet::new();
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size = 16 * 1024u32;
+    let mut buf = vec![0u8; size as usize];
+    for _ in 0..4 {
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC.0 as u32,
+                flags,
+                None,
+                Some(buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+                &mut size,
+            )
+        };
+        if rc == ERROR_BUFFER_OVERFLOW.0 {
+            buf.resize(size as usize, 0);
+            continue;
+        }
+        if rc != ERROR_SUCCESS.0 {
+            return blocked;
+        }
+        let mut ptr = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        while !ptr.is_null() {
+            let adapter = unsafe { &*ptr };
+            let friendly = unsafe { adapter.FriendlyName.to_string() }.unwrap_or_default();
+            let desc = unsafe { adapter.Description.to_string() }.unwrap_or_default();
+            let skip = adapter.OperStatus != IfOperStatusUp
+                || !usable_interface(&friendly)
+                || !usable_interface(&desc);
+            if skip {
+                let mut u = adapter.FirstUnicastAddress;
+                while !u.is_null() {
+                    let unicast = unsafe { &*u };
+                    let sa = unicast.Address.lpSockaddr;
+                    if !sa.is_null() {
+                        let family = unsafe { (*sa).sa_family };
+                        if family == AF_INET {
+                            let s4 = unsafe { &*(sa.cast::<SOCKADDR_IN>()) };
+                            let octets = unsafe { s4.sin_addr.S_un.S_addr }.to_ne_bytes();
+                            blocked.insert(IpAddr::V4(Ipv4Addr::from(octets)));
+                        } else if family == AF_INET6 {
+                            let s6 = unsafe { &*(sa.cast::<SOCKADDR_IN6>()) };
+                            let bytes = unsafe { s6.sin6_addr.u.Byte };
+                            blocked.insert(IpAddr::V6(Ipv6Addr::from(bytes)));
+                        }
+                    }
+                    u = unicast.Next;
+                }
+            }
+            ptr = adapter.Next;
+        }
+        break;
+    }
+    blocked
+}
+
+#[cfg(not(windows))]
+fn blocked_local_ips() -> std::collections::HashSet<std::net::IpAddr> {
+    std::collections::HashSet::new()
+}
+
+async fn add_candidates_ordered(pc: &Pc, cands: Vec<RemoteCandidate>, local_v6: bool) {
+    let mut host_added = false;
+    for c in &cands {
+        if c.srflx || (c.ipv6 && !local_v6) {
+            continue;
+        }
+        host_added = true;
+        let _ = pc
+            .add_ice_candidate(RTCIceCandidateInit {
+                candidate: c.line.clone(),
+                ..Default::default()
+            })
+            .await;
+    }
+    // `webrtc-ice` spawns each `add_remote_candidate` onto the runtime and fires
+    // an immediate connectivity check across the whole checklist. Let host tasks
+    // finish before adding srflx so srflx keeps its full 7-request binding budget.
+    if host_added && !cfg!(feature = "local-test") {
+        sleep(Duration::from_millis(25)).await;
+    }
+    for c in cands {
+        if !c.srflx || (c.ipv6 && !local_v6) {
+            continue;
+        }
+        let _ = pc
+            .add_ice_candidate(RTCIceCandidateInit {
+                candidate: c.line,
+                ..Default::default()
+            })
+            .await;
+    }
+}
+
 struct RemoteCandidate {
     line: String,
     ipv6: bool,
@@ -213,6 +325,10 @@ impl Wire {
         settings.set_include_loopback_candidate(!stun);
         if stun {
             settings.set_interface_filter(Box::new(usable_interface));
+            let blocked = blocked_local_ips();
+            if !blocked.is_empty() {
+                settings.set_ip_filter(Box::new(move |ip| !blocked.contains(&ip)));
+            }
         }
         let api = APIBuilder::new().with_setting_engine(settings).build();
         let pc = api
@@ -317,7 +433,8 @@ async fn host(l: Arc<Live>, display: Option<Display>) -> Result<()> {
     let mut status = tokio::time::interval(Duration::from_millis(500));
     let mut jobs = tokio::task::JoinSet::new();
     let mut seen = std::collections::HashSet::new();
-    let (tx, mut rx) = mpsc::channel::<(Trace, serde_json::Value)>(8);
+    let (tx, mut rx) =
+        mpsc::channel::<(Trace, serde_json::Value, tokio::sync::oneshot::Sender<()>)>(8);
     loop {
         tokio::select! {
             _=beat.tick()=>signal.heartbeat().await.inspect_err(|_|host_trace.event("heartbeat=falha"))?,
@@ -329,7 +446,10 @@ async fn host(l: Arc<Live>, display: Option<Display>) -> Result<()> {
                     peers=>format!("WebRTC · {} diretas",peers.len())
                 };
             }
-            Some((trace,v))=rx.recv()=>trace.step("resposta_enviada",signal.broadcast(v).await)?,
+            Some((trace,v,sent))=rx.recv()=>{
+                trace.step("resposta_enviada",signal.broadcast(v).await)?;
+                let _=sent.send(());
+            }
             Some(_)=jobs.join_next(),if !jobs.is_empty()=>(),
             msg=signal.next(&key,i)=>{
                 let (from,offer)=host_trace.step("oferta_recebida",msg)?;
@@ -345,21 +465,15 @@ async fn host(l: Arc<Live>, display: Option<Display>) -> Result<()> {
                         trace.step("aceitar_oferta",wire.pc.set_remote_description(clean_offer).await)?;
                         let answer=trace.step("criar_resposta",wire.local(false).await)?;
                         let local_v6 = sdp_has_ipv6(&answer.sdp);
-                        tx.send((trace,key.seal(from,i,&answer)?)).await?;
+                        let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+                        tx.send((trace,key.seal(from,i,&answer)?,sent_tx)).await?;
+                        let _ = sent_rx.await;
                         // Let the signaling server deliver our answer before starting
                         // ICE checks so both NATs punch simultaneously.
                         if !cfg!(feature="local-test") {
-                            sleep(Duration::from_millis(120)).await;
+                            sleep(Duration::from_millis(100)).await;
                         }
-                        for c in remote_cands {
-                            if c.ipv6 && !local_v6 {
-                                continue;
-                            }
-                            let _ = wire.pc.add_ice_candidate(RTCIceCandidateInit {
-                                candidate: c.line,
-                                ..Default::default()
-                            }).await;
-                        }
+                        add_candidates_ordered(&wire.pc, remote_cands, local_v6).await;
                         wire.ready().await?;
                         media::serve(&l,&mut wire,display,id,short(from)).await
                     }.await;
@@ -404,6 +518,7 @@ async fn negotiate(l: &Live, i: Invite, attempt: u64) -> Result<Wire> {
     )?;
     let result = async {
         let offer = trace.step("criar_oferta", wire.local(true).await)?;
+        let local_v6 = sdp_has_ipv6(&offer.sdp);
         let mut signal = trace.step("supabase", connect(i).await)?;
         trace.step(
             "oferta_enviada",
@@ -416,10 +531,16 @@ async fn negotiate(l: &Live, i: Invite, attempt: u64) -> Result<Wire> {
         let (_, answer) = trace.step("resposta_recebida", response)?;
         trace.candidates("remoto", &answer);
         drop(signal);
+        let (clean_answer, remote_cands) = strip_candidates(&answer);
         trace.step(
             "aceitar_resposta",
-            wire.pc.set_remote_description(answer).await,
+            wire.pc.set_remote_description(clean_answer).await,
         )?;
+        // On retry, stagger slightly in case the host's answer transit took longer.
+        if attempt > 1 && !cfg!(feature = "local-test") {
+            sleep(Duration::from_millis(150)).await;
+        }
+        add_candidates_ordered(&wire.pc, remote_cands, local_v6).await;
         wire.ready().await
     }
     .await;
