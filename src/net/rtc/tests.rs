@@ -122,10 +122,23 @@ async fn local_transport() -> Result<()> {
     corrupted["data"] = serde_json::json!("AAAA");
     ensure!(host_key.open(&corrupted, i).is_none());
     let (from, offer) = host_key.open(&encrypted, i).context("offer")?;
-    a.pc.set_remote_description(offer).await?;
-    let answer = host_key.seal(from, i, &a.local(false).await?)?;
+    let (clean_offer, remote_cands) = strip_candidates(&offer);
+    a.pc.set_remote_description(clean_offer).await?;
+    let answer_desc = a.local(false).await?;
+    let local_v6 = sdp_has_ipv6(&answer_desc.sdp);
+    let answer = host_key.seal(from, i, &answer_desc)?;
     b.pc.set_remote_description(guest_key.open(&answer, i).context("answer")?.1)
         .await?;
+    for c in remote_cands {
+        if c.ipv6 && !local_v6 {
+            continue;
+        }
+        a.pc.add_ice_candidate(RTCIceCandidateInit {
+            candidate: c.line,
+            ..Default::default()
+        })
+        .await?;
+    }
     tokio::try_join!(a.ready(), b.ready())?;
     let result = tokio::select! {
         r=media::serve(&h,&mut a,Some(SCREEN),1,short(from))=>r.context("host"),
@@ -145,6 +158,33 @@ async fn local_transport() -> Result<()> {
     )?;
     tokio::try_join!(a.pc.close(), b.pc.close())?;
     result
+}
+
+#[test]
+fn strip_candidates_dedups_and_orders_srflx_last() {
+    let mut offer = Desc::default();
+    offer.sdp = concat!(
+        "v=0\r\n",
+        "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n",
+        "a=candidate:1 1 udp 100 198.51.100.1 40000 typ srflx raddr 10.0.0.2 rport 40000\r\n",
+        "a=candidate:1 1 udp 100 198.51.100.1 40000 typ srflx raddr 10.0.0.2 rport 40000\r\n",
+        "a=candidate:2 1 udp 200 10.0.0.2 40000 typ host\r\n",
+        "a=candidate:3 1 udp 150 2001:db8::1 40001 typ srflx raddr ::1 rport 40001\r\n",
+        "a=end-of-candidates\r\n",
+    )
+    .to_owned();
+    let (clean, cands) = strip_candidates(&offer);
+    assert!(!clean.sdp.contains("a=candidate:"));
+    assert!(!clean.sdp.contains("a=end-of-candidates"));
+    assert_eq!(cands.len(), 3);
+    assert!(!cands[0].srflx && !cands[0].ipv6);
+    assert!(cands[1].srflx && cands[2].srflx);
+    assert!(usable_interface("Ethernet"));
+    assert!(usable_interface("Wi-Fi"));
+    assert!(usable_interface("Tailscale"));
+    assert!(usable_interface("Radmin VPN"));
+    assert!(!usable_interface("vEthernet (WSL (Hyper-V firewall))"));
+    assert!(!usable_interface("VMware Network Adapter VMnet8"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

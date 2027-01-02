@@ -6,7 +6,7 @@ use webrtc::{
         RTCDataChannel as Dc, data_channel_init::RTCDataChannelInit,
         data_channel_state::RTCDataChannelState,
     },
-    ice_transport::ice_server::RTCIceServer,
+    ice_transport::{ice_candidate::RTCIceCandidateInit, ice_server::RTCIceServer},
     peer_connection::{
         RTCPeerConnection as Pc, configuration::RTCConfiguration,
         peer_connection_state::RTCPeerConnectionState as State,
@@ -128,10 +128,92 @@ async fn channel(
     }));
     Ok((dc, rx))
 }
+fn usable_interface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ![
+        "vethernet",
+        "wsl",
+        "hyper-v",
+        "docker",
+        "virtualbox",
+        "vbox",
+        "vmware",
+        "vmnet",
+        "npcap",
+    ]
+    .iter()
+    .any(|bad| lower.contains(bad))
+}
+
+struct RemoteCandidate {
+    line: String,
+    ipv6: bool,
+    srflx: bool,
+}
+
+/// Strips `a=candidate:` lines from an incoming offer so the answerer does not
+/// start burning `webrtc-ice`'s 7-request binding budget during local gathering
+/// before the answer even reaches the guest.
+fn strip_candidates(offer: &Desc) -> (Desc, Vec<RemoteCandidate>) {
+    let mut clean = String::with_capacity(offer.sdp.len());
+    let mut cands = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in offer.sdp.split_inclusive('\n') {
+        let trimmed = raw.trim();
+        if let Some(cand) = trimmed.strip_prefix("a=candidate:") {
+            let mut fields = cand.split_ascii_whitespace();
+            let ip = fields
+                .nth(4)
+                .and_then(|s| s.parse::<std::net::IpAddr>().ok());
+            let port = fields.next().and_then(|s| s.parse::<u16>().ok());
+            let typ = fields.nth(1);
+            if let (Some(ip), Some(port)) = (ip, port) {
+                if seen.insert((ip, port)) {
+                    cands.push(RemoteCandidate {
+                        line: format!("candidate:{cand}"),
+                        ipv6: ip.is_ipv6(),
+                        srflx: typ == Some("srflx"),
+                    });
+                }
+            } else if seen.insert((std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)) {
+                cands.push(RemoteCandidate {
+                    line: format!("candidate:{cand}"),
+                    ipv6: false,
+                    srflx: false,
+                });
+            }
+            continue;
+        }
+        if trimmed == "a=end-of-candidates" {
+            continue;
+        }
+        clean.push_str(raw);
+    }
+    // Add host candidates first and srflx last so srflx starts at binding_request_count = 0.
+    cands.sort_by_key(|c| c.srflx);
+    let mut stripped = offer.clone();
+    stripped.sdp = clean;
+    (stripped, cands)
+}
+
+fn sdp_has_ipv6(sdp: &str) -> bool {
+    sdp.lines()
+        .filter(|s| s.starts_with("a=candidate:"))
+        .any(|line| {
+            line.split_ascii_whitespace()
+                .nth(4)
+                .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+                .is_some_and(|ip| ip.is_ipv6())
+        })
+}
+
 impl Wire {
     async fn new(stun: bool, trace: Trace) -> Result<Self> {
         let mut settings = SettingEngine::default();
         settings.set_include_loopback_candidate(!stun);
+        if stun {
+            settings.set_interface_filter(Box::new(usable_interface));
+        }
         let api = APIBuilder::new().with_setting_engine(settings).build();
         let pc = api
             .new_peer_connection(RTCConfiguration {
@@ -259,9 +341,25 @@ async fn host(l: Arc<Live>, display: Option<Display>) -> Result<()> {
                     trace.candidates("remoto",&offer);
                     let mut wire=trace.step("criar_peer",Wire::new(!cfg!(feature="local-test"),trace).await)?;
                     let result=async{
-                        trace.step("aceitar_oferta",wire.pc.set_remote_description(offer).await)?;
+                        let (clean_offer, remote_cands) = strip_candidates(&offer);
+                        trace.step("aceitar_oferta",wire.pc.set_remote_description(clean_offer).await)?;
                         let answer=trace.step("criar_resposta",wire.local(false).await)?;
+                        let local_v6 = sdp_has_ipv6(&answer.sdp);
                         tx.send((trace,key.seal(from,i,&answer)?)).await?;
+                        // Let the signaling server deliver our answer before starting
+                        // ICE checks so both NATs punch simultaneously.
+                        if !cfg!(feature="local-test") {
+                            sleep(Duration::from_millis(120)).await;
+                        }
+                        for c in remote_cands {
+                            if c.ipv6 && !local_v6 {
+                                continue;
+                            }
+                            let _ = wire.pc.add_ice_candidate(RTCIceCandidateInit {
+                                candidate: c.line,
+                                ..Default::default()
+                            }).await;
+                        }
                         wire.ready().await?;
                         media::serve(&l,&mut wire,display,id,short(from)).await
                     }.await;
