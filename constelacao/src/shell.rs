@@ -983,7 +983,8 @@ impl App {
     pub fn backdrop(&mut self, p: &Painter, b: Rect, world: usize, height: f32) {
         let top = b.with_max_y(b.top() + b.height() * height);
         // Mirrored, so its brightest body stays away from the titles.
-        self.sky.panorama(p, top, world, 0., true);
+        // The sun of the third world already stands on the far side.
+        self.sky.panorama(p, top, world, 0., world != 3);
         shade(p, top, 0., |y| {
             stops(
                 &[

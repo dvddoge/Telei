@@ -2674,6 +2674,8 @@ dependencies = [
  "num-traits",
  "png 0.18.1",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -3345,32 +3347,6 @@ dependencies = [
  "n0-error",
  "n0-future",
  "slotmap",
-]
-
-[[package]]
-name = "naga"
-version = "26.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "916cbc7cb27db60be930a4e2da243cf4bc39569195f22fd8ee419cd31d5b662c"
-dependencies = [
- "arrayvec",
- "bit-set",
- "bitflags 2.13.2",
- "cfg-if",
- "cfg_aliases",
- "codespan-reporting",
- "half",
- "hashbrown 0.15.5",
- "hexf-parse",
- "indexmap",
- "libm",
- "log",
- "num-traits",
- "once_cell",
- "rustc-hash 1.1.0",
- "spirv",
- "thiserror 2.0.21",
- "unicode-ident",
 ]
 
 [[package]]
@@ -4771,51 +4747,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "russl"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0f74944bbcffd7ebd9ede3ca642db9793d58cee21e0815737554b2516f0d616"
-dependencies = [
- "russl_macros",
-]
-
-[[package]]
-name = "russl_compiler"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fca4668981dcc161ab9ab1894826b9382c17b8d71cd661944c1f7d5db118d6d"
-dependencies = [
- "half",
- "naga 26.0.0",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "russl_expand"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ef60bf006818226bc8eeca8b7e5e4d7d4f2a6ec993f585b4865b0823548c0b5"
-dependencies = [
- "proc-macro2",
- "quote",
- "russl_compiler",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "russl_macros"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdf790552b1ebd619c7a831eaaf1a7f026845d733f9b53ce2a5e87b71870a3f6"
-dependencies = [
- "quote",
- "russl_compiler",
- "russl_expand",
-]
-
-[[package]]
 name = "rustc-hash"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5589,7 +5520,7 @@ dependencies = [
 
 [[package]]
 name = "telei-constelacao"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5603,7 +5534,6 @@ dependencies = [
  "postcard",
  "raw-window-handle",
  "reqwest",
- "russl",
  "rustls",
  "serde",
  "serde_json",
@@ -6720,7 +6650,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "indexmap",
  "log",
- "naga 27.0.3",
+ "naga",
  "once_cell",
  "parking_lot 0.12.5",
  "portable-atomic",
@@ -6764,7 +6694,7 @@ dependencies = [
  "libc",
  "libloading",
  "log",
- "naga 27.0.3",
+ "naga",
  "once_cell",
  "ordered-float",
  "parking_lot 0.12.5",

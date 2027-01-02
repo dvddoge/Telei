@@ -200,7 +200,7 @@ impl App {
                 let world = (EMBLEMS[i % 6].1 + 1) % 6;
                 self.sky.panorama(&p, b, world, 26., k % 2 == 1);
                 shade(&p, b, 26., |y| {
-                    black(0.12 + 0.72 * ((y - 0.25) / 0.75).clamp(0., 1.))
+                    black(0.05 + 0.66 * ((y - 0.30) / 0.70).clamp(0., 1.))
                 });
                 card(&p, b, 26, CLEAR, white(0.12 + 0.2 * hover(&res)));
                 let x = b.left() + 24.;

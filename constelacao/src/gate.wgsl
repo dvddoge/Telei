@@ -6,8 +6,13 @@ struct Scene {
     form: vec4f,  // pixels per unit, growth of the middle window, side windows, sun
     more: vec4f,  // travelling light, glow over the room, gaze
     tint: vec4f,  // colour of who is at the window, amount
+    rest: vec4f,  // how much of the plates has arrived
 }
 @group(0) @binding(0) var<uniform> S: Scene;
+// The daybreak, painted in `design/paisagens`.
+@group(1) @binding(0) var ground: texture_2d<f32>; // colour, outline
+@group(1) @binding(1) var clouds: texture_2d<f32>; // colour, cover above and water below
+@group(1) @binding(2) var soft: sampler;
 
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
@@ -67,45 +72,54 @@ fn air(y: f32, day: f32) -> vec3f {
 fn sunrise() -> vec2f {
     return vec2f(0.3, mix(9.6, -5.6, S.form.w)) + S.more.zw * 0.5;
 }
-fn heaven(p: vec2f, day: f32, t: f32) -> vec3f {
-    var c = air(p.y, day);
-    let at = sunrise();
-    let d = length(p - at);
-    let disc = mix(vec3f(1.00, 0.62, 0.47), vec3f(1.00, 0.95, 0.83), day);
-    c += disc * (0.34 * exp(-d * 0.17) + 0.20 * exp(-max(d - 5.0, 0.0) * 0.55)) * (0.35 + 0.65 * day);
-    c = mix(c, disc, 1.0 - smoothstep(4.94, 5.06, d));
-    let n = cloud(vec2f(p.x * 0.085 + t * 0.016, p.y * 0.34 + 4.0));
-    let veil = smoothstep(0.46, 0.78, n) * smoothstep(-15.0, -3.0, p.y);
-    return mix(c, mix(shoreline(day), vec3f(1.0, 0.90, 0.82), 0.30 * day), veil * 0.42);
+fn sunlight(day: f32) -> vec3f {
+    return mix(vec3f(1.00, 0.62, 0.47), vec3f(1.00, 0.95, 0.83), day);
+}
+fn glow(p: vec2f, day: f32) -> vec3f {
+    let d = length(p - sunrise());
+    return sunlight(day) * vec3f(1.0, 0.90, 0.84) * (0.30 * exp(-d * 0.15) + 0.22 * exp(-max(d - 3.6, 0.0) * 0.50)) * (0.35 + 0.65 * day);
+}
+fn heaven(p: vec2f, day: f32) -> vec3f {
+    let d = length(p - sunrise());
+    return mix(air(p.y, day) + glow(p, day), sunlight(day), 1.0 - smoothstep(3.55, 3.65, d));
 }
 
-fn landscape(p: vec2f, t: f32) -> vec3f {
+fn landscape(p: vec2f, t: f32, dx: vec2f, dy: vec2f) -> vec3f {
     let day = smoothstep(0.0, 1.0, S.form.w);
-    let low = shoreline(day);
-    let far = mix(vec3f(0.24, 0.15, 0.27), vec3f(0.67, 0.40, 0.46), day);
-    let near = mix(vec3f(0.16, 0.10, 0.20), vec3f(0.43, 0.26, 0.37), day);
-    var c: vec3f;
-    if p.y < SHORE {
-        c = heaven(p, day, t);
-        let x = p.x + S.more.z * 0.2;
-        let one = SHORE - 1.0 - 3.6 * noise(vec2f(x * 0.105 + 3.1, 1.0)) - 0.5 * noise(vec2f(x * 0.5, 4.0));
-        c = mix(c, mix(far, low, 0.36 * smoothstep(one, SHORE, p.y)), smoothstep(-0.05, 0.05, p.y - one));
-        let two = SHORE - 0.1 - 2.5 * noise(vec2f(x * 0.15 + 11.7, 2.0)) * smoothstep(1.0, 12.0, abs(x + 1.0));
-        c = mix(c, mix(near, low, 0.28 * smoothstep(two, SHORE, p.y)), smoothstep(-0.05, 0.05, p.y - two));
-    } else {
-        // Calm water: the same sky, broken by slow ripples.
-        let deep = p.y - SHORE;
-        let wave = (noise(vec2f(p.x * 0.5 + t * 0.10, deep * 3.6 - t * 0.32)) - 0.5) * (0.5 + deep * 0.34);
-        let back = vec2f(p.x + wave * 1.4, SHORE - deep * 1.25 + wave);
-        c = heaven(back, day, t) * mix(0.66, 0.86, day);
-        c = mix(c, far, 0.34 * exp(-deep * 0.6));
-        let lane = exp(-pow((p.x - 0.3) / (2.4 + deep * 0.34), 2.0));
-        let spark = smoothstep(0.60, 0.86, noise(vec2f(p.x * 0.9 + t * 0.14, deep * 4.6 - t * 0.46)));
-        c += vec3f(1.0, 0.82, 0.62) * lane * spark * 0.42 * day;
-        let bank = SHORE + 8.4 - 2.3 * noise(vec2f(p.x * 0.13 + 20.0, 7.0)) + 0.05 * p.x;
-        c = mix(c, mix(vec3f(0.11, 0.07, 0.13), vec3f(0.24, 0.14, 0.23), day), smoothstep(-0.06, 0.06, p.y - bank));
-    }
-    return c;
+    // Before the sun the same valley rests in cold light.
+    let light = mix(vec3f(0.47, 0.37, 0.50), vec3f(1.0), day);
+    let q = vec2f(p.x / 74.47 + 0.5, (p.y + 16.0) / 32.0);
+    let lean = S.more.zw * vec2f(0.0030, 0.0);
+    var c = heaven(p, day);
+    let veil = textureSampleGrad(clouds, soft, q + lean * 0.6 + vec2f(sin(t * 0.03) * 0.012, 0.0), dx, dy);
+    // Thin clouds: mauve in their own shade, peach where the light crosses them.
+    let body = smoothstep(0.35, 0.92, dot(veil.rgb, vec3f(0.3, 0.5, 0.2)));
+    let wool = mix(mix(vec3f(0.30, 0.19, 0.33), vec3f(0.70, 0.43, 0.52), day), mix(vec3f(0.62, 0.38, 0.45), vec3f(1.00, 0.84, 0.72), day), body);
+    let clear = 1.0 - 0.88 * exp(-pow(length(p - sunrise()) / 6.4, 2.0));
+    c = mix(c, wool, veil.a * 0.62 * clear * S.rest.x);
+
+    let a = q + lean;
+    let near = textureSampleGrad(ground, soft, a, dx, dy);
+    let deep = p.y - SHORE;
+    let water = textureSampleGrad(clouds, soft, a, dx, dy).a * smoothstep(0.9, 1.0, near.a) * step(0.0, deep);
+    let wave = noise(vec2f(p.x * 0.9 / (deep * 0.10 + 0.6) + t * 0.14, deep * 5.2 - t * 0.46)) - 0.5;
+    let pull = water * smoothstep(0.0, 2.0, deep);
+    var land = textureSampleGrad(ground, soft, a + vec2f(wave * 0.006, wave * 0.012) * pull, dx, dy).rgb;
+    // The valley keeps the mauve of the room, so that only the sun is gold.
+    let tone = dot(land, vec3f(0.3, 0.5, 0.2));
+    let mauve = mix(vec3f(0.13, 0.07, 0.15), vec3f(0.98, 0.62, 0.56), smoothstep(0.05, 0.85, tone));
+    land = mix(land, mauve, 0.72) * light;
+    // The sun is free to rise, so its reflection is made here.
+    let back = vec2f(p.x + wave * 1.6, SHORE - deep * 1.2 + wave * 1.4);
+    land = mix(land, (air(back.y, day) + glow(back, day)) * mix(0.66, 0.84, day), water * 0.42);
+    let lane = exp(-pow((p.x - 0.3) / (2.0 + deep * 0.42), 2.0));
+    land += vec3f(1.0, 0.80, 0.58) * lane * smoothstep(0.08, 0.36, wave) * 0.62 * day * pull;
+    // Its light also spills over the crests and into the mist of the valley.
+    let d = length(p - sunrise());
+    land += vec3f(1.0, 0.62, 0.42) * exp(-d * 0.16) * 0.26 * (0.3 + 0.7 * day) * (1.0 - water);
+    let rest = smoothstep(0.35, 0.85, cloud(vec2f(p.x * 0.16 - t * 0.03, p.y * 0.5 + 3.0)));
+    land = mix(land, shoreline(day), exp(-pow((deep + 0.7) / 1.3, 2.0)) * rest * 0.42);
+    return mix(c, land, near.a * S.rest.x);
 }
 
 @fragment
@@ -132,7 +146,8 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let wide = exp(-away * away * 2.6);
     c += spill * (near * 0.24 + wide * 0.17) * S.more.y * (0.45 + 0.55 * day);
 
-    let view = landscape(p / grow, t);
+    let scale = 1.0 / (unit * grow);
+    let view = landscape(p / grow, t, vec2f(scale / 74.47, 0.0), vec2f(0.0, scale / 32.0));
     let scene = mix(view, view * (0.62 + 0.62 * S.tint.rgb), S.tint.a * 0.5);
     var hole = 0.0;
     for (var i = 0; i < 3; i++) {

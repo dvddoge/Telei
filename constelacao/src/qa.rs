@@ -45,6 +45,10 @@ const FRAMES: &[(&str, u32, u32)] = &[
     ("amigos-ninguem", 1040, 720),
     ("amigos-minimo", 560, 520),
     ("servidor", 1320, 820),
+    ("servidor-fantasmas", 1320, 820),
+    ("servidor-horizonte", 1320, 820),
+    ("servidor-vertice", 1320, 820),
+    ("servidor-jardim", 1320, 820),
     ("servidor-remover", 1040, 720),
     ("servidor-minimo", 560, 520),
     ("convidar", 1320, 820),
@@ -486,6 +490,16 @@ fn prepare(app: &mut App, ctx: &Context, name: &str) {
                 }
                 _ => {}
             }
+        }
+        // The other landscapes, each behind its own server.
+        "servidor-fantasmas" | "servidor-horizonte" | "servidor-vertice" | "servidor-jardim" => {
+            online.current_server = Some(match name {
+                "servidor-fantasmas" => 2,
+                "servidor-horizonte" => 3,
+                "servidor-vertice" => 4,
+                _ => 5,
+            });
+            m.act(Go(Page::Server));
         }
         "criar-servidor" => m.act(Open(Panel::NewGroup)),
         "estudio" | "estudio-medio" | "estudio-minimo" => {

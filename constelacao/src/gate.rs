@@ -38,6 +38,8 @@ pub struct Gate {
     pipeline: RenderPipeline,
     buffer: Buffer,
     group: BindGroup,
+    /// The plates of the daybreak, and how much of them has arrived.
+    plates: (BindGroup, f32),
     queue: Queue,
     drew: bool,
     pub face: Face,
@@ -60,11 +62,12 @@ struct Look {
     sides: f32,
 }
 
-struct Draw(RenderPipeline, BindGroup);
+struct Draw(RenderPipeline, BindGroup, BindGroup);
 impl egui_wgpu::CallbackTrait for Draw {
     fn paint(&self, _: PaintCallbackInfo, pass: &mut RenderPass<'static>, _: &CallbackResources) {
         pass.set_pipeline(&self.0);
         pass.set_bind_group(0, &self.1, &[]);
+        pass.set_bind_group(1, &self.2, &[]);
         pass.draw(0..3, 0..1);
     }
 }
@@ -86,45 +89,18 @@ fn reach(b: Rect, at: Pos2, unit: f32) -> f32 {
 }
 
 impl Gate {
-    pub fn new(rs: &RenderState, inside: bool) -> Self {
+    pub fn new(rs: &RenderState, worlds: &worlds::Worlds, inside: bool) -> Self {
         let d = &rs.device;
-        let module = d.create_shader_module(ShaderModuleDescriptor {
-            label: Some("Entrada do Telei"),
-            source: ShaderSource::Wgsl(include_str!("gate.wgsl").into()),
-        });
-        let pipeline = d.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("Entrada"),
-            layout: None,
-            vertex: VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(ColorTargetState {
-                    format: rs.target_format,
-                    blend: Some(BlendState::ALPHA_BLENDING),
-                    write_mask: ColorWrites::ALL,
-                })],
-            }),
-            multiview: None,
-            cache: None,
-        });
+        let (pipeline, layout) =
+            sky::scenery(rs, "Entrada do Telei", include_str!("gate.wgsl"), worlds);
         let buffer = d.create_buffer_init(&BufferInitDescriptor {
             label: None,
-            contents: &[0; 80],
+            contents: &[0; 96],
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
         });
         let group = d.create_bind_group(&BindGroupDescriptor {
             label: None,
-            layout: &pipeline.get_bind_group_layout(0),
+            layout: &layout,
             entries: &[BindGroupEntry {
                 binding: 0,
                 resource: buffer.as_entire_binding(),
@@ -134,6 +110,7 @@ impl Gate {
             pipeline,
             buffer,
             group,
+            plates: (worlds.group(worlds::DAYBREAK), 0.),
             queue: rs.queue.clone(),
             drew: false,
             face: Face::default(),
@@ -147,6 +124,14 @@ impl Gate {
             gaze: Vec2::ZERO,
             mark: Rect::NOTHING,
         }
+    }
+
+    /// Receives the landscape when it finishes opening.
+    pub fn light(&mut self, worlds: &worlds::Worlds) {
+        self.plates = (
+            worlds.group(worlds::DAYBREAK),
+            worlds.ready(worlds::DAYBREAK),
+        );
     }
 
     /// Starts from a known moment, for the pictures of the review.
@@ -246,12 +231,17 @@ impl Gate {
             [unit * k, look.grow, look.sides, self.sun],
             [self.beat, 1., self.gaze.x, self.gaze.y],
             [c[0], c[1], c[2], amount],
+            [self.plates.1, 0., 0., 0.],
         ];
         self.queue
             .write_buffer(&self.buffer, 0, bytemuck::bytes_of(&data));
         p.add(egui_wgpu::Callback::new_paint_callback(
             b,
-            Draw(self.pipeline.clone(), self.group.clone()),
+            Draw(
+                self.pipeline.clone(),
+                self.group.clone(),
+                self.plates.0.clone(),
+            ),
         ));
     }
 

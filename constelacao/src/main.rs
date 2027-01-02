@@ -16,7 +16,6 @@ mod paint;
 mod panels;
 mod presets;
 mod qa;
-mod shader;
 mod shell;
 mod sky;
 mod studio;
@@ -25,6 +24,7 @@ mod tests;
 mod tile;
 mod update;
 mod video;
+mod worlds;
 use eframe::egui::*;
 use egui_phosphor::regular as ic;
 use model::*;
@@ -129,7 +129,7 @@ impl App {
         dress(cc);
         let rs = cc.wgpu_render_state.as_ref().unwrap();
         let sky = sky::Sky::new(rs);
-        let mut gate = gate::Gate::new(rs, online.signed_in());
+        let mut gate = gate::Gate::new(rs, &sky.worlds, online.signed_in());
         gate.pose(online.face(), online.signed_in(), 0.);
         let video = video::Video::new(rs);
         let local = local::Local::open(&mut m);
@@ -358,6 +358,7 @@ impl App {
         let talking = self.listen(ctx, dt) && self.m.page == Page::Call;
         let drew_sky = self.sky.drew() | self.gate.drew();
         self.sky.frame(self.clock);
+        self.gate.light(&self.sky.worlds);
         // Incoming video has its own repaint signal via Live::present(). Only run
         // continuous display-rate repaints when procedural scenery, motion or a
         // loading spinner is actually visible on a focused window.
